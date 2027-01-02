@@ -1,10 +1,11 @@
 use super::*;
 use crate::view::{
     AppliedInlineHunk, BuildId, EditorDocument, EditorView, FileRev, Source,
-    projection::{RowKind, SourceProjection},
+    projection::{Ink, Row, RowKind, SourceProjection},
     tests::mounted,
 };
 use gpui::{AppContext, Bounds, Context, TestAppContext, Window, point, px, size};
+use std::fmt::Write;
 use unicode_segmentation::UnicodeSegmentation;
 
 fn with_editor(
@@ -62,6 +63,432 @@ fn round_trip(p: &SourceProjection, byte: usize) {
     assert_eq!(p.hit(point(b.left(), b.center().y)), byte);
 }
 
+fn deleted_row_text(row: &Row) -> String {
+    assert_eq!(row.kind, RowKind::Deleted);
+    let text: String = row
+        .pieces
+        .iter()
+        .map(|piece| match &piece.ink {
+            Ink::Text(line, _) => line.text.as_str(),
+            _ => panic!("expected text in deleted row"),
+        })
+        .collect();
+    assert!(!text.is_empty(), "empty deleted row");
+    text
+}
+
+fn with_wrapped_deletion(
+    baseline_removed: String,
+    check: impl FnOnce(
+        &mut SourceProjection,
+        Bounds<gpui::Pixels>,
+        &dyn Fn(&mut SourceProjection, Bounds<gpui::Pixels>) -> usize,
+    ),
+) {
+    let (_, mut visual, editor) = mounted("current\nnext");
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            view.set_soft_wrap(true, w, cx);
+            view.set_applied_diff(
+                vec![AppliedInlineHunk {
+                    id: 7,
+                    current_utf8: 0..7,
+                    baseline_removed,
+                }],
+                w,
+                cx,
+            );
+            let mut p = std::mem::take(&mut view.projection);
+            let font = p.font.clone().expect("mounted font");
+            let bounds = view.ide.bounds.expect("mounted bounds");
+            check(&mut p, bounds, &|p, bounds| {
+                SHAPED_BYTES.set(0);
+                p.layout(view, bounds, font.clone(), w);
+                SHAPED_BYTES.get()
+            });
+            view.projection = p;
+        });
+    });
+}
+
+#[test]
+fn wrapped_deletion_shapes_eagerly_at_exact_byte_budget_only() {
+    const BUDGET: usize = 16 * 1024;
+    const PREFIX_LINES: usize = 64;
+    let mut baseline = String::new();
+    for index in 0..PREFIX_LINES {
+        writeln!(baseline, "记录 {index:02}").expect("write numbered line");
+    }
+    for index in 0..512 {
+        write!(
+            baseline,
+            "Sample {index:03} records the spectral response. "
+        )
+        .expect("write paragraph");
+    }
+    for len in [BUDGET, BUDGET + 1] {
+        with_wrapped_deletion(baseline[..len].to_owned(), |p, bounds, layout| {
+            let shaped = layout(p, bounds);
+            if len == BUDGET {
+                assert!(shaped >= BUDGET - PREFIX_LINES, "eager: {shaped} bytes");
+            } else {
+                assert!((1..BUDGET / 2).contains(&shaped), "window: {shaped} bytes");
+            }
+            let rows: Vec<_> = p.rows().map(|(row, _)| deleted_row_text(row)).collect();
+            assert!((20..=30).contains(&rows.len()), "{} rows", rows.len());
+            for (index, row) in rows.iter().enumerate() {
+                assert_eq!(row, &format!("记录 {index:02}"));
+            }
+        });
+    }
+}
+
+#[test]
+fn long_mixed_wrapped_deletion_keeps_overlapping_rows_and_tail() {
+    const SCROLL_ROWS: usize = 4;
+    const TAIL: &str = "光谱校准完成 [END]";
+    let mut baseline = String::new();
+    for index in 0..4_000 {
+        write!(baseline, "{index:04} 山川与湖泊，光谱变化 iil cafe\u{301} ")
+            .expect("write mixed text");
+    }
+    baseline.push_str(TAIL);
+    with_wrapped_deletion(baseline, |p, mut bounds, layout| {
+        bounds.size.width = px(540.);
+        let visible = |p: &SourceProjection| {
+            p.rows()
+                .map(|(row, _)| deleted_row_text(row))
+                .collect::<Vec<_>>()
+        };
+        let bytes = layout(p, bounds);
+        assert!((1..32 * 1024).contains(&bytes), "top: {bytes} bytes");
+        assert_eq!(p.scroll_y, 0.);
+        let before = visible(p);
+        assert!((20..=30).contains(&before.len()), "{} rows", before.len());
+        assert!(before[0].starts_with("0000 山川与湖泊"));
+
+        let step = p.rows().next().expect("top row").0.height;
+        p.scroll(0., SCROLL_ROWS as f32 * step);
+        let bytes = layout(p, bounds);
+        assert!(bytes < 32 * 1024, "scroll: {bytes} bytes");
+        let after = visible(p);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(before[SCROLL_ROWS..], after[..before.len() - SCROLL_ROWS]);
+
+        p.scrub(1.);
+        let bytes = layout(p, bounds);
+        assert!(bytes < 32 * 1024, "bottom: {bytes} bytes");
+        let tail: String = p
+            .rows()
+            .take_while(|(row, _)| row.kind == RowKind::Deleted)
+            .map(|(row, _)| deleted_row_text(row))
+            .collect();
+        assert!(tail.ends_with(TAIL), "expected the full deletion suffix");
+    });
+}
+
+#[test]
+fn wrapped_deletion_keeps_cjk_and_combining_rows_stable_at_bottom() {
+    const FLAGS: &str = "🇨🇦🇯🇵";
+    let marks = "\u{300}\u{301}\u{302}\u{308}";
+    let combining: String = ['a', 'e', 'i', 'o', 'u']
+        .into_iter()
+        .flat_map(|base| std::iter::once(base).chain(marks.chars()))
+        .collect();
+    let cjk = ("山川湖泊记录光谱变化", "末尾终章".to_owned(), true);
+    let dense = (combining.as_str(), format!("z{marks}"), false);
+    let flags = (FLAGS, "🇬🇧".to_owned(), false);
+    for (pattern, tail, check_budget) in [cjk, dense, flags] {
+        let baseline = pattern.repeat(8_192) + &tail;
+        with_wrapped_deletion(baseline.clone(), |p, bounds, layout| {
+            layout(p, bounds);
+            let step = f64::from(p.rows().next().expect("top row").0.height);
+            let end = p.max_scroll();
+            assert!(end > 4. * step);
+            let visible_suffix = |p: &SourceProjection| {
+                let mut visible = p.rows().peekable();
+                let mut bottom = visible.peek().expect("visible rows").1;
+                assert!(bottom <= p.viewport.top() + px(0.01), "top gap");
+                let mut rows = Vec::new();
+                for (row, top) in visible {
+                    bottom = top + px(row.height);
+                    if row.kind == RowKind::Deleted {
+                        let text = deleted_row_text(row);
+                        if pattern == FLAGS {
+                            assert!(
+                                text.graphemes(true)
+                                    .all(|flag| matches!(flag, "🇨🇦" | "🇯🇵" | "🇬🇧")),
+                                "split flag in deleted row: {text:?}"
+                            );
+                        }
+                        rows.push((row.top, text));
+                    }
+                }
+                let (scroll, height) = p.scroll_metrics();
+                let content_end = p.viewport.top() + px((height - scroll) as f32);
+                assert!(
+                    bottom + px(0.01) >= p.viewport.bottom().min(content_end),
+                    "bottom gap"
+                );
+                let suffix: String = rows.iter().map(|(_, text)| text.as_str()).collect();
+                assert!(suffix.ends_with(&tail) && baseline.ends_with(&suffix));
+                rows
+            };
+            p.scrub(1. - 4. * step / end);
+            let bytes_before = layout(p, bounds);
+            let before = visible_suffix(p);
+            p.scrub(1.);
+            let bytes_after = layout(p, bounds);
+            let after = visible_suffix(p);
+            if check_budget {
+                assert!(bytes_before.max(bytes_after) < 32 * 1024);
+            }
+            let mut shared = 0;
+            for (top, text) in &after {
+                if let Some((_, earlier)) = before.iter().find(|(y, _)| y == top) {
+                    assert_eq!(earlier, text, "deleted row at {top}");
+                    shared += 1;
+                }
+            }
+            assert!(shared > 1, "expected overlapping deleted rows");
+        });
+    }
+}
+
+#[test]
+fn wrapped_deletion_scrubs_past_tabs_into_wide_text_without_gaps() {
+    let mut baseline = "\t".repeat(5_000);
+    baseline.push_str(&"山川湖泊，记录光谱变化。".repeat(29_999));
+    baseline.push_str("山川湖泊记录光谱末尾");
+
+    with_wrapped_deletion(baseline, |p, bounds, layout| {
+        for progress in [0., 0.5, 1.] {
+            if progress > 0. {
+                p.scrub(progress);
+            }
+            let bytes = layout(p, bounds);
+            assert!(bytes < 32 * 1024, "scrub {progress}: {bytes} bytes");
+            if progress == 0. {
+                assert_eq!(p.scroll_y, 0.);
+            }
+
+            let mut rows = p.rows().peekable();
+            let mut bottom = rows.peek().expect("visible rows").1;
+            assert!(bottom <= p.viewport.top(), "scrub {progress}: top gap");
+            let mut last_deleted = None;
+            for (row, top) in rows {
+                assert!(
+                    (f32::from(top - bottom)).abs() < 0.01,
+                    "scrub {progress}: row gap"
+                );
+                bottom = top + px(row.height);
+                if progress == 0. {
+                    assert_eq!(row.kind, RowKind::Deleted);
+                }
+                if row.kind != RowKind::Deleted {
+                    continue;
+                }
+                assert!(
+                    row.width > 0. && px(row.width) <= p.viewport.size.width,
+                    "scrub {progress}: row width {}",
+                    row.width
+                );
+                if progress == 0. {
+                    let first_tab = row.pieces.first().expect("initial tab row has ink");
+                    assert!(
+                        row.pieces
+                            .iter()
+                            .all(|piece| { matches!(&piece.ink, Ink::Tab) && piece.width > 0. })
+                    );
+                    let max_tabs =
+                        (f32::from(p.viewport.size.width) / first_tab.width).ceil() as usize;
+                    assert!(
+                        row.pieces.len() <= max_tabs,
+                        "initial row has {} tabs, expected at most {max_tabs}",
+                        row.pieces.len()
+                    );
+                } else {
+                    assert!(
+                        row.pieces.iter().any(|piece| {
+                            matches!(&piece.ink, Ink::Text(line, _) if !line.text.is_empty())
+                        }),
+                        "scrub {progress}: row has no text ink"
+                    );
+                }
+                last_deleted = Some(row);
+            }
+            assert!(
+                bottom >= p.viewport.bottom() - px(0.01),
+                "scrub {progress}: bottom gap"
+            );
+            let last = last_deleted.expect("visible deleted rows");
+            if progress == 1. {
+                let ink: String = last
+                    .pieces
+                    .iter()
+                    .filter_map(|piece| match &piece.ink {
+                        Ink::Text(line, _) => Some(line.text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(ink.ends_with("末尾"), "last visible deleted row: {ink:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn wrapped_deletion_tail_is_complete_on_reveal_and_cold_scrub() {
+    let paragraph = format!("开头{}末尾", "山川湖泊记录光谱变化".repeat(28));
+    let mut baseline = String::new();
+    for index in 0..4_000 {
+        writeln!(baseline, "baseline{index:04}").expect("write numbered line");
+    }
+    baseline.push_str(&paragraph);
+
+    for seek in ["reveal", "scrub"] {
+        with_wrapped_deletion(baseline.clone(), |p, bounds, layout| {
+            let bytes = layout(p, bounds);
+            assert!(bytes < 32 * 1024, "initial: {bytes} bytes");
+            assert_eq!(p.scroll_y, 0.);
+            if seek == "reveal" {
+                p.reveal(0, false);
+            } else {
+                p.scrub(1.);
+            }
+            let bytes = layout(p, bounds);
+            assert!(bytes < 32 * 1024, "{seek}: {bytes} bytes");
+
+            let mut text = String::new();
+            let mut wrapped_rows = 0;
+            let mut rows = p.rows().peekable();
+            let mut bottom = rows.peek().expect("visible tail rows").1;
+            assert!(bottom <= p.viewport.top(), "{seek}: blank above tail");
+            for (row, top) in rows {
+                assert!((f32::from(top - bottom)).abs() < 0.01, "{seek}: row gap");
+                bottom = top + px(row.height);
+                if row.kind == RowKind::Source {
+                    assert_eq!(row.lines, 0..1, "{seek}: source after deletion");
+                    assert_eq!(text, paragraph, "{seek}: wrapped tail");
+                    assert!(wrapped_rows > 1, "{seek}: paragraph must wrap");
+                    return;
+                }
+                let fragment = deleted_row_text(row);
+                if fragment.is_ascii() {
+                    assert!(text.is_empty(), "{seek}: numbered line inside tail");
+                } else {
+                    assert!(top >= p.viewport.top(), "{seek}: clipped paragraph");
+                    text.push_str(&fragment);
+                    wrapped_rows += 1;
+                }
+            }
+            panic!("{seek}: missing source after deletion");
+        });
+    }
+}
+
+#[test]
+fn half_megabyte_deleted_baseline_shapes_bounded_views_at_both_widths() {
+    const HALF: usize = 20_000;
+    let paragraph = format!("开头{}末尾OK", "光谱数据 Typst 15 ".repeat(34));
+    let mut baseline = String::with_capacity(560_763);
+    for index in 0..2 * HALF {
+        if index == HALF {
+            writeln!(baseline, "{paragraph}").expect("write paragraph");
+        }
+        writeln!(baseline, "baseline{index:05}").expect("write numbered line");
+    }
+    assert_eq!(baseline.len(), 560_763);
+    assert_eq!(baseline.lines().count(), 40_001);
+
+    with_wrapped_deletion(baseline, |p, bounds, layout| {
+        let check_budget = |bytes, phase| {
+            eprintln!("560,763-byte deletion, {phase}: shaped {bytes} bytes");
+            assert!(bytes > 0 && bytes < 32 * 1024, "{phase}: {bytes} bytes");
+        };
+        let check_top = |p: &SourceProjection| {
+            assert_eq!(p.scroll_y, 0.);
+            let mut bottom = p.viewport.top();
+            let mut count = 0;
+            for (index, (row, top)) in p.rows().enumerate() {
+                assert_eq!(row.kind, RowKind::Deleted);
+                assert!((f32::from(top - bottom)).abs() < 0.01);
+                assert_eq!(deleted_row_text(row), format!("baseline{index:05}"));
+                bottom = top + px(row.height);
+                count += 1;
+            }
+            assert!((20..=30).contains(&count), "{count} visible rows");
+            assert!(bottom >= p.viewport.bottom());
+        };
+
+        check_budget(layout(p, bounds), "initial");
+        check_top(p);
+        let width = p.viewport.size.width;
+        let narrower = Bounds::new(
+            bounds.origin,
+            size(bounds.size.width * 0.65, bounds.size.height),
+        );
+        check_budget(layout(p, narrower), "resize");
+        assert!(p.viewport.size.width < width);
+        check_top(p);
+
+        let step = p.rows().next().expect("top row").0.height;
+        p.scroll(0., (HALF - 1) as f32 * step);
+        layout(p, narrower);
+        let mut text = String::new();
+        let mut wrapped_rows = 0;
+        let mut bottom = p.viewport.top();
+        let mut rows = p.rows();
+        let (before, top) = rows.next().expect("row just before the paragraph");
+        assert_eq!(deleted_row_text(before), "baseline19999");
+        assert!((f32::from(top - bottom)).abs() < 0.01);
+        bottom = top + px(before.height);
+        loop {
+            let (row, top) = rows.next().expect("paragraph and the following line");
+            assert_eq!(row.kind, RowKind::Deleted);
+            assert!((f32::from(top - bottom)).abs() < 0.01);
+            assert!(row.width > 0. && px(row.width) <= p.viewport.size.width);
+            bottom = top + px(row.height);
+            let fragment = deleted_row_text(row);
+            if fragment == "baseline20000" {
+                assert!(bottom <= p.viewport.bottom());
+                break;
+            }
+            assert!(!fragment.is_empty());
+            text.push_str(&fragment);
+            wrapped_rows += 1;
+        }
+        assert_eq!(text, paragraph);
+        assert!(wrapped_rows > 1);
+        drop(rows);
+
+        p.scrub(1.);
+        layout(p, narrower);
+        let mut rows = p.rows().peekable();
+        let mut last = rows.next().expect("visible deleted rows at the bottom");
+        while rows
+            .peek()
+            .is_some_and(|(row, _)| row.kind == RowKind::Deleted)
+        {
+            last = rows.next().expect("next deleted row");
+        }
+        assert_eq!(last.0.kind, RowKind::Deleted);
+        assert_eq!(deleted_row_text(last.0), "baseline39999");
+        let (current, top) = rows.next().expect("source before actions");
+        assert_eq!(
+            (current.kind, current.lines.clone()),
+            (RowKind::Source, 0..1)
+        );
+        assert_eq!(top, last.1 + px(last.0.height));
+        let (action, top) = rows.next().expect("review actions");
+        assert_eq!(action.kind, RowKind::Actions(7));
+        let (next, next_top) = rows.next().expect("source after actions");
+        assert_eq!((next.kind, next.lines.clone()), (RowKind::Source, 1..2));
+        assert_eq!(next_top, top + px(action.height));
+        assert_eq!(rows.count(), 0);
+    });
+}
+
 #[test]
 fn applied_deletion_seeks_bounded_windows_through_middle_and_end() {
     for soft_wrap in [false, true] {
@@ -96,7 +523,13 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
             let mut p = std::mem::take(&mut view.projection);
             let font = p.font.clone().expect("mounted font");
             let bounds = view.ide.bounds.expect("mounted bounds");
+            SHAPED_BYTES.set(0);
             p.layout(view, bounds, font.clone(), w);
+            let bytes = SHAPED_BYTES.get();
+            eprintln!(
+                "300,000-CJK deletion, initial (soft_wrap={soft_wrap}): shaped {bytes} bytes"
+            );
+            assert!(bytes > 0 && bytes < 32 * 1024, "initial: {bytes} bytes");
             assert_eq!(p.scroll_y, 0.);
             assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted));
             let (first, top) = p.rows().next().expect("first deleted row");

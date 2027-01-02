@@ -530,10 +530,12 @@ fn applied_review_strikes_trimmed_deleted_ink_and_clip_at_the_viewport() {
 fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
     let replacement = "replacement";
     let source = "replacement\r\nunchanged";
-    let baseline = format!(
+    let first = format!(
         "开头{}末尾",
         "螺旋波等离子体模式转化与光谱测量数据分析 review ".repeat(14)
     );
+    let second = "第二段记录另一组光谱测量数据与重复实验。".repeat(5);
+    let baseline = format!("{first}\r\n{second}");
     let (_app, mut visual, editor) = mounted(source);
     let original = visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
@@ -585,7 +587,17 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
             fragments.push(fragment);
         }
         assert!(fragments.len() >= 2);
-        assert_eq!(fragments.concat(), baseline);
+        let mut first_bytes = 0;
+        let first_rows = fragments
+            .iter()
+            .take_while(|fragment| {
+                first_bytes += fragment.len();
+                first_bytes <= first.len()
+            })
+            .count();
+        assert!(first_rows > 1 && fragments.len() - first_rows > 1);
+        assert_eq!(fragments[..first_rows].concat(), first);
+        assert_eq!(fragments[first_rows..].concat(), second);
         assert_review_strikes(w, v, &strikes);
 
         let (row, top) = rows.next().expect("replacement after the deleted rows");
@@ -628,12 +640,15 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
     visual.update(|_, cx| {
         let v = editor.read(cx);
         let mut rows = v.projection.rows();
-        let (deleted, top) = rows.next().expect("single unwrapped deletion");
+        let (deleted, top) = rows.next().expect("first unwrapped deletion");
         assert_eq!(deleted.kind, RowKind::Deleted);
         assert!(px(deleted.width) > v.projection.viewport.size.width);
+        let (second_deleted, second_top) = rows.next().expect("second unwrapped deletion");
+        assert_eq!(second_deleted.kind, RowKind::Deleted);
+        assert!((f32::from(second_top - top) - deleted.height).abs() < 0.01);
         let (replacement, replacement_top) = rows.next().expect("replacement after deletion");
         assert_eq!(replacement.kind, RowKind::Source);
-        assert!((f32::from(replacement_top - top) - deleted.height).abs() < 0.01);
+        assert!((f32::from(replacement_top - second_top) - second_deleted.height).abs() < 0.01);
         assert!(rows.all(|(r, _)| r.kind != RowKind::Deleted));
     });
 }

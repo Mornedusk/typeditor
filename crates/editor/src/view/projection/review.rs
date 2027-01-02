@@ -1,11 +1,17 @@
 //! Review data indexes logical baseline lines. A measured band adds a
 //! sparse index of their continuations for the current wrapping width.
-use super::{Group, Piece, Row, RowKind, Shaper};
-use crate::view::{AppliedInlineHunk, RopeExt, text::line_end};
+use super::{Group, Piece, Row, RowKind, Shaper, shape::MAX_RUN};
+use crate::view::{AppliedInlineHunk, RopeExt, diff::Review, text::line_end};
 use rustc_hash::FxHashMap;
 use std::{ops::Range, rc::Rc};
 
 const ACTION_HEIGHT: f32 = 26.;
+const EXACT_BYTES: usize = 4 * MAX_RUN;
+
+pub(super) enum EndAnchor {
+    Group(f64),
+    Reveal,
+}
 
 #[derive(Default)]
 pub(super) struct Band {
@@ -13,27 +19,247 @@ pub(super) struct Band {
     suffix: usize,
     step: f64,
     epoch: u64,
-    wraps: Option<Rc<WrapIndex>>,
     window: Option<Range<f64>>,
     deleted: Option<Rc<Vec<Row>>>,
     actions: Option<Rc<Vec<Row>>>,
+    long_windows: Option<Rc<Vec<LongWindow>>>,
 }
 
-// Keep wrap offsets when a deletion scrolls out of the frame. A present
-// entry without offsets records that every baseline line fit on one row.
-#[derive(Default)]
-pub(super) struct WrapCache(FxHashMap<usize, Option<Rc<WrapIndex>>>);
-
-#[derive(Default)]
-struct WrapIndex {
-    lines: Vec<WrappedLine>,
-    breaks: Vec<usize>,
-}
-
-struct WrappedLine {
+struct LongWindow {
     logical: usize,
-    // Cumulative continuation count, also the end in WrapIndex::breaks.
-    end: usize,
+    first: usize,
+    bytes: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+pub(super) struct WrapCache(FxHashMap<usize, WrapIndex>);
+
+impl WrapCache {
+    pub fn release_window(&mut self, first: usize) {
+        if let Some(index) = self.0.get_mut(&first)
+            && !index.exact
+        {
+            index.breaks = FxHashMap::default();
+        }
+    }
+}
+
+struct WrapIndex {
+    exact: bool,
+    extra: usize,
+    // Sparse Fenwick tree. Each logical line contributes one implicit row.
+    sums: FxHashMap<usize, usize>,
+    continuations: FxHashMap<usize, usize>,
+    // Exact bands retain their breaks. Large bands retain the last window.
+    breaks: FxHashMap<usize, Rc<[usize]>>,
+}
+
+struct Deleted<'a> {
+    review: &'a Review,
+    hunks: &'a [AppliedInlineHunk],
+    base: usize,
+    count: usize,
+}
+
+impl<'a> Deleted<'a> {
+    fn new(review: &'a Review, hunks: &'a [AppliedInlineHunk]) -> Self {
+        let base = hunks.first().map_or(0, |h| review.deleted_prefix(h.id));
+        let count = hunks.last().map_or(0, |h| {
+            review.deleted_prefix(h.id) + review.deleted_lines(h.id).len() - base
+        });
+        Self {
+            review,
+            hunks,
+            base,
+            count,
+        }
+    }
+
+    fn hunk(&self, logical: usize) -> (&'a AppliedInlineHunk, &'a [usize], usize) {
+        let logical = self.base + logical;
+        let i = self.hunks.partition_point(|h| {
+            self.review.deleted_prefix(h.id) + self.review.deleted_lines(h.id).len() <= logical
+        });
+        let h = &self.hunks[i];
+        (
+            h,
+            self.review.deleted_lines(h.id),
+            self.review.deleted_prefix(h.id) - self.base,
+        )
+    }
+
+    fn line(&self, logical: usize) -> &'a str {
+        let (h, starts, first) = self.hunk(logical);
+        deleted_line(h, starts, logical - first)
+    }
+}
+
+impl WrapIndex {
+    fn new(shape: &Shaper, deleted: &Deleted) -> Self {
+        let mut index = Self {
+            exact: false,
+            extra: 0,
+            sums: FxHashMap::default(),
+            continuations: FxHashMap::default(),
+            breaks: FxHashMap::default(),
+        };
+        // One baseline byte per logical line is a lower bound. For smaller
+        // line counts, spend at most EXACT_BYTES probing nonempty hunks.
+        let mut largest = deleted.hunk(deleted.count / 2);
+        if deleted.count <= EXACT_BYTES {
+            let mut bytes = 0;
+            let mut logical = 0;
+            while logical < deleted.count {
+                let hunk = deleted.hunk(logical);
+                if hunk.0.baseline_removed.len() > largest.0.baseline_removed.len() {
+                    largest = hunk;
+                }
+                bytes += hunk.0.baseline_removed.len();
+                if bytes > EXACT_BYTES {
+                    break;
+                }
+                logical += hunk.1.len();
+            }
+            index.exact = logical == deleted.count;
+        } else {
+            for logical in [0, deleted.count - 1] {
+                let hunk = deleted.hunk(logical);
+                if hunk.0.baseline_removed.len() > largest.0.baseline_removed.len() {
+                    largest = hunk;
+                }
+            }
+        }
+        if index.exact {
+            let mut previous = ("", Rc::<[usize]>::from([]));
+            for logical in 0..deleted.count {
+                let text = deleted.line(logical);
+                if text != previous.0 {
+                    previous = (text, exact_breaks(shape, text));
+                }
+                let breaks = &previous.1;
+                if !breaks.is_empty() {
+                    index.record(deleted.count, logical, breaks.len());
+                    index.breaks.insert(logical, breaks.clone());
+                }
+            }
+        } else {
+            // A line occupying more than half of this hunk spans its byte
+            // midpoint, even when far outside the logical midpoint.
+            let (h, starts, first) = largest;
+            let line = starts.partition_point(|&at| at <= h.baseline_removed.len() / 2) - 1;
+            let text = deleted_line(h, starts, line);
+            if text.len() > MAX_RUN {
+                index.record(
+                    deleted.count,
+                    first + line,
+                    shape.deleted_estimate(text).saturating_sub(1),
+                );
+            }
+        }
+        index
+    }
+
+    fn record(&mut self, count: usize, logical: usize, extra: usize) {
+        if extra == 0 {
+            return;
+        }
+        self.continuations.insert(logical, extra);
+        self.extra += extra;
+        let mut i = logical + 1;
+        while i <= count {
+            *self.sums.entry(i).or_default() += extra;
+            i += i.isolate_lowest_one();
+        }
+    }
+
+    // Find the logical line containing a visual row and that line's top.
+    fn seek(&self, count: usize, row: usize) -> (usize, usize) {
+        let mut logical = 0;
+        let mut top = 0;
+        let mut bit = 1 << count.ilog2();
+        while bit != 0 {
+            let next = logical + bit;
+            if next <= count {
+                let end = top + bit + self.sums.get(&next).copied().unwrap_or(0);
+                if end <= row {
+                    logical = next;
+                    top = end;
+                }
+            }
+            bit >>= 1;
+        }
+        (logical, top)
+    }
+
+    fn rows(&self, logical: usize) -> usize {
+        1 + self.continuations.get(&logical).copied().unwrap_or(0)
+    }
+
+    fn refine(&mut self, shape: &Shaper, deleted: &Deleted, window: Range<usize>, reverse: bool) {
+        if self.exact || window.is_empty() {
+            return;
+        }
+        let row = if reverse {
+            window.end - 1
+        } else {
+            window.start
+        };
+        let (mut logical, top) = self.seek(deleted.count, row);
+        let mut edge = if reverse {
+            top + self.rows(logical)
+        } else {
+            top
+        };
+        let first = logical;
+        let mut lower = window.start;
+        while logical < deleted.count {
+            let text = deleted.line(logical);
+            let old = self.rows(logical);
+            if !self.breaks.contains_key(&logical) {
+                let (breaks, extra) = if text.len() > MAX_RUN {
+                    let extra = if old == 1 {
+                        shape.deleted_estimate(text).saturating_sub(1)
+                    } else {
+                        old - 1
+                    };
+                    (Rc::default(), extra)
+                } else {
+                    let breaks = exact_breaks(shape, text);
+                    let extra = breaks.len();
+                    (breaks, extra)
+                };
+                if old == 1 {
+                    self.record(deleted.count, logical, extra);
+                }
+                self.breaks.insert(logical, breaks);
+            }
+            let rows = self.rows(logical);
+            if reverse {
+                // New continuations grow toward the beginning. Relative
+                // to the end, the unvisited window also moves by that delta.
+                edge -= old;
+                lower += rows - old;
+                if edge <= lower || logical == 0 {
+                    break;
+                }
+                logical -= 1;
+            } else {
+                edge += rows;
+                if edge >= window.end {
+                    break;
+                }
+                logical += 1;
+            }
+        }
+        let measured = first.min(logical)..=first.max(logical);
+        self.breaks.retain(|line, _| measured.contains(line));
+    }
+}
+
+fn exact_breaks(shape: &Shaper, text: &str) -> Rc<[usize]> {
+    let mut breaks = Vec::new();
+    shape.deleted_breaks(text, |at| breaks.push(at));
+    breaks.into()
 }
 
 struct Anchors<'a> {
@@ -84,20 +310,10 @@ impl Band {
         first: usize,
         lines: usize,
         epoch: u64,
-        previous: Option<&Self>,
+        y: f64,
+        end: Option<EndAnchor>,
         cache: &mut WrapCache,
     ) -> Self {
-        // Projection drops the previous frame when width or typography changes.
-        if let Some(old) = previous.filter(|b| b.epoch == epoch) {
-            return Self {
-                prefix: old.prefix,
-                suffix: old.suffix,
-                step: old.step,
-                epoch,
-                wraps: old.wraps.clone(),
-                ..Self::default()
-            };
-        }
         let Some(review) = shape.review() else {
             return Self {
                 epoch,
@@ -105,61 +321,52 @@ impl Band {
             };
         };
         let anchors = Self::anchors(shape, first, lines);
-        let before = anchors.before();
-        let prefix = before
-            .first()
-            .zip(before.last())
-            .map_or(0, |(first, last)| {
-                review.deleted_prefix(last.id) + review.deleted_lines(last.id).len()
-                    - review.deleted_prefix(first.id)
-            });
-        let wraps = if shape.limit.is_finite() && prefix > 0 {
-            cache
+        let deleted = Deleted::new(review, anchors.before());
+        let mut prefix = deleted.count;
+        let suffix = anchors.after().len();
+        let step = shape.baseline_row_height();
+        if shape.limit.is_finite() && prefix > 0 {
+            let wraps = cache
                 .0
                 .entry(first)
-                .or_insert_with(|| Self::measure_wraps(shape, review, before))
-                .clone()
-        } else {
-            None
-        };
+                .or_insert_with(|| WrapIndex::new(shape, &deleted));
+            prefix += wraps.extra;
+            let height = f64::from(shape.viewport.size.height).max(1.);
+            let bottom = prefix as f64 * step;
+            let pad = step.max(f64::from(ACTION_HEIGHT)) * 2.;
+            // A width change can invalidate the previous prefix. Resolve
+            // the end window if the old seek now lies past the deletion.
+            let (top, reverse) = end.map_or_else(
+                || {
+                    if y >= bottom {
+                        ((bottom - height).max(0.), true)
+                    } else {
+                        (y, false)
+                    }
+                },
+                |end| {
+                    let top = match end {
+                        EndAnchor::Group(offset) => {
+                            bottom + offset + suffix as f64 * f64::from(ACTION_HEIGHT)
+                        }
+                        // A reveal can land anywhere from the first source
+                        // row to the document's clamped bottom.
+                        EndAnchor::Reveal => (bottom - height).max(0.),
+                    };
+                    (top, true)
+                },
+            );
+            let window = slots(top - pad..top + height + pad, 0., step, prefix);
+            wraps.refine(shape, &deleted, window, reverse);
+            prefix = deleted.count + wraps.extra;
+        }
         Self {
-            prefix: prefix + wraps.as_ref().map_or(0, |index| index.breaks.len()),
-            suffix: anchors.after().len(),
-            step: shape.baseline_row_height(),
+            prefix,
+            suffix,
+            step,
             epoch,
-            wraps,
             ..Self::default()
         }
-    }
-
-    fn measure_wraps(
-        shape: &Shaper,
-        review: &crate::view::diff::Review,
-        hunks: &[AppliedInlineHunk],
-    ) -> Option<Rc<WrapIndex>> {
-        let mut index = WrapIndex::default();
-        let base = review.deleted_prefix(hunks[0].id);
-        let mut previous = ("", 0..0);
-        for h in hunks {
-            let starts = review.deleted_lines(h.id);
-            let first = review.deleted_prefix(h.id) - base;
-            for i in 0..starts.len() {
-                let text = deleted_line(h, starts, i);
-                let start = index.breaks.len();
-                if text == previous.0 {
-                    index.breaks.extend_from_within(previous.1.clone());
-                } else {
-                    shape.deleted_breaks(text, |at| index.breaks.push(at));
-                    previous = (text, start..index.breaks.len());
-                }
-                let end = index.breaks.len();
-                if end > start {
-                    let logical = first + i;
-                    index.lines.push(WrappedLine { logical, end });
-                }
-            }
-        }
-        (!index.lines.is_empty()).then(|| Rc::new(index))
     }
 
     pub fn extra_rows(&self) -> usize {
@@ -171,7 +378,11 @@ impl Band {
     }
 
     pub fn extra_height(&self) -> f64 {
-        self.prefix_height() + self.suffix as f64 * f64::from(ACTION_HEIGHT)
+        self.prefix_height() + self.suffix_height()
+    }
+
+    pub fn suffix_height(&self) -> f64 {
+        self.suffix as f64 * f64::from(ACTION_HEIGHT)
     }
 
     pub fn prefix_rows(&self) -> usize {
@@ -206,12 +417,15 @@ impl Band {
         source: &Group,
         visible: Range<f64>,
         old: Option<&Self>,
+        cache: &WrapCache,
     ) {
         if self.extra_rows() == 0 {
             return;
         }
+        let old = old.filter(|old| old.epoch == self.epoch);
         if let Some(old) = old.filter(|old| {
-            old.epoch == self.epoch
+            old.prefix == self.prefix
+                && old.suffix == self.suffix
                 && old.window.as_ref().is_some_and(|window| {
                     window.start <= visible.start && visible.end <= window.end
                 })
@@ -219,18 +433,19 @@ impl Band {
             self.window = old.window.clone();
             self.deleted = old.deleted.clone();
             self.actions = old.actions.clone();
+            self.long_windows = old.long_windows.clone();
             return;
         }
         let pad = self.step.max(f64::from(ACTION_HEIGHT)) * 2.;
         let window = visible.start - pad..visible.end + pad;
-        let slot_range = |base: f64, step: f64, count: usize| {
-            let start = (((window.start - base) / step).floor() as usize).min(count);
-            let end = (((window.end - base) / step).ceil() as usize).min(count);
-            start..end
-        };
         let action_top = self.prefix_height() + source.metrics.height;
-        let deleted = slot_range(0., self.step, self.prefix);
-        let actions = slot_range(action_top, f64::from(ACTION_HEIGHT), self.suffix);
+        let deleted = slots(window.clone(), 0., self.step, self.prefix);
+        let actions = slots(
+            window.clone(),
+            action_top,
+            f64::from(ACTION_HEIGHT),
+            self.suffix,
+        );
         self.window = Some(window);
         if deleted.is_empty() && actions.is_empty() {
             return;
@@ -238,66 +453,90 @@ impl Band {
         let Some(review) = shape.review() else { return };
         let anchors = Self::anchors(shape, source.first, source.metrics.lines);
         if !deleted.is_empty() {
-            let hunks = anchors.before();
-            let base = review.deleted_prefix(hunks[0].id);
+            let baseline = Deleted::new(review, anchors.before());
+            let wraps = cache.0.get(&source.first);
             let mut rows = Vec::with_capacity(deleted.len());
-            let mut at = deleted.start;
-            let (wrapped, offsets) = self.wraps.as_deref().map_or((&[][..], &[][..]), |index| {
-                (index.lines.as_slice(), index.breaks.as_slice())
+            let mut long_windows = Vec::new();
+            let (mut logical, mut top) = wraps.map_or((deleted.start, deleted.start), |index| {
+                index.seek(baseline.count, deleted.start)
             });
-            let mut next_wrap = wrapped.partition_point(|w| w.logical + w.end < at);
-            let mut extra = next_wrap.checked_sub(1).map_or(0, |i| wrapped[i].end);
-            let mut logical = wrapped
-                .get(next_wrap)
-                .map_or(at - extra, |w| (at - extra).min(w.logical));
-            while at < deleted.end {
-                let i = hunks.partition_point(|h| {
-                    review.deleted_prefix(h.id) + review.deleted_lines(h.id).len() <= base + logical
-                });
-                let h = &hunks[i];
-                let starts = review.deleted_lines(h.id);
-                let first = review.deleted_prefix(h.id) - base;
-                for i in logical - first..starts.len() {
-                    let text = deleted_line(h, starts, i);
-                    let breaks =
-                        if let Some(w) = wrapped.get(next_wrap).filter(|w| w.logical == logical) {
-                            let breaks = &offsets[extra..w.end];
-                            extra = w.end;
-                            next_wrap += 1;
-                            breaks
-                        } else {
-                            &[]
-                        };
-                    let first_row = logical + extra - breaks.len();
-                    let end = deleted.end.min(logical + extra + 1);
-                    for part in at - first_row..end - first_row {
-                        let start = part.checked_sub(1).map_or(0, |i| breaks[i]);
-                        let stop = breaks.get(part).copied().unwrap_or(text.len());
-                        let mut row = virtual_row(
-                            RowKind::Deleted,
-                            anchors.start,
-                            source.first,
-                            at as f64 * self.step,
-                            self.step as f32,
-                            shape.baseline() as f32,
-                        );
-                        shape.deleted_ink(&text[start..stop], |ink, width| {
-                            row.pieces.push(Piece {
-                                source: row.source.clone(),
-                                x: row.width,
-                                width,
-                                ink,
-                            });
-                            row.width += width;
+            while top < deleted.end {
+                let text = baseline.line(logical);
+                let total = wraps.map_or(1, |index| index.rows(logical));
+                let parts = deleted.start.saturating_sub(top)..(deleted.end - top).min(total);
+                let mut emit = |part, bytes: Range<usize>| {
+                    let mut row = virtual_row(
+                        RowKind::Deleted,
+                        anchors.start,
+                        source.first,
+                        (top + part) as f64 * self.step,
+                        self.step as f32,
+                        shape.baseline() as f32,
+                    );
+                    shape.deleted_ink(&text[bytes], |ink, width| {
+                        row.pieces.push(Piece {
+                            source: row.source.clone(),
+                            x: row.width,
+                            width,
+                            ink,
                         });
-                        rows.push(row);
-                        at += 1;
+                        row.width += width;
+                    });
+                    rows.push(row);
+                };
+                if wraps.is_some_and(|index| !index.exact) && text.len() > MAX_RUN {
+                    let anchor = old
+                        .and_then(|old| old.long_windows.as_deref())
+                        .and_then(|windows| {
+                            windows
+                                .binary_search_by_key(&logical, |w| w.logical)
+                                .ok()
+                                .map(|i| &windows[i])
+                        })
+                        .filter(|w| {
+                            w.first <= parts.start && parts.start - w.first <= w.bytes.len()
+                        })
+                        .and_then(|w| {
+                            let i = (parts.start - w.first).min(w.bytes.len().checked_sub(1)?);
+                            Some((w.first + i, w.bytes[i].start))
+                        });
+                    let estimate = if total == 1 {
+                        shape.deleted_estimate(text).max(1)
+                    } else {
+                        total
+                    };
+                    let bytes = shape.deleted_window(text, parts.clone(), estimate, anchor);
+                    for (i, part) in parts.clone().enumerate() {
+                        emit(part, bytes.get(i).cloned().unwrap_or(0..0));
                     }
-                    logical += 1;
-                    if at == deleted.end {
-                        break;
+                    long_windows.push(LongWindow {
+                        logical,
+                        first: parts.start,
+                        bytes,
+                    });
+                } else {
+                    let measured;
+                    let breaks: &[usize] = match wraps {
+                        Some(index) if let Some(breaks) = index.breaks.get(&logical) => breaks,
+                        Some(index) if !index.exact => {
+                            // A source reveal can move the viewport after
+                            // measurement. Compute exact slices even there.
+                            measured = exact_breaks(shape, text);
+                            &measured
+                        }
+                        _ => &[],
+                    };
+                    for part in parts {
+                        let start = part.checked_sub(1).map_or(0, |i| breaks[i]);
+                        let end = breaks.get(part).copied().unwrap_or(text.len());
+                        emit(part, start..end);
                     }
                 }
+                logical += 1;
+                top += total;
+            }
+            if !long_windows.is_empty() {
+                self.long_windows = Some(Rc::new(long_windows));
             }
             self.deleted = Some(Rc::new(rows));
         }
@@ -330,6 +569,12 @@ impl Band {
             }
         }
     }
+}
+
+fn slots(window: Range<f64>, base: f64, step: f64, count: usize) -> Range<usize> {
+    let start = (((window.start - base) / step).floor() as usize).min(count);
+    let end = (((window.end - base) / step).ceil() as usize).min(count);
+    start..end
 }
 
 fn deleted_line<'a>(h: &'a AppliedInlineHunk, starts: &[usize], line: usize) -> &'a str {

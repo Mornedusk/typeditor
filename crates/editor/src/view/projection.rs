@@ -919,6 +919,8 @@ impl SourceProjection {
         shape: &Shaper,
         y: f64,
         target: Option<(usize, Option<f64>)>,
+        end: Option<f64>,
+        revealing: bool,
     ) -> FrameGroup {
         let lines = self
             .joined
@@ -930,19 +932,36 @@ impl SourceProjection {
             .ok()
             .map(|i| &self.frame[i])
             .filter(|g| g.metrics.lines == lines.len());
+        let end = end.filter(|_| shape.review().is_some()).map(|scroll| {
+            let source_height =
+                previous.map_or_else(|| shape.baseline_row_height(), |g| g.source.metrics.height);
+            scroll - self.tree.line(shape.text, lines.end).height + source_height
+        });
+        let review_end = if revealing {
+            Some(review::EndAnchor::Reveal)
+        } else {
+            end.map(review::EndAnchor::Group)
+        };
         let review = review::Band::measure(
             shape,
             line,
             lines.len(),
             self.replacements_epoch,
-            previous.map(|g| &g.review),
+            y,
+            review_end,
             &mut self.review_wraps,
         );
+        let source_y = end
+            .filter(|_| review.prefix_rows() > 0 && y.is_finite())
+            .map_or_else(
+                || y - review.prefix_height(),
+                |end| end + review.suffix_height(),
+            );
         let source = shape.group(
             lines,
             previous.map(|g| &g.source),
             self.scroll_x,
-            y - review.prefix_height(),
+            source_y,
             target,
         );
         let group = FrameGroup { source, review };
@@ -961,7 +980,14 @@ impl SourceProjection {
         start: &mut Metrics,
     ) -> f64 {
         let previous = self.tree.line(shape.text, start.lines - 1);
-        let group = self.measure(previous.lines, shape, f64::INFINITY, None);
+        let group = self.measure(
+            previous.lines,
+            shape,
+            f64::INFINITY,
+            None,
+            Some(self.scroll_y),
+            false,
+        );
         let delta = previous.height + group.metrics().height - start.height;
         *start = previous;
         frame.push_front(group);
@@ -1008,9 +1034,21 @@ impl SourceProjection {
         );
         let resized = self.viewport.size.width != shape.viewport.size.width;
         let anchor = std::mem::take(&mut self.anchor);
+        let at_end =
+            shape.review().is_some() && self.scroll_y > 0. && self.scroll_y == self.max_scroll();
         let lock = match anchor {
             ViewAnchor::KeepScroll => None,
             ViewAnchor::Pin(byte, y) => Some((byte, y)),
+            ViewAnchor::Infer
+                if resized
+                    && self.scroll_y == 0.
+                    && self
+                        .frame
+                        .front()
+                        .is_some_and(|g| g.review.prefix_rows() > 0) =>
+            {
+                None
+            }
             ViewAnchor::Infer if resized => self.first_lock(),
             ViewAnchor::Infer => self.lock(head),
         };
@@ -1067,7 +1105,15 @@ impl SourceProjection {
                 };
                 (byte, align)
             });
-        let group = self.measure(prefix.lines, &shape, self.scroll_y - prefix.height, focus);
+        let stick_to_end = at_end && target.is_none();
+        let group = self.measure(
+            prefix.lines,
+            &shape,
+            self.scroll_y - prefix.height,
+            focus,
+            stick_to_end.then_some(self.scroll_y),
+            reveal.is_some(),
+        );
         if let Some(byte) = target {
             let row = group.row(byte, self.upstream == Some(byte));
             let top = prefix.height + group.review.prefix_height() + row.top;
@@ -1091,22 +1137,35 @@ impl SourceProjection {
                     .min(x)
                     .max(x + 6. - f32::from(self.viewport.size.width));
             }
-        } else {
+        } else if !stick_to_end {
             // A manual scroll can arrive while the tall row under the
             // viewport shrinks. Don't shape the entire newly exposed gap.
             self.scroll_y = self
                 .scroll_y
                 .min(prefix.height + group.metrics().height - 1.);
         }
+        if stick_to_end {
+            self.scroll_y = self.max_scroll();
+        }
         self.scroll_y = self.scroll_y.clamp(0., self.max_scroll());
         let mut next = prefix.lines + group.metrics.lines;
         let mut bottom = prefix.height + group.metrics().height;
         frame.push_back(group);
         while next < text.lines_len() && bottom < self.scroll_y + height + margin {
-            let g = self.measure(next, &shape, self.scroll_y - bottom, None);
+            let g = self.measure(
+                next,
+                &shape,
+                self.scroll_y - bottom,
+                None,
+                stick_to_end.then_some(self.scroll_y),
+                false,
+            );
             next += g.metrics.lines;
             bottom += g.metrics().height;
             frame.push_back(g);
+            if stick_to_end {
+                self.scroll_y = self.max_scroll();
+            }
         }
         self.scroll_y = self.scroll_y.min(self.max_scroll());
         while start.lines > 0 && start.height > self.scroll_y - margin {
@@ -1130,8 +1189,21 @@ impl SourceProjection {
                     .map(|old| &old.review)
             };
             let top = self.scroll_y - y;
-            g.review.layout(&shape, &g.source, top..top + height, old);
+            g.review.layout(
+                &shape,
+                &g.source,
+                top..top + height,
+                old,
+                &self.review_wraps,
+            );
             y += g.metrics().height;
+        }
+        for old in &self.frame {
+            if old.review.prefix_rows() > 0
+                && frame.binary_search_by_key(&old.first, |g| g.first).is_err()
+            {
+                self.review_wraps.release_window(old.first);
+            }
         }
         self.replacements = items;
         std::mem::swap(&mut self.frame, &mut frame);

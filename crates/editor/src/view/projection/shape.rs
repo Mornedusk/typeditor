@@ -4,10 +4,11 @@ use super::{
     RopeExt, Row, ShapedLine, SyntaxSpan, Window, point, px, size,
 };
 use gpui::{Font, FontStyle, FontWeight, SharedString, TextRun, rgb};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 mod band;
 use super::ReplacementKind;
 pub(in crate::view) use band::{ClusterIndex, MAX_CLUSTER};
+pub(super) const MAX_RUN: usize = band::MAX_RUN;
 
 struct Cluster {
     bytes: Range<usize>,
@@ -388,6 +389,173 @@ impl<'a> Shaper<'a> {
         f64::from(geometry(self.ascent, self.descent, self.step).0)
     }
 
+    // Measure whole rows, leaving out the partial row at the sample edge.
+    // For repeated scalars, one glyph gives a cheap bound on the probe size.
+    fn deleted_sample<'t>(&self, text: &'t str) -> (usize, Option<&'t str>) {
+        let Some(ch) = text.chars().next() else {
+            return (1, None);
+        };
+        let scalar = &text[..ch.len_utf8()];
+        let width = if ch == '\t' {
+            self.tab
+        } else {
+            f32::from(self.shape(scalar, self.text.len()).width)
+        };
+        let max_probe = (self.limit / width).ceil() as usize;
+        let probe = max_probe
+            .saturating_add(1)
+            .saturating_mul(scalar.len())
+            .min(MAX_RUN);
+        let end = deleted_boundary(text, probe.min(text.len())).unwrap_or(0);
+        if end > scalar.len() && deleted_repeats(&text[..end], scalar) {
+            let mut first = 0;
+            self.deleted_breaks(&text[..end], |at| {
+                if first == 0 {
+                    first = at;
+                }
+            });
+            if first > 0 {
+                return (first, Some(scalar));
+            }
+        }
+
+        let end = deleted_boundary(text, MAX_RUN.min(text.len())).unwrap_or(0);
+        let mut last = 0;
+        let mut breaks = 0;
+        self.deleted_breaks(&text[..end], |at| {
+            last = at;
+            breaks += 1;
+        });
+        (
+            last.checked_div(breaks)
+                .unwrap_or_else(|| MAX_RUN.min(text.len()).max(1)),
+            None,
+        )
+    }
+
+    pub(super) fn deleted_estimate(&self, text: &str) -> usize {
+        let (bytes, _) = self.deleted_sample(text);
+        text.len().div_ceil(bytes).max(1)
+    }
+
+    pub(super) fn deleted_window(
+        &self,
+        text: &str,
+        rows: Range<usize>,
+        total: usize,
+        anchor: Option<(usize, usize)>,
+    ) -> Vec<Range<usize>> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let (bytes, repeat) = self.deleted_sample(text);
+        if let Some(scalar) = repeat {
+            let edge = |row: usize| row.saturating_mul(bytes).min(text.len());
+            let (start, end) = (edge(rows.start), edge(rows.end));
+            if start < end
+                && total == text.len().div_ceil(bytes)
+                && deleted_boundary(text, start) == Some(start)
+                && deleted_boundary(text, end) == Some(end)
+                && deleted_repeats(&text[start..end], scalar)
+            {
+                return rows.map(|i| edge(i)..edge(i + 1)).collect();
+            }
+        }
+
+        // The estimate locates a cold seek. A tab-heavy prefix followed
+        // by CJK can have a very different byte density from the viewport.
+        // As in deleted_ink, allow one full UTF-8 scalar per nominal column
+        // plus context for the grapheme crossing the window's last edge.
+        let columns = (self.limit / self.advance).ceil() as usize;
+        let per_row = columns.saturating_mul(char::MAX.len_utf8()).min(MAX_RUN);
+        let requested = rows.len();
+        let anchor = anchor.filter(|&(row, byte)| row <= rows.start && text.is_char_boundary(byte));
+        let (seek, skip) = anchor.map_or(
+            (rows.start.saturating_mul(bytes).min(text.len()), 0),
+            |(row, byte)| (byte, rows.start - row),
+        );
+        let needed = requested + skip;
+        // One normal cluster per column is the worst case for a row of
+        // monospace bases with non-advancing marks. MAX_RUN limits a single
+        // shaping call, while one such row may span several calls.
+        let cap = needed
+            .saturating_mul(columns)
+            .saturating_add(1)
+            .saturating_mul(MAX_CLUSTER)
+            .min(text.len());
+        let mut extent = needed
+            .saturating_mul(per_row)
+            .saturating_add(MAX_CLUSTER)
+            .min(cap);
+        let at_eof = rows.end == total && rows.start > 0;
+        // Preserve a measured wrap phase all the way to EOF. Only backfill
+        // from the tail if the seek cannot cover the requested final rows.
+        let remaining = text.len() - seek;
+        let mut backfill = at_eof && remaining > cap;
+        let mut edges = Vec::with_capacity(needed + 1);
+        loop {
+            let begin = if backfill { text.len() - extent } else { seek };
+            let Some(start) = (if !backfill && anchor.is_some() {
+                Some(begin)
+            } else {
+                deleted_boundary(text, begin)
+            }) else {
+                return Vec::new();
+            };
+            let limit = begin.saturating_add(extent).min(text.len());
+            let end = deleted_boundary(text, limit).unwrap_or_else(|| {
+                let probe = &text[start..text.floor_char_boundary(limit)];
+                probe
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(start, |(at, _)| start + at)
+            });
+            edges.clear();
+            edges.push(start);
+            self.deleted_breaks(&text[start..end], |at| edges.push(start + at));
+            if end == text.len() && start < end {
+                edges.push(end);
+            }
+            if edges.len() > needed {
+                if at_eof && end < text.len() && !backfill {
+                    // The measured suffix contains more rows than the cold
+                    // estimate. A bottom scrub must still include its end.
+                    backfill = true;
+                    continue;
+                }
+                break;
+            }
+            if end == text.len() && start > 0 && !backfill {
+                backfill = true;
+                continue;
+            }
+            // Dense combining text may need multiple scalars per column.
+            // Grow only until the measured rows fill the viewport.
+            if extent == cap {
+                if start == end && start < text.len() {
+                    // A single exceptional grapheme spans the entire probe.
+                    let sample = text[start..]
+                        .char_indices()
+                        .nth(8)
+                        .map_or(text.len(), |(i, _)| start + i);
+                    edges.push(sample);
+                }
+                break;
+            }
+            extent = extent.saturating_mul(2).min(cap);
+        }
+        let first = if backfill || (at_eof && anchor.is_none()) {
+            edges.len().saturating_sub(requested + 1)
+        } else {
+            skip.min(edges.len())
+        };
+        edges[first..]
+            .windows(2)
+            .take(requested)
+            .map(|edge| edge[0]..edge[1])
+            .collect()
+    }
+
     pub(super) fn deleted_breaks(&self, text: &str, mut emit: impl FnMut(usize)) {
         let mut pen = 0.;
         let mut occupied = false;
@@ -476,7 +644,13 @@ impl<'a> Shaper<'a> {
     }
 
     fn tab_advance(&self, pen: f32) -> f32 {
-        self.tab - pen.rem_euclid(self.tab)
+        let width = self.tab - pen.rem_euclid(self.tab);
+        if pen + width == pen {
+            // This stop rounds to the current pen, so advance to the following stop.
+            width + self.tab
+        } else {
+            width
+        }
     }
 
     fn build(&self, lines: &Range<usize>, band: Range<usize>, origin: f64, tail: usize) -> Group {
@@ -581,6 +755,47 @@ struct Builder<'a> {
 fn geometry(ascent: f32, descent: f32, step: f32) -> (f32, f32) {
     let height = (ascent + descent).max(step);
     (height, ascent + (height - ascent - descent) * 0.5)
+}
+
+fn deleted_repeats(text: &str, scalar: &str) -> bool {
+    let chunks = text.as_bytes().chunks_exact(scalar.len());
+    chunks.remainder().is_empty() && chunks.into_iter().all(|bytes| bytes == scalar.as_bytes())
+}
+
+fn deleted_boundary(text: &str, byte: usize) -> Option<usize> {
+    let byte = text.floor_char_boundary(byte);
+    if byte == 0 || byte == text.len() {
+        return Some(byte);
+    }
+    // Regional indicators pair from the start of their run. Look back one
+    // shaping run when checking a flag so nearby resets take precedence.
+    let regional = |ch| ('\u{1f1e6}'..='\u{1f1ff}').contains(&ch);
+    let lookbehind = if text[byte..].starts_with(regional) && text[..byte].ends_with(regional) {
+        MAX_RUN
+    } else {
+        MAX_CLUSTER + 4
+    };
+    let start = text.floor_char_boundary(byte.saturating_sub(lookbehind));
+    let end = text.floor_char_boundary(byte.saturating_add(4).min(text.len()));
+    let chunk = &text[start..end];
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    match cursor.is_boundary(chunk, start) {
+        Ok(true) => Some(byte),
+        Ok(false) => cursor.prev_boundary(chunk, start).ok().flatten(),
+        Err(unicode_segmentation::GraphemeIncomplete::PreContext(_)) if lookbehind == MAX_RUN => {
+            // A pure flag line has two four-byte indicators per flag. With
+            // matching prefix and local samples, use its parity for a cold
+            // estimate. A reset in the skipped middle can shift the phase.
+            let scalar = '\u{1f1e6}'.len_utf8();
+            let prefix = text.floor_char_boundary(start.min(MAX_CLUSTER));
+            (prefix > 0
+                && byte.is_multiple_of(scalar)
+                && text[..prefix].chars().all(regional)
+                && text[start..byte].chars().all(regional))
+            .then_some(byte - byte % (2 * scalar))
+        }
+        Err(_) => None,
+    }
 }
 
 // Shape at most one source-sized run at a time. An exceptional grapheme
@@ -971,6 +1186,19 @@ impl Wrap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_seek_backs_up_to_the_start_of_a_combining_grapheme() {
+        let text = "界ae\u{301}\tאב".repeat(4096);
+        let start = "界ae\u{301}\tאב".len() * 4000;
+        let combined = start + "界a".len();
+        let mark = combined + 1;
+        let next = combined + "e\u{301}".len();
+        assert_eq!(deleted_boundary(&text, start + 1), Some(start));
+        assert_eq!(deleted_boundary(&text, mark), Some(combined));
+        assert_eq!(deleted_boundary(&text, mark + 1), Some(combined));
+        assert_eq!(deleted_boundary(&text, next), Some(next));
+    }
 
     #[test]
     fn baseline_centers_only_unused_leading() {

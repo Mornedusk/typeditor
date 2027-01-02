@@ -1,6 +1,7 @@
 use super::*;
 use gpui_component::{Icon, Sizable, spinner::Spinner};
 use typeditor_ai::{PlanStep, PlanStepStatus, ToolKind, ToolLocation};
+use typeditor_theme::ui::{BadgeTone, ControlSize, TextSize, UiBadge, UiButton, UiDisclosure};
 
 // The adapter uses a 16 KiB budget for tool snippets and locations. Apply the
 // same aggregate budget to plan rows, counting their metadata as well as text.
@@ -34,23 +35,14 @@ impl Workbench {
         let failed = step.failed();
         let status = step.status.as_deref().and_then(tool_status);
         let active = running && !step.done && !failed && status != Some(K::ChatPlanPending);
-        let (glyph, ink) = if failed {
-            ("error", palette.crimson)
+        let (glyph, tone, ink) = if failed {
+            ("error", BadgeTone::Danger, palette.crimson)
         } else if step.done {
-            ("check", palette.emerald)
+            ("check", BadgeTone::Success, palette.emerald)
         } else if active {
-            ("clock", palette.blue)
+            ("clock", BadgeTone::Info, palette.blue)
         } else {
-            ("clock", palette.neutral)
-        };
-        let state = if active && !self.settings.reduce {
-            Spinner::new()
-                .icon(Icon::default().path("icons/spinner.svg"))
-                .with_size(px(14.))
-                .color(rgb(ink).into())
-                .into_any_element()
-        } else {
-            chrome::icon(glyph, 14., ink).into_any_element()
+            ("clock", BadgeTone::Neutral, palette.neutral)
         };
         let elapsed = step
             .completed_at
@@ -79,19 +71,42 @@ impl Workbench {
         };
         heading.push_str(" · ");
         heading.push_str(self.tr.text(status));
-        let header = row()
-            .id(("tool-header", index))
+        let animated = active && !self.settings.reduce;
+        let badge = UiBadge::new(mode, ui.bg_editor, tone, self.t(status)).text_size(TextSize::Xs);
+        let badge = if animated { badge } else { badge.icon(glyph) };
+        let header = if step.has_details() {
+            UiDisclosure::new(
+                ("tool-header", index),
+                mode,
+                ui.bg_editor,
+                heading.clone(),
+                step.expanded,
+            )
+            .frame()
+            .justify_start()
+            .on_click(cx.listener(move |s, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(step) = s.chat_tool_mut(turn, index)
+                    && step.has_details()
+                {
+                    step.expanded = !step.expanded;
+                    s.notify_assistant(cx);
+                }
+            }))
+        } else {
+            row().id(("tool-header", index)).aria_label(heading.clone())
+        };
+        let header = header
             .debug_selector(move || format!("tool-header-{turn}-{index}"))
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .px(px(6.))
-            .gap(px(6.))
-            .rounded(px(5.))
+            .gap(px(4.))
+            .whitespace_nowrap()
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(rgb(ui.text_secondary))
-            .aria_label(heading.clone())
             .tooltip(move |w, cx| Tooltip::new(heading.clone()).build(w, cx))
             .child(chrome::icon(kind_icon, 14., ui.text_secondary).flex_shrink_0())
             .child(
@@ -104,14 +119,29 @@ impl Workbench {
                     .child(name),
             )
             .child(div().min_w_0().flex_1().truncate().child(summary))
-            .child(div().size(px(14.)).flex_shrink_0().child(state))
-            .child(div().flex_shrink_0().text_size(px(11.)).child(duration))
+            .when(animated, |d| {
+                d.child(
+                    div().size(px(14.)).flex_shrink_0().child(
+                        Spinner::new()
+                            .icon(Icon::default().path("icons/spinner.svg"))
+                            .with_size(px(14.))
+                            .color(rgb(ink).into()),
+                    ),
+                )
+            })
+            .child(badge.build())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(TextSize::Xs.px()))
+                    .child(duration),
+            )
             .when_some(step.exit_code, |d, code| {
                 d.child(
                     div()
                         .debug_selector(move || format!("tool-exit-{turn}-{index}-{code}"))
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(TextSize::Xs.px()))
                         .text_color(rgb(ink))
                         .child(
                             self.tr
@@ -121,25 +151,18 @@ impl Workbench {
                 )
             })
             .when(step.has_details(), |d| {
-                keyboard_focus(d, mode)
-                    .tab_index(0)
-                    .role(Role::Button)
-                    .aria_expanded(step.expanded)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(ui.bg_editor)))
-                    .child(
-                        chrome::icon(disclosure_icon(step.expanded), 14., palette.neutral)
-                            .flex_shrink_0(),
+                d.child(
+                    chrome::icon(
+                        if step.expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        14.,
+                        palette.neutral,
                     )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(step) = s.chat_tool_mut(turn, index)
-                            && step.has_details()
-                        {
-                            step.expanded = !step.expanded;
-                            s.notify_assistant(cx);
-                        }
-                    }))
+                    .flex_shrink_0(),
+                )
             });
         col()
             .id(SharedString::from(format!("tool-{turn}-{index}")))
@@ -236,7 +259,10 @@ impl Workbench {
                                     .font_family("monospace")
                                     .child(input.clone()),
                             )
-                            .child(copy),
+                            .child(CopyText {
+                                host: ui.bg_elevated,
+                                ..copy
+                            }),
                     );
                 }
                 details.child(
@@ -262,32 +288,29 @@ impl Workbench {
                     .text_color(rgb(ui.text_secondary))
                     .when(execute, |heading| {
                         heading.child(
-                            keyboard_focus(row().id("tool-output-toggle"), mode)
-                                .debug_selector(move || {
-                                    format!("tool-output-toggle-{turn}-{index}")
-                                })
-                                .h_full()
-                                .px(px(4.))
-                                .gap(px(4.))
-                                .rounded(px(4.))
-                                .tab_index(0)
-                                .role(Role::Button)
-                                .aria_expanded(step.output_open)
-                                .cursor_pointer()
-                                .hover(move |d| d.bg(rgb(ui.bg_editor)))
-                                .child(chrome::icon(
-                                    disclosure_icon(step.output_open),
-                                    12.,
-                                    ui.text_secondary,
-                                ))
-                                .child(label.clone())
-                                .on_click(cx.listener(move |s, _, _, cx| {
+                            UiDisclosure::new(
+                                "tool-output-toggle",
+                                mode,
+                                ui.bg_editor,
+                                label.clone(),
+                                step.output_open,
+                            )
+                            .size(ControlSize::Sm)
+                            .text_size(TextSize::Sm)
+                            .with_label()
+                            .build()
+                            .debug_selector(move || format!("tool-output-toggle-{turn}-{index}"))
+                            .px(px(4.))
+                            .gap(px(4.))
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
                                     cx.stop_propagation();
                                     if let Some(step) = s.chat_tool_mut(turn, index) {
                                         step.output_open = !step.output_open;
                                         s.notify_assistant(cx);
                                     }
-                                })),
+                                },
+                            )),
                         )
                     })
                     .when(!execute, |heading| heading.child(label))
@@ -350,19 +373,17 @@ impl Workbench {
         } else {
             path_label
         };
-        keyboard_focus(row().id(("tool-location", j)), mode)
+        UiButton::new(("tool-location", j), mode, ui.bg_editor, label.clone())
+            .text_size(TextSize::Sm)
+            .frame()
+            .justify_start()
             .debug_selector(move || format!("tool-location-{turn}-{index}-{j}"))
-            .h(px(ROW_HEIGHT))
             .min_w_0()
             .flex_shrink_0()
             .gap(px(4.))
             .px(px(4.))
-            .rounded(px(4.))
-            .tab_index(0)
             .role(Role::Link)
-            .cursor_pointer()
             .text_color(rgb(ink))
-            .hover(move |d| d.bg(rgb(ui.bg_editor)))
             .tooltip({
                 let label = label.clone();
                 move |w, cx| Tooltip::new(label.clone()).build(w, cx)
@@ -400,7 +421,6 @@ impl Workbench {
     pub(super) fn plan_card(&self, turn: usize, index: usize, steps: &[PlanStep]) -> Div {
         let mode = self.theme.mode();
         let ui = self.ui();
-        let palette = mode.surfaces();
         let mut remaining = DISPLAY_BYTES;
         let mut rows = col()
             .id(SharedString::from(format!("plan-rows-{turn}-{index}")))
@@ -416,12 +436,11 @@ impl Workbench {
                 .content
                 .floor_char_boundary(text_budget.min(step.content.len()));
             remaining = text_budget - end;
-            let (icon, ink, status) = match step.status {
-                PlanStepStatus::Pending => ("radio", palette.neutral, K::ChatPlanPending),
-                PlanStepStatus::InProgress => ("play-outline", palette.blue, K::ChatPlanActive),
-                PlanStepStatus::Completed => ("check", palette.emerald, K::ChatPlanDone),
+            let (icon, tone, status) = match step.status {
+                PlanStepStatus::Pending => ("radio", BadgeTone::Neutral, K::ChatPlanPending),
+                PlanStepStatus::InProgress => ("play-outline", BadgeTone::Info, K::ChatPlanActive),
+                PlanStepStatus::Completed => ("check", BadgeTone::Success, K::ChatPlanDone),
             };
-            let label = self.t(status);
             let mut content = step.content[..end].replace(['\r', '\n'], " ");
             if end < step.content.len() {
                 content.push('…');
@@ -433,14 +452,12 @@ impl Workbench {
                     .flex_shrink_0()
                     .px(px(6.))
                     .gap(px(6.))
-                    .child(chrome::icon(icon, 14., ink).flex_shrink_0())
                     .child(div().min_w_0().flex_1().truncate().child(content))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(rgb(ui.text_secondary))
-                            .child(label),
+                        UiBadge::new(mode, ui.bg_elevated, tone, self.t(status))
+                            .text_size(TextSize::Xs)
+                            .icon(icon)
+                            .build(),
                     ),
             );
             if end < step.content.len() {
@@ -468,14 +485,6 @@ impl Workbench {
                     .child(self.t(K::ChatPlan)),
             )
             .child(rows)
-    }
-}
-
-fn disclosure_icon(open: bool) -> &'static str {
-    if open {
-        "chevron-down"
-    } else {
-        "chevron-right"
     }
 }
 
@@ -817,12 +826,23 @@ mod tests {
         v.run_until_parked();
         assert!(v.debug_bounds("tool-command-0-0").is_some());
         assert!(v.debug_bounds("tool-output-body-0-0").is_some());
-        for selector in ["tool-header-0-0", "tool-output-toggle-0-0"] {
+        for (selector, elevated) in [
+            ("tool-header-0-0", false),
+            ("tool-output-toggle-0-0", false),
+            ("tool-copy-input-0-0", true),
+        ] {
             let bounds = v.debug_bounds(selector).unwrap();
             let has_wash = |v: &mut gpui::VisualTestContext| {
                 v.update(|w, cx| {
                     let rect = w.pixel_snap_bounds(bounds).scale(w.scale_factor());
-                    let paint = rgb(shell.read(cx).ui().bg_editor).into();
+                    let shell = shell.read(cx);
+                    let ui = shell.ui();
+                    let host = if elevated {
+                        ui.bg_elevated
+                    } else {
+                        ui.bg_editor
+                    };
+                    let paint = rgb(shell.theme.hover_surface(host)).into();
                     w.painted_quads()
                         .iter()
                         .any(|q| q.bounds == rect && q.background == paint)

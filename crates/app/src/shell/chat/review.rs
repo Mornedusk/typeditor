@@ -684,36 +684,48 @@ impl Workbench {
                     .h(px(26.))
                     .flex_shrink_0()
                     .child(
-                        self.chat_action(
-                            "review-toggle",
-                            if review.expanded {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            label,
-                            false,
+                        Self::bind_action(
+                            UiDisclosure::new(
+                                "review-toggle",
+                                self.theme.mode(),
+                                self.ui().bg_elevated,
+                                label,
+                                review.expanded,
+                            )
+                            .size(ControlSize::Sm)
+                            .text_size(TextSize::Sm)
+                            .with_label()
+                            .build()
+                            .gap(px(4.))
+                            .line_height(px(18.))
+                            .debug_selector(|| "review-toggle".into()),
                             cx,
                             |s, _, cx| {
                                 s.assistant.review.expanded ^= true;
                                 s.notify_assistant(cx)
                             },
                         )
-                        .h(px(24.))
                         .flex_shrink(1.)
                         .min_w_0(),
                     )
                     .child(spacer())
                     .child(
-                        self.chat_action(
-                            "submit-review",
-                            "send",
-                            self.t(K::SubmitComments),
-                            false,
+                        Self::bind_action(
+                            UiButton::new(
+                                "submit-review",
+                                self.theme.mode(),
+                                self.ui().bg_elevated,
+                                self.t(K::SubmitComments),
+                            )
+                            .size(ControlSize::Sm)
+                            .text_size(TextSize::Sm)
+                            .icon("send")
+                            .build()
+                            .gap(px(4.))
+                            .line_height(px(18.)),
                             cx,
                             |s, w, cx| s.submit_prompt(true, w, cx),
                         )
-                        .h(px(24.))
                         .debug_selector(|| "submit-review".into()),
                     ),
             )

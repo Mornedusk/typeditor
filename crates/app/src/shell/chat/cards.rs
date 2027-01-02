@@ -2,6 +2,10 @@
 use super::*;
 use typeditor_ai::{ApprovalKind, ApprovalRequest, QuestionRequest};
 use typeditor_theme::contracts::{MotionPhase, MotionTokens};
+use typeditor_theme::ui::{
+    BadgeTone, BannerStyle, BannerTone, ControlSize, UiBadge, UiBanner, UiButton, UiCheckbox,
+    UiToggle,
+};
 
 enum Content<I = Entity<InputState>> {
     Approval(ApprovalRequest),
@@ -145,14 +149,8 @@ impl Workbench {
     ) -> AnyElement {
         use timeline::Compaction;
         let ui = self.ui();
-        let base = row()
-            .w_full()
-            .min_w_0()
-            .h(px(22.))
-            .gap(px(6.))
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(rgb(ui.text_secondary));
+        let mode = self.theme.mode();
+        let base = row().w_full().min_w_0().h(px(22.)).gap(px(6.));
         match state {
             Compaction::Running(started) => {
                 let reduced = self.settings.reduce
@@ -180,12 +178,16 @@ impl Workbench {
                 base.id("compaction-running")
                     .debug_selector(move || format!("compaction-running-{turn}-{index}"))
                     .opacity(opacity)
-                    .child(chrome::icon("clock", 14., ui.text_secondary).flex_shrink_0())
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.t(K::AiCompactionRunning)),
+                        UiBadge::new(
+                            mode,
+                            ui.bg_editor,
+                            BadgeTone::Neutral,
+                            self.t(K::AiCompactionRunning),
+                        )
+                        .icon("clock")
+                        .build()
+                        .max_w_full(),
                     )
                     .into_any_element()
             }
@@ -195,10 +197,14 @@ impl Workbench {
                     .debug_selector(move || format!("compaction-completed-{turn}-{index}"))
                     .child(line())
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.t(K::AiCompactionCompleted)),
+                        UiBadge::new(
+                            mode,
+                            ui.bg_editor,
+                            BadgeTone::Neutral,
+                            self.t(K::AiCompactionCompleted),
+                        )
+                        .build()
+                        .max_w_full(),
                     )
                     .child(line())
                     .when_some(summary.clone(), |d, summary| {
@@ -314,13 +320,15 @@ impl Workbench {
         cx: &mut Cx,
     ) -> impl IntoElement + use<> {
         let ui = self.ui();
+        let mode = self.theme.mode();
+        let interactive = r.open() && self.assistant.chat.streaming();
         let key = format!("request-{turn}-{card}");
         let p = self
             .motion
             .cards
             .get(&(turn, card))
             .map_or(0., |t| t.value());
-        let button = |choice: Option<usize>, label: String, active: bool, cx: &mut Cx| {
+        let button = |choice: Option<usize>, label: String, checked: bool, cx: &mut Cx| {
             let id = r.id.clone();
             let g = r.generation;
             let label = SharedString::from(label);
@@ -332,31 +340,62 @@ impl Workbench {
                 s.answer_request((g, turn, &id), choice, w, cx)
             };
             let id = SharedString::from(selector.clone());
-            let glyph = match (&r.content, choice) {
-                (Content::Approval(a), Some(index)) => {
-                    let option = &a.options[index];
-                    let glyph = if option.allow {
-                        match a.kind {
-                            ApprovalKind::Command => "play",
-                            ApprovalKind::FileChange => "diff",
-                            ApprovalKind::Permission => "check",
-                        }
-                    } else if matches!(
-                        option.id.as_str(),
-                        "decline" | "deny" | "cancel" | "reject_once" | "reject_always"
-                    ) {
-                        "x"
-                    } else {
-                        "chevron-right"
-                    };
-                    Some(glyph)
-                }
-                _ => None,
-            };
             let action = if let Some(index) = choice {
+                let (frame, glyph) = match &r.content {
+                    Content::Question { request, .. } if request.multi_select => {
+                        let checkbox =
+                            UiCheckbox::new(id, mode, ui.bg_elevated, label.clone(), checked)
+                                .size(ControlSize::Lg);
+                        let frame = if interactive {
+                            Self::bind_action(checkbox.frame(), cx, run)
+                        } else {
+                            checkbox.disabled(self.t(K::Disabled)).frame()
+                        };
+                        (frame.w_full().gap(px(8.)), None)
+                    }
+                    Content::Question { .. } => {
+                        let radio = UiToggle::new(id, mode, ui.bg_elevated, label.clone(), checked)
+                            .size(ControlSize::Lg);
+                        let frame = if interactive {
+                            Self::bind_action(radio.frame(), cx, run)
+                        } else {
+                            radio.disabled(self.t(K::Disabled)).frame()
+                        };
+                        (
+                            frame
+                                .w_full()
+                                .justify_start()
+                                .px_0()
+                                .gap(px(8.))
+                                .role(Role::RadioButton)
+                                .aria_toggled(checked.into()),
+                            Some(if checked { "check" } else { "radio" }),
+                        )
+                    }
+                    Content::Approval(a) => {
+                        let option = &a.options[index];
+                        let glyph = if option.allow {
+                            match a.kind {
+                                ApprovalKind::Command => "play",
+                                ApprovalKind::FileChange => "diff",
+                                ApprovalKind::Permission => "check",
+                            }
+                        } else if matches!(
+                            option.id.as_str(),
+                            "decline" | "deny" | "cancel" | "reject_once" | "reject_always"
+                        ) {
+                            "x"
+                        } else {
+                            "chevron-right"
+                        };
+                        let frame = UiButton::new(id, mode, ui.bg_elevated, label.clone())
+                            .size(ControlSize::Lg)
+                            .frame();
+                        (Self::bind_action(frame, cx, run), Some(glyph))
+                    }
+                };
                 // The shared icon caption truncates. Request options use a wrapping caption.
-                self.action(id, "", active, cx, run)
-                    .aria_label(label.clone())
+                frame
                     .max_w_full()
                     .min_w_0()
                     .flex_shrink(1.)
@@ -364,8 +403,7 @@ impl Workbench {
                     .h_auto()
                     .min_h(px(28.))
                     .when_some(glyph, |d, glyph| {
-                        d.gap(px(6.))
-                            .child(chrome::icon(glyph, 16., ui.text_secondary).flex_shrink_0())
+                        d.child(chrome::icon(glyph, 16., ui.text_secondary).flex_shrink_0())
                     })
                     .when(!label.is_empty(), |d| {
                         d.child(
@@ -384,7 +422,6 @@ impl Workbench {
             action
                 .text_size(px(12.))
                 .debug_selector(move || selector.clone())
-                .tab_index(0)
         };
         let accent = if matches!(&r.content,Content::Approval(a) if a.kind==ApprovalKind::Permission)
         {
@@ -412,7 +449,6 @@ impl Workbench {
                     .bg(rgb(accent)),
             );
         let frame = if p > 0. {
-            let interactive = r.open() && self.assistant.chat.streaming();
             let body = col().w_full().gap(px(8.)).p(px(10.));
             let body = match &r.content {
                 Content::Approval(a) => {
@@ -451,7 +487,7 @@ impl Workbench {
                                         button(
                                             Some(i),
                                             ai_text::approval_action(&self.tr, &o.label).to_owned(),
-                                            o.allow,
+                                            false,
                                             cx,
                                         )
                                     })),
@@ -479,47 +515,8 @@ impl Workbench {
                                         .gap(px(4.))
                                         .rounded(px(6.))
                                         .child(
-                                            row()
-                                                .min_w_0()
-                                                .gap(px(8.))
-                                                .child(
-                                                    div()
-                                                        .size(px(16.))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(px(if q.multi_select {
-                                                            4.
-                                                        } else {
-                                                            7.
-                                                        }))
-                                                        .border_1()
-                                                        .border_color(rgb(ui.text_secondary))
-                                                        .when(selected[i], |d| {
-                                                            d.child(chrome::icon(
-                                                                "check",
-                                                                12.,
-                                                                ui.text_primary,
-                                                            ))
-                                                        }),
-                                                )
-                                                .child(
-                                                    button(
-                                                        Some(i),
-                                                        o.label.clone(),
-                                                        selected[i],
-                                                        cx,
-                                                    )
-                                                    .py_0()
-                                                    .px_0()
-                                                    .role(if q.multi_select {
-                                                        Role::CheckBox
-                                                    } else {
-                                                        Role::RadioButton
-                                                    })
-                                                    .aria_toggled(selected[i].into()),
-                                                ),
+                                            button(Some(i), o.label.clone(), selected[i], cx)
+                                                .py_0(),
                                         )
                                         .when_some(o.description.clone(), |d, h| {
                                             d.child(
@@ -554,7 +551,7 @@ impl Workbench {
                     .child(
                         row()
                             .justify_end()
-                            .child(button(None, self.t(K::Confirm), true, cx)),
+                            .child(button(None, self.t(K::Confirm), false, cx)),
                     ),
             };
             if p >= 1. {
@@ -586,18 +583,21 @@ impl Workbench {
             frame
         };
         frame.when_some(r.settled.clone(), |d, status| {
+            let (tone, label) = if status.is_empty() {
+                (BannerTone::Warning, self.t(K::Expired))
+            } else {
+                (BannerTone::Info, status)
+            };
             d.child(
-                div()
-                    .pl_2()
-                    .text_size(px(12.))
-                    .text_color(rgb(ui.text_secondary))
-                    .truncate()
-                    .debug_selector(move || format!("{key}-settled"))
-                    .child(if status.is_empty() {
-                        self.t(K::Expired)
-                    } else {
-                        status
-                    }),
+                UiBanner::new(
+                    self.theme.mode(),
+                    ui.bg_elevated,
+                    tone,
+                    BannerStyle::InlineStrip,
+                )
+                .build(div().truncate().child(label))
+                .ml(px(3.))
+                .debug_selector(move || format!("{key}-settled")),
             )
         })
     }
@@ -742,6 +742,115 @@ fn provider_options_wrap_inside_a_320_pixel_assistant_pane() {
     v.run_until_parked();
     assert!(v.debug_bounds("request-0-0-settled").is_some());
     assert!(v.debug_bounds("request-0-1-0").is_some());
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn multi_select_wraps_and_submits_independent_choices() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use typeditor_ai::QuestionOption;
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.assistant_width = Some(320.);
+            s.assistant.open = true;
+            s.assistant.draft.update(cx, |d, cx| d.insert("Hi", w, cx));
+            s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let port = s.live.test_commands.as_ref().expect("test peer");
+            assert!(matches!(port.try_recv(), Ok(SessionCommand::SendPrompt { .. })));
+            s.consume(SessionEvent::TurnStarted { turn_id: None }, w, cx);
+            s.consume(
+                SessionEvent::QuestionRequested(QuestionRequest {
+                    request_id: "formats".into(),
+                    prompt: "Choose export formats".into(),
+                    options: vec![
+                        QuestionOption {
+                            label: "Export as a Portable Document Format with embedded fonts and navigation bookmarks".into(),
+                            value: "pdf".into(),
+                            description: None,
+                        },
+                        QuestionOption {
+                            label: "Export as SVG".into(),
+                            value: "svg".into(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: true,
+                    allow_custom: false,
+                }),
+                w,
+                cx,
+            );
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+
+    let card = v.debug_bounds("request-0-0").expect("request card");
+    let checkbox = v.debug_bounds("request-0-0-0").expect("PDF checkbox");
+    let caption = v
+        .debug_bounds("request-0-0-0-caption")
+        .expect("PDF caption");
+    assert_eq!(
+        v.debug_bounds("assistant-panel")
+            .expect("assistant panel")
+            .size
+            .width,
+        px(320.)
+    );
+    assert!(caption.size.height > px(28.), "{caption:?}");
+    assert!(card.left() < checkbox.left() && checkbox.right() < card.right());
+    assert!(checkbox.left() < caption.left() && caption.right() <= checkbox.right());
+    assert!(checkbox.top() <= caption.top() && caption.bottom() <= checkbox.bottom());
+
+    let svg = v
+        .debug_bounds("request-0-0-1-caption")
+        .expect("SVG caption")
+        .center();
+    let pdf = gpui::point(checkbox.left() + px(8.), checkbox.center().y);
+    for (point, checked) in [
+        (pdf, [true, false]),
+        (svg, [true, true]),
+        (pdf, [false, true]),
+        (pdf, [true, true]),
+    ] {
+        v.simulate_click(point, Default::default());
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let request = &s.assistant.chat.messages[0].requests[0];
+            let Content::Question { selected, .. } = &request.content else {
+                panic!("expected the multi-select question");
+            };
+            assert_eq!(selected.as_slice(), &checked);
+            assert!(request.open());
+            assert!(s.live.test_commands.as_ref().expect("test peer").is_empty());
+        });
+    }
+
+    let submit = v
+        .debug_bounds("request-0-0-submit")
+        .expect("confirm button")
+        .center();
+    v.simulate_click(submit, Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let port = s.live.test_commands.as_ref().expect("test peer");
+        assert!(
+            matches!(port.try_recv(), Ok(SessionCommand::RespondQuestion { request_id, answers })
+            if request_id == "formats" && answers == ["pdf", "svg"])
+        );
+        assert!(!s.assistant.chat.messages[0].requests[0].open());
+    });
     app.quit();
 }
 

@@ -6,7 +6,11 @@ use gpui_component::input::InlineToken;
 use title::MenuCommand::Assistant;
 use typeditor_sidebar::panels::DraggedWorkspacePath;
 use typeditor_theme::contracts::{
-    ISLAND_RADIUS, MotionKind, MotionPhase, MotionTokens, SCROLLBAR_TRACK_WIDTH, TAB_RADIUS,
+    ISLAND_RADIUS, MotionKind, MotionPhase, MotionTokens, SCROLLBAR_TRACK_WIDTH,
+};
+use typeditor_theme::ui::{
+    BannerStyle, BannerTone, ButtonVariant, ControlSize, Elevation, TextSize, UiBanner, UiButton,
+    UiDisclosure, UiPopoverFrame,
 };
 
 use motion::SelectionKey;
@@ -15,8 +19,6 @@ const PANEL_INSET: f32 = typeditor_theme::contracts::PANE_PADDING_X;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
 const CARD_PADDING: f32 = 6.;
-// The build Stop red gives the white glyph 4.6:1 and clears 3:1 on dark elevated.
-const STOP_FILL: u32 = 0xC64C56;
 // Match the ACP workspace file limit even though references only send a path.
 const MAX_REFERENCE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -803,26 +805,28 @@ impl Workbench {
                             )
                             .opacity(alpha)
                             .child(
-                                div()
-                                    .id(("remove-reference", pos))
-                                    .icon_hint(remove)
-                                    .hover(move |s| s.bg(rgb(ui.bg_elevated)))
-                                    .size(px(12.))
-                                    .flex_shrink_0()
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .child(icon("x", 12., ui.text_secondary))
-                                    .on_click(move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        draft.update(cx, |d, cx| {
-                                            if d.tokens().iter().any(|t| {
-                                                t.range() == range && *t.token().id() == id
-                                            }) {
-                                                d.set_selected_range(range.clone(), cx);
-                                                d.replace("", w, cx)
-                                            }
-                                        });
-                                    }),
+                                UiButton::new(
+                                    ("remove-reference", pos),
+                                    mode,
+                                    ui.bg_canvas,
+                                    remove,
+                                )
+                                .size(ControlSize::Xs)
+                                .icon_only("x")
+                                .build()
+                                .size(px(12.))
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    draft.update(cx, |d, cx| {
+                                        if d.tokens()
+                                            .iter()
+                                            .any(|t| t.range() == range && *t.token().id() == id)
+                                        {
+                                            d.set_selected_range(range.clone(), cx);
+                                            d.replace("", w, cx)
+                                        }
+                                    });
+                                }),
                             ),
                     )
             })
@@ -1023,56 +1027,28 @@ impl Workbench {
         enabled: bool,
         cx: &mut Cx,
     ) -> Stateful<Div> {
-        let ui = self.ui();
-        let mode = self.theme.mode();
-        let colors = mode.surfaces();
-        let stopping = matches!(action, ComposerAction::Stop);
-        let fill = if stopping { STOP_FILL } else { colors.primary };
-        row()
-            .id(id)
-            .map(|d| keyboard_focus(d, mode))
-            .size(px(ICON_BUTTON))
-            .flex_shrink_0()
-            .justify_center()
-            .rounded(px(TAB_RADIUS))
-            .icon_hint(label)
-            .child(icon(
-                if stopping { "stop" } else { "send" },
-                14.,
-                if enabled {
-                    colors.primary_button_fg
-                } else {
-                    ui.text_muted
-                },
-            ))
-            .when(!enabled, |d| {
-                d.bg(rgb(ui.bg_elevated))
-                    .border_color(rgb(ui.border_subtle))
-                    .aria_description(self.t(K::Disabled))
+        let (glyph, variant) = if matches!(action, ComposerAction::Stop) {
+            ("stop", ButtonVariant::Danger)
+        } else {
+            ("send", ButtonVariant::Primary)
+        };
+        let disabled = (!enabled).then(|| match action {
+            ComposerAction::Stop => label.clone(),
+            _ => self.t(K::Disabled),
+        });
+        let button = UiButton::new(id, self.theme.mode(), self.ui().bg_elevated, label)
+            .size(ControlSize::Sm)
+            .variant(variant)
+            .icon_only(glyph);
+        if let Some(reason) = disabled {
+            button.disabled(reason).build()
+        } else {
+            Self::bind_action(button.build(), cx, move |s, w, cx| match action {
+                ComposerAction::Stop => s.stop_turn(cx),
+                ComposerAction::Send if s.can_submit_composer(cx) => s.submit_prompt(false, w, cx),
+                _ => {}
             })
-            .when(enabled, |d| {
-                d.bg(rgb(fill))
-                    .when(!stopping, |d| {
-                        d.hover(move |d| d.bg(rgb(colors.primary_hover)))
-                            .active(move |d| d.bg(rgb(colors.primary_pressed)))
-                    })
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
-                        w.prevent_default();
-                        cx.stop_propagation()
-                    })
-                    .on_click(cx.listener(move |s, _: &ClickEvent, w, cx| {
-                        cx.stop_propagation();
-                        match action {
-                            ComposerAction::Stop => s.stop_turn(cx),
-                            ComposerAction::Send if s.can_submit_composer(cx) => {
-                                s.submit_prompt(false, w, cx)
-                            }
-                            _ => {}
-                        }
-                    }))
-            })
+        }
     }
 
     fn composer_actions(&self, width: f32, cx: &mut Cx) -> Div {
@@ -1093,8 +1069,26 @@ impl Workbench {
             } else {
                 0.
             };
-        let attach = self.t(K::AttachFile);
         let editing = self.assistant.origin.is_some();
+        let attach_button = UiButton::new(
+            "attach-current",
+            self.theme.mode(),
+            self.ui().bg_elevated,
+            self.t(K::AttachFile),
+        )
+        .size(ControlSize::Sm)
+        .icon_only("paperclip")
+        .icon_size(16.);
+        let attach_button = if editing {
+            attach_button
+                .build()
+                .on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
+                    cx.stop_propagation();
+                    s.attachment_menu(e.position(), w, cx);
+                }))
+        } else {
+            attach_button.disabled(self.t(K::Disabled)).build()
+        };
         let stop_label = self.t(
             if self.assistant.chat.cancelling() || self.live.compaction_cancelling {
                 K::Stopping
@@ -1110,39 +1104,7 @@ impl Workbench {
             .w_full()
             .flex_shrink_0()
             .gap(px(GAP))
-            .child(
-                row()
-                    .id("attach-current")
-                    .role(Role::Button)
-                    .justify_center()
-                    .child(icon(
-                        "paperclip",
-                        16.,
-                        if editing {
-                            self.ui().text_secondary
-                        } else {
-                            self.ui().text_muted
-                        },
-                    ))
-                    .when(editing, |d| {
-                        let hover = self.ui().bg_editor;
-                        d.cursor_pointer()
-                            .hover(move |d| d.bg(rgb(hover)))
-                            .on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
-                                s.attachment_menu(e.position(), w, cx)
-                            }))
-                    })
-                    .debug_selector(|| "attach-current".into())
-                    .size(px(ICON_BUTTON))
-                    .flex_shrink_0()
-                    .px_0()
-                    .rounded(px(TAB_RADIUS))
-                    .when(!editing, |d| {
-                        d.aria_description(self.t(K::Disabled)).cursor_default()
-                    })
-                    .aria_label(attach.clone())
-                    .tooltip(move |w, cx| Tooltip::new(attach.clone()).build(w, cx)),
-            )
+            .child(attach_button.debug_selector(|| "attach-current".into()))
             .child(spacer())
             .child(ComposerControls {
                 owner: cx.weak_entity(),
@@ -1162,16 +1124,21 @@ impl Workbench {
                 )
             })
             .child(if matches!(action, ComposerAction::Copy) {
-                self.icon_button(
-                    "copy-fallback",
-                    "copy",
-                    self.t(K::Copy),
-                    false,
+                Self::bind_action(
+                    UiButton::new(
+                        "copy-fallback",
+                        self.theme.mode(),
+                        self.ui().bg_elevated,
+                        self.t(K::Copy),
+                    )
+                    .size(ControlSize::Sm)
+                    .variant(ButtonVariant::Outlined)
+                    .icon_only("copy")
+                    .build(),
                     cx,
                     |s, _, cx| s.copy_with_context(cx),
                 )
                 .debug_selector(|| "copy-fallback".into())
-                .bg(rgb(self.ui().bg_editor))
             } else {
                 let enabled = self.can_send_or_stop(cx);
                 let (id, label) = match action {
@@ -1285,28 +1252,27 @@ impl Workbench {
         };
         let hint = self.t(status);
         let trace_open = self.assistant.trace_open;
-        let expand_work = self
-            .icon_button(
+        let expand_work = Self::bind_action(
+            UiDisclosure::new(
                 "chat-expand-work",
-                if trace_open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
+                self.theme.mode(),
+                ui.bg_editor,
                 self.t(if trace_open {
                     K::ChatCollapseWork
                 } else {
                     K::ChatExpandWork
                 }),
                 trace_open,
-                cx,
-                |s, _, cx| {
-                    s.assistant.trace_open = !s.assistant.trace_open;
-                    s.notify_assistant(cx);
-                },
             )
-            .debug_selector(|| "chat-expand-work".into())
-            .aria_expanded(trace_open);
+            .size(ControlSize::Sm)
+            .build(),
+            cx,
+            |s, _, cx| {
+                s.assistant.trace_open = !s.assistant.trace_open;
+                s.notify_assistant(cx);
+            },
+        )
+        .debug_selector(|| "chat-expand-work".into());
         let busy = self.assistant.chat.running() || self.live.compacting;
         let mut control =
             |id: &'static str, glyph, key, callback: fn(&mut Workbench, &mut Window, &mut Cx)| {
@@ -1490,6 +1456,7 @@ impl Workbench {
         let text = SharedString::from(text);
         div()
             .id(id)
+            .debug_selector(move || id.into())
             .flex_1()
             .min_w_0()
             .truncate()
@@ -1522,6 +1489,8 @@ impl Workbench {
             ))
     }
     fn assistant(&self, width: f32, w: &mut Window, cx: &mut Cx) -> Div {
+        let mode = self.theme.mode();
+        let host = self.ui().bg_editor;
         let reconnect = self.can_reconnect_chat();
         let show_tail = show_tail_button(&self.assistant.chat.scroll);
         let panel = col()
@@ -1555,22 +1524,26 @@ impl Workbench {
                     ))
                     .when(show_tail, |d| {
                         d.child(
-                            self.icon_button(
-                                "chat-jump-to-latest",
-                                "down",
-                                self.t(K::AiJumpToLatest),
-                                false,
-                                cx,
-                                Self::jump_to_chat_tail,
-                            )
-                            .size(px(28.))
-                            .absolute()
-                            .bottom(px(PANEL_INSET))
-                            .right(px(PANEL_INSET + SCROLLBAR_TRACK_WIDTH))
-                            .border_1()
-                            .border_color(rgb(self.ui().border_subtle))
-                            .bg(rgb(self.ui().bg_elevated))
-                            .debug_selector(|| "chat-jump-to-latest".into()),
+                            UiPopoverFrame::new(mode, Elevation::Floating)
+                                .build()
+                                .absolute()
+                                .bottom(px(PANEL_INSET))
+                                .right(px(PANEL_INSET + SCROLLBAR_TRACK_WIDTH))
+                                .debug_selector(|| "chat-jump-to-latest".into())
+                                .child(Self::bind_action(
+                                    UiButton::new(
+                                        "chat-jump-to-latest",
+                                        mode,
+                                        self.theme.popup_bg(),
+                                        self.t(K::AiJumpToLatest),
+                                    )
+                                    .size(ControlSize::Md)
+                                    .icon_only("down")
+                                    .icon_size(14.)
+                                    .build(),
+                                    cx,
+                                    Self::jump_to_chat_tail,
+                                )),
                         )
                     })
                     .child(self.observe_chat_tail(show_tail, cx)),
@@ -1583,71 +1556,84 @@ impl Workbench {
                     .or_else(|| reconnect.then(|| self.t(K::Disconnected)))
                     .filter(|_| !self.assistant.chat.running()),
                 |d, reason| {
+                    let tone = if self.live.error.as_deref() == Some(reason.as_str()) {
+                        BannerTone::Error
+                    } else {
+                        BannerTone::Warning
+                    };
+                    let action_host = tone.colors(mode, host).1;
                     d.child(
-                        row()
-                            .debug_selector(|| "send-unavailable".into())
-                            .flex_shrink_0()
-                            .mx(px(PANEL_INSET))
-                            .text_size(px(12.))
-                            .gap(px(8.))
-                            .child(
+                        UiBanner::new(mode, host, tone, BannerStyle::InlineStrip)
+                            .action(
+                                row()
+                                    .flex_none()
+                                    .gap(px(8.))
+                                    .when(reconnect, |d| {
+                                        d.child(
+                                            Self::bind_action(
+                                                UiButton::new(
+                                                    "reconnect-chat",
+                                                    mode,
+                                                    action_host,
+                                                    self.t(K::AiReconnect),
+                                                )
+                                                .text_size(TextSize::Sm)
+                                                .build(),
+                                                cx,
+                                                Self::reconnect_chat,
+                                            )
+                                            .debug_selector(|| "reconnect-chat".into()),
+                                        )
+                                    })
+                                    .child(
+                                        Self::bind_action(
+                                            UiButton::new(
+                                                "configure-chat",
+                                                mode,
+                                                action_host,
+                                                self.t(K::Configure),
+                                            )
+                                            .text_size(TextSize::Sm)
+                                            .build(),
+                                            cx,
+                                            Self::configure_harness,
+                                        )
+                                        .debug_selector(|| "configure-chat".into()),
+                                    ),
+                            )
+                            .build(
                                 self.assistant_notice_text("assistant-unavailable-detail", reason),
                             )
-                            .when(reconnect, |d| {
-                                d.child(
-                                    self.action(
-                                        "reconnect-chat",
-                                        self.t(K::AiReconnect),
-                                        false,
-                                        cx,
-                                        Self::reconnect_chat,
-                                    )
-                                    .debug_selector(|| "reconnect-chat".into())
-                                    .h(px(26.)),
-                                )
-                            })
-                            .child(
-                                self.action(
-                                    "configure-chat",
-                                    self.t(K::Configure),
-                                    false,
-                                    cx,
-                                    Self::configure_harness,
-                                )
-                                .debug_selector(|| "configure-chat".into())
-                                .h(px(22.)),
-                            ),
+                            .debug_selector(|| "send-unavailable".into())
+                            .mx(px(PANEL_INSET)),
                     )
                 },
             )
             .when_some(self.live.retry_notice.as_ref(), |d, notice| {
                 d.child(
-                    row()
+                    UiBanner::new(mode, host, BannerTone::Warning, BannerStyle::InlineStrip)
+                        .build(self.assistant_notice_text("assistant-retry-detail", notice.clone()))
                         .debug_selector(|| "assistant-retry-notice".into())
-                        .flex_shrink_0()
-                        .mx(px(PANEL_INSET))
-                        .px(px(CARD_PADDING))
-                        .py(px(GAP))
-                        .rounded(px(TAB_RADIUS))
-                        .bg(rgb(self.ui().bg_elevated))
-                        .child(
-                            self.assistant_notice_text("assistant-retry-detail", notice.clone()),
-                        ),
+                        .mx(px(PANEL_INSET)),
                 )
             })
             .when(self.live.connected(), |d| {
-                let notice = self.live.error.clone().or_else(|| {
-                    (!self.live.snapshot.caps.supports_images
-                        && !self.assistant.chat.images.draft.is_empty())
-                    .then(|| self.t(K::ChatImagesUnsupported))
-                });
-                d.when_some(notice, |d, notice| {
+                let notice = self
+                    .live
+                    .error
+                    .clone()
+                    .map(|error| (BannerTone::Error, error))
+                    .or_else(|| {
+                        (!self.live.snapshot.caps.supports_images
+                            && !self.assistant.chat.images.draft.is_empty())
+                        .then(|| (BannerTone::Warning, self.t(K::ChatImagesUnsupported)))
+                    });
+                d.when_some(notice, |d, (tone, notice)| {
                     d.child(
-                        row()
+                        UiBanner::new(mode, host, tone, BannerStyle::InlineStrip)
+                            .build(self.assistant_notice_text("assistant-session-detail", notice))
                             .debug_selector(|| "assistant-session-notice".into())
-                            .flex_shrink_0()
-                            .mx(px(PANEL_INSET))
-                            .child(self.assistant_notice_text("assistant-session-detail", notice)),
+                            .mx(px(PANEL_INSET)),
                     )
                 })
             })
@@ -1820,50 +1806,42 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
     use gpui::{InputEvent as _, KeyUpEvent, Keystroke};
     use typeditor_ai::{SessionCommand, SessionEvent};
 
-    let luminance = |color: u32| {
-        let linear = |shift: u32| {
-            let c = f64::from((color >> shift) & 255) / 255.;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
-    };
-    let contrast = |a, b| {
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    };
-    let assert_paint = |v: &mut VisualTestContext, fill: u32, edge: Option<u32>| {
+    let assert_paint = |v: &mut VisualTestContext, fill: Option<u32>, edge: Option<u32>| {
         let bounds = v.debug_bounds("send-chat").unwrap();
         v.update(|w, _| {
             let bounds = w.pixel_snap_bounds(bounds).scale(w.scale_factor());
             let quads = w.painted_quads();
-            assert!(
-                quads
-                    .iter()
-                    .any(|q| { q.bounds == bounds && q.background == rgb(fill).into() }),
-                "missing composer fill {fill:06x} at {bounds:?}"
-            );
-            let mut strokes = quads
-                .iter()
-                .filter(|q| q.bounds == bounds && q.border_color.a > 0.);
+            let at_button = quads.iter().filter(|q| q.bounds == bounds);
+            let mut fills = at_button.clone().filter(|q| !q.background.is_transparent());
+            if let Some(fill) = fill {
+                assert!(
+                    fills.any(|q| q.background == rgb(fill).into()),
+                    "missing composer fill {fill:06x} at {bounds:?}"
+                );
+            } else {
+                assert!(fills.next().is_none(), "unexpected composer fill");
+            }
+            let mut strokes = at_button.filter(|q| q.border_color.a > 0.);
             if let Some(edge) = edge {
                 assert!(
                     strokes.clone().any(|q| q.border_color == rgb(edge).into()),
-                    "missing composer stroke {edge:06x} on {fill:06x}"
+                    "missing composer stroke {edge:06x}"
                 );
             } else {
-                assert_eq!(
-                    strokes.clone().count(),
-                    0,
-                    "unexpected stroke on {fill:06x}"
+                assert!(
+                    strokes.clone().next().is_none(),
+                    "unexpected composer stroke"
                 );
             }
             assert!(!strokes.any(|q| q.border_color == rgb(0xffffff).into()));
         });
         bounds
+    };
+    let release_outside = |v: &mut VisualTestContext| {
+        let outside = v.debug_bounds("assistant-title").unwrap().center();
+        v.simulate_mouse_move(outside, Some(MouseButton::Left), Default::default());
+        v.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        v.run_until_parked();
     };
     let activate = |v: &mut VisualTestContext| {
         v.simulate_keystrokes("enter");
@@ -1882,30 +1860,29 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
     let _lane = tests::WORKFLOW.lock();
     for light in [false, true] {
         let (_dir, app, mut v, shell) = tests::project_window("Hello");
-        let (ui, colors) = v.update(|w, cx| {
+        let (ui, mode) = v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.settings.light = light;
                 s.apply_settings(w, cx);
                 s.assistant.open = true;
                 cx.notify();
-                (s.ui(), s.theme.mode().surfaces())
+                (s.ui(), s.theme.mode())
             })
         });
         v.run_until_parked();
-        let send = assert_paint(&mut v, ui.bg_elevated, Some(ui.border_subtle));
-        assert!(contrast(ui.text_muted, ui.bg_elevated) >= 4.5);
-        for fill in [
-            colors.primary,
-            colors.primary_hover,
-            colors.primary_pressed,
-            STOP_FILL,
-        ] {
+        let host = ui.bg_elevated;
+        let colors = mode.surfaces();
+        let send = assert_paint(&mut v, None, Some(colors.control_border));
+        assert!(tests::contrast(ui.text_muted, host) >= 4.5);
+        assert!(tests::contrast(colors.focus, host) >= 3.2);
+        let [rest, hover, pressed] = ButtonVariant::Primary.fills(mode, host);
+        for fill in [rest, hover, pressed] {
             assert!(
-                contrast(colors.primary_button_fg, fill) >= 4.5,
-                "{fill:06x}"
+                tests::contrast(colors.primary_button_fg, fill) >= 4.5,
+                "{mode:?} Send on #{fill:06x}"
             );
+            assert!(tests::contrast(fill, host) >= 3.);
         }
-        assert!(contrast(STOP_FILL, ui.bg_elevated) >= 3.);
 
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
@@ -1917,12 +1894,17 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
             });
         });
         v.run_until_parked();
-        assert_paint(&mut v, colors.primary, None);
+        assert_paint(&mut v, Some(rest), None);
         v.simulate_mouse_move(send.center(), None, Default::default());
         v.run_until_parked();
-        assert_paint(&mut v, colors.primary_hover, None);
-        tab_to_painted_focus(&mut v, "send-chat", colors.focus, "tab");
-        assert_paint(&mut v, colors.primary, Some(colors.focus));
+        assert_paint(&mut v, Some(hover), None);
+        v.simulate_mouse_down(send.center(), MouseButton::Left, Default::default());
+        v.run_until_parked();
+        assert_paint(&mut v, Some(pressed), None);
+        release_outside(&mut v);
+        // Primary uses the host-colored separator inside its outer focus ring.
+        tab_to_painted_focus(&mut v, "send-chat", host, "tab");
+        assert_paint(&mut v, Some(rest), Some(host));
         activate(&mut v);
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
@@ -1936,9 +1918,23 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
             });
         });
         v.run_until_parked();
-        assert_paint(&mut v, STOP_FILL, None);
+        let [rest, hover, pressed] = ButtonVariant::Danger.fills(mode, host);
+        for fill in [rest, hover, pressed] {
+            assert!(
+                tests::contrast(colors.crimson, fill) >= 4.5,
+                "{mode:?} Stop on #{fill:06x}"
+            );
+        }
+        assert_paint(&mut v, None, None);
+        v.simulate_mouse_move(send.center(), None, Default::default());
+        v.run_until_parked();
+        assert_paint(&mut v, Some(hover), None);
+        v.simulate_mouse_down(send.center(), MouseButton::Left, Default::default());
+        v.run_until_parked();
+        assert_paint(&mut v, Some(pressed), None);
+        release_outside(&mut v);
         tab_to_painted_focus(&mut v, "send-chat", colors.focus, "tab");
-        assert_paint(&mut v, STOP_FILL, Some(colors.focus));
+        assert_paint(&mut v, None, Some(colors.focus));
         activate(&mut v);
         v.update(|_, cx| {
             let s = shell.read(cx);
@@ -2107,6 +2103,7 @@ fn assistant_shows_live_title_retry_banner_and_reconnect_action() {
     let (dir, app, mut v, shell) = tests::project_window("Hello");
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
+            s.settings.assistant_width = Some(320.);
             s.assistant.open = true;
             assert_eq!(s.assistant_title(), s.t(K::Assistant));
             s.consume(
@@ -2159,8 +2156,12 @@ fn assistant_shows_live_title_retry_banner_and_reconnect_action() {
     });
     v.run_until_parked();
     assert!(v.debug_bounds("assistant-retry-notice").is_none());
+    let banner = v.debug_bounds("send-unavailable").unwrap();
     let reconnect = v.debug_bounds("reconnect-chat").unwrap();
-    assert!(v.debug_bounds("configure-chat").is_some());
+    let configure = v.debug_bounds("configure-chat").unwrap();
+    let detail = v.debug_bounds("assistant-unavailable-detail").unwrap();
+    assert!(detail.size.width > px(0.) && detail.right() <= reconnect.left());
+    assert!(reconnect.right() <= configure.left() && configure.right() <= banner.right());
     v.simulate_click(reconnect.center(), Default::default());
     v.run_until_parked();
     v.update(|_, cx| {

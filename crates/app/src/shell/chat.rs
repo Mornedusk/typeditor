@@ -18,6 +18,10 @@ pub(super) use review::{Comment, CommentEditor, Excerpt, Review};
 use std::collections::{HashSet, VecDeque};
 use timeline::{ToolStep, TurnSegment};
 use typeditor_theme::contracts::{MotionKind, MotionTransition};
+use typeditor_theme::ui::{
+    BadgeTone, BannerStyle, BannerTone, ButtonVariant, ControlSize, TextSize, UiBadge, UiBanner,
+    UiButton, UiDisclosure,
+};
 
 use gpui_component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast::Node,
@@ -66,7 +70,7 @@ struct CopyText {
     copied: String,
     color: u32,
     code: bool,
-    hover: u32,
+    host: u32,
     caption: bool,
     reduced: bool,
 }
@@ -81,21 +85,15 @@ impl RenderOnce for CopyText {
         }
         let label = if done { self.copied } else { self.label };
         let selector = self.key.clone();
-        row()
-            .id(self.key)
-            .map(|d| keyboard_focus(d, self.mode))
+        UiButton::new(self.key, self.mode, self.host, label.clone())
+            .size(ControlSize::Xs)
+            .text_size(TextSize::Sm)
+            .frame()
             .debug_selector(move || selector.to_string())
-            .tab_index(0)
-            .cursor_pointer()
-            .h(px(20.))
             .min_w(px(20.))
-            .rounded(px(4.))
             .when(!self.code, |d| d.size(px(24.)))
-            .hover(move |d| d.bg(rgb(self.hover)))
-            .when(self.caption, |d| d.px(px(6.)))
-            .justify_center()
+            .px(px(if self.caption { 6. } else { 0. }))
             .gap(px(4.))
-            .text_size(px(12.))
             .text_color(rgb(self.color))
             .icon_hint(label.clone())
             .child(
@@ -318,30 +316,6 @@ impl Conversation {
     }
 }
 impl Workbench {
-    fn chat_action(
-        &self,
-        id: impl Into<ElementId>,
-        glyph: &'static str,
-        label: impl Into<SharedString>,
-        active: bool,
-        cx: &mut Cx,
-        callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
-    ) -> Stateful<Div> {
-        let label = label.into();
-        self.action(id, "", active, cx, callback)
-            .aria_label(label.clone())
-            .text_size(px(12.))
-            .text_color(rgb(self.ui().text_secondary))
-            .gap(px(4.))
-            .h(px(24.))
-            .line_height(px(18.))
-            .rounded(px(4.))
-            .child(chrome::icon(glyph, 14., self.ui().text_secondary).flex_shrink_0())
-            .when(!label.is_empty(), |d| {
-                d.child(div().min_w_0().truncate().child(label))
-            })
-    }
-
     fn chat_width(&self) -> Pixels {
         px(
             (self.layout.grid.assistant_width - 2. * typeditor_theme::contracts::PANE_PADDING_X)
@@ -417,7 +391,6 @@ impl Workbench {
         let border = self.theme.action_border();
         let column = self.chat_width();
         let mode = self.theme.mode();
-        let hover = self.theme.toolbar_hover_bg();
         let copied = self.t(K::Copied);
         let extensions = MarkdownExtensions::default().raw_html(false);
         let answer = id.0 == "answer";
@@ -487,7 +460,7 @@ impl Workbench {
                     .child(CopyText {
                         mode,
                         key: "copy-code".into(),
-                        hover,
+                        host: ui.bg_elevated,
                         code: true,
                         text: block.code(),
                         color: ui.text_secondary,
@@ -577,7 +550,7 @@ impl Workbench {
             label: self.t(K::Copy),
             copied: self.t(K::Copied),
             code: false,
-            hover: self.theme.toolbar_hover_bg(),
+            host: self.ui().bg_editor,
             caption: false,
             reduced: self.settings.reduce,
         }
@@ -798,37 +771,35 @@ impl Workbench {
                     .replace("{duration}", &duration);
                 let progress =
                     self.disclosure_progress("reasoning-motion", (turn, index), expanded, w, cx);
+                let disclosure = UiDisclosure::new(
+                    ("thinking", index),
+                    self.theme.mode(),
+                    self.ui().bg_editor,
+                    self.t(K::AiThought),
+                    expanded,
+                )
+                .size(ControlSize::Sm)
+                .text_size(TextSize::Sm)
+                .with_label()
+                .build()
+                .gap(px(4.))
+                .line_height(px(18.))
+                .debug_selector(move || format!("thinking-{turn}-{index}"))
+                .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx));
                 view = view
                     .child(
-                        row().child(
-                            self.chat_action(
-                                ("thinking", index),
-                                if expanded {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                },
-                                self.t(K::AiThought),
-                                false,
-                                cx,
-                                move |s, _, cx| {
-                                    if let Some(TurnSegment::Reasoning { expanded, .. }) = s
-                                        .assistant
-                                        .chat
-                                        .messages
-                                        .get_mut(turn)
-                                        .and_then(|m| m.segments.get_mut(index))
-                                    {
-                                        *expanded = !*expanded;
-                                        s.notify_assistant(cx);
-                                    }
-                                },
-                            )
-                            .debug_selector(move || format!("thinking-{turn}-{index}"))
-                            .aria_expanded(expanded)
-                            .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
-                            .tab_index(0),
-                        ),
+                        row().child(Self::bind_action(disclosure, cx, move |s, _, cx| {
+                            if let Some(TurnSegment::Reasoning { expanded, .. }) = s
+                                .assistant
+                                .chat
+                                .messages
+                                .get_mut(turn)
+                                .and_then(|m| m.segments.get_mut(index))
+                            {
+                                *expanded = !*expanded;
+                                s.notify_assistant(cx);
+                            }
+                        })),
                     )
                     .when(progress > 0., |d| {
                         d.child(
@@ -874,39 +845,37 @@ impl Workbench {
             .max(self.motion.ai_trace.value());
         let unfolded = expanded || self.assistant.trace_open;
         let detail = timeline::work_detail(&self.tr, &message.segments[range.clone()]);
+        let disclosure = UiDisclosure::new(
+            ("worked", index),
+            self.theme.mode(),
+            self.ui().bg_editor,
+            timeline::work_label(&self.tr, elapsed, range.len()),
+            unfolded,
+        )
+        .size(ControlSize::Sm)
+        .text_size(TextSize::Sm)
+        .with_label()
+        .build()
+        .gap(px(4.))
+        .line_height(px(18.))
+        .debug_selector(move || format!("worked-{turn}-{index}"))
+        .when(!detail.is_empty(), |d| {
+            d.tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
+        });
         col()
             .gap(px(4.))
             .child(
-                row().child(
-                    self.chat_action(
-                        ("worked", index),
-                        if unfolded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        timeline::work_label(&self.tr, elapsed, range.len()),
-                        false,
-                        cx,
-                        move |s, _, cx| {
-                            if let Some(message) = s.assistant.chat.messages.get_mut(turn) {
-                                if s.assistant.trace_open {
-                                    s.assistant.trace_open = false;
-                                    message.open_work.remove(&index);
-                                } else if !message.open_work.remove(&index) {
-                                    message.open_work.insert(index);
-                                }
-                                s.notify_assistant(cx);
-                            }
-                        },
-                    )
-                    .debug_selector(move || format!("worked-{turn}-{index}"))
-                    .aria_expanded(unfolded)
-                    .tab_index(0)
-                    .when(!detail.is_empty(), |d| {
-                        d.tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
-                    }),
-                ),
+                row().child(Self::bind_action(disclosure, cx, move |s, _, cx| {
+                    if let Some(message) = s.assistant.chat.messages.get_mut(turn) {
+                        if s.assistant.trace_open {
+                            s.assistant.trace_open = false;
+                            message.open_work.remove(&index);
+                        } else if !message.open_work.remove(&index) {
+                            message.open_work.insert(index);
+                        }
+                        s.notify_assistant(cx);
+                    }
+                })),
             )
             .when(progress > 0., |d| {
                 d.child(
@@ -991,25 +960,37 @@ impl Workbench {
                 },
             )
             .when_some(m.error.as_ref(), |d, e| {
-                d.child(div().text_color(rgb(ui.diagnostic_error)).child(e.clone()))
+                d.child(
+                    UiBanner::new(
+                        self.theme.mode(),
+                        ui.bg_editor,
+                        BannerTone::Error,
+                        BannerStyle::InlineStrip,
+                    )
+                    .build(e.clone()),
+                )
             })
             .when(
                 m.retry_plain || chat.retry.iter().any(|(row, _)| *row == i),
                 |d| {
                     let generation = self.live.generation;
-                    let label = self.t(K::AiRetry);
-                    let retry = self.can_retry_prompt().then_some(
-                        move |s: &mut Self, w: &mut Window, cx: &mut Cx| {
-                            s.retry_prompt(i, generation, w, cx);
-                        },
-                    );
-                    d.child(
-                        row().child(
-                            self.outlined_frame(("retry-turn", i), label.clone(), cx, retry)
-                                .debug_selector(move || format!("retry-turn-{i}"))
-                                .child(label),
-                        ),
+                    let retry = UiButton::new(
+                        ("retry-turn", i),
+                        self.theme.mode(),
+                        ui.bg_editor,
+                        self.t(K::AiRetry),
                     )
+                    .size(ControlSize::Lg)
+                    .text_size(TextSize::Sm)
+                    .variant(ButtonVariant::Outlined);
+                    let retry = if self.can_retry_prompt() {
+                        Self::bind_action(retry.build(), cx, move |s, w, cx| {
+                            s.retry_prompt(i, generation, w, cx);
+                        })
+                    } else {
+                        retry.disabled(self.t(K::Disabled)).build()
+                    };
+                    d.child(row().child(retry.debug_selector(move || format!("retry-turn-{i}"))))
                 },
             )
             .children(m.divider_after.iter().map(|label| {
@@ -1021,16 +1002,16 @@ impl Workbench {
                     .justify_center()
                     .child(rule())
                     .child(
-                        div()
-                            .debug_selector(move || format!("chat-divider-label-{i}-0"))
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(ui.text_secondary))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .bg(rgb(ui.bg_elevated))
-                            .child(label.clone()),
+                        UiBadge::new(
+                            self.theme.mode(),
+                            ui.bg_editor,
+                            BadgeTone::Neutral,
+                            label.clone(),
+                        )
+                        .build()
+                        .debug_selector(move || format!("chat-divider-label-{i}-0"))
+                        .px(px(6.))
+                        .flex_shrink(1.),
                     )
                     .child(rule())
             }));

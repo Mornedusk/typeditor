@@ -292,8 +292,24 @@ fn expanded_ai_disclosures_only_paint_a_background_on_hover() {
     v.run_until_parked();
     click_chat(&mut v, "worked-0-0");
     click_chat(&mut v, "thinking-0-0");
+    click_chat(&mut v, "chat-expand-work");
     assert!(v.debug_bounds("reasoning-0-0").is_some());
-    for selector in ["worked-0-0", "thinking-0-0"] {
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.begin_ai_diff_comment(0, "Revised heading".into(), w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.simulate_keystrokes("o k enter");
+    v.run_until_parked();
+    v.update(|_, cx| assert!(shell.read(cx).assistant.review.expanded));
+
+    for selector in [
+        "worked-0-0",
+        "thinking-0-0",
+        "chat-expand-work",
+        "review-toggle",
+    ] {
         let bounds = v.debug_bounds(selector).expect(selector);
         for hovered in [true, false] {
             let pointer = if hovered {
@@ -305,6 +321,12 @@ fn expanded_ai_disclosures_only_paint_a_background_on_hover() {
             v.run_until_parked();
             v.update(|w, cx| {
                 let theme = &shell.read(cx).theme;
+                let ui = theme.ui();
+                let host = if selector == "review-toggle" {
+                    ui.bg_elevated
+                } else {
+                    ui.bg_editor
+                };
                 let rect = w.pixel_snap_bounds(bounds).scale(w.scale_factor());
                 let quads = w.painted_quads();
                 let paints = |color| {
@@ -312,11 +334,22 @@ fn expanded_ai_disclosures_only_paint_a_background_on_hover() {
                         .iter()
                         .any(|quad| quad.bounds == rect && quad.background == rgb(color).into())
                 };
-                assert_eq!(paints(theme.toolbar_hover_bg()), hovered, "{selector}");
+                assert_eq!(paints(theme.hover_surface(host)), hovered, "{selector}");
+                assert!(!paints(host), "{selector}");
                 assert!(!paints(theme.selected_bg()), "{selector}");
             });
         }
     }
+    assert!(v.debug_bounds("reasoning-0-0").is_some());
+    v.update(|_, cx| {
+        let assistant = &shell.read(cx).assistant;
+        assert!(assistant.trace_open);
+        assert!(assistant.review.expanded);
+    });
+    click_chat(&mut v, "review-toggle");
+    v.update(|_, cx| assert!(!shell.read(cx).assistant.review.expanded));
+    click_chat(&mut v, "review-toggle");
+    v.update(|_, cx| assert!(shell.read(cx).assistant.review.expanded));
     app.quit();
 }
 

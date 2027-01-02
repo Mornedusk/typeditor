@@ -319,9 +319,14 @@ impl Scheduler {
             })
     }
 
-    fn is_heavy_job(&self, ctx: &Admission<'_>, job: Job) -> bool {
+    fn is_heavy_job(
+        &self,
+        ctx: &Admission<'_>,
+        job: Job,
+        plan: Option<raster::ThumbnailPlan>,
+    ) -> bool {
         // Skip the frame walk for text and non-PDF images.
-        let Some(plan) = ctx.digests.thumbnail(job.page).filter(|p| p.has_pdf) else {
+        let Some(plan) = plan.filter(|p| p.has_pdf) else {
             return false;
         };
         let page = &ctx.doc.doc.pages()[job.page as usize - 1];
@@ -357,15 +362,14 @@ impl Scheduler {
                 self.stack.remove(index);
                 continue;
             }
-            let source = job
-                .charge
-                .thumbnail
-                .then(|| {
-                    let plan = digests.thumbnail(job.page)?;
-                    cache.source(job.charge.digest, plan.min_source())
-                })
-                .flatten();
-            let slow = source.is_none() && self.is_heavy_job(&ctx, job);
+            let rect = job.key().tile_rect;
+            let plan = digests.thumbnail(job.page);
+            let thumbnail = plan
+                .filter(|_| job.charge.thumbnail)
+                .map(|plan| plan.for_extent(rect));
+            let source =
+                thumbnail.and_then(|plan| cache.source(job.charge.digest, rect, plan.min_source()));
+            let slow = source.is_none() && self.is_heavy_job(&ctx, job, thumbnail.or(plan));
             if slow && (preempt || job.tier == Tier::Visible && ctx.settling) {
                 continue;
             }
@@ -412,7 +416,7 @@ impl Scheduler {
             let task = RasterTask {
                 job,
                 doc: ctx.doc.clone(),
-                thumbnail: digests.thumbnail(job.page),
+                thumbnail,
                 source,
                 wake: ctx.wake.clone(),
                 #[cfg(test)]

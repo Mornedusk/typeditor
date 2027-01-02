@@ -57,9 +57,33 @@ pub struct CacheHit {
 pub(crate) struct ThumbnailDemand {
     pub visible: SmallVec<[u32; 12]>,
     pub warm: SmallVec<[u32; 128]>,
+    pub(crate) target: Option<(u32, u32)>,
 }
 
 impl ThumbnailDemand {
+    /// Fit point dimensions into the strip's device-pixel box.
+    pub(crate) fn fit(
+        (width, height): (u32, u32),
+        width_pt: f64,
+        height_pt: f64,
+    ) -> Option<(u32, u32)> {
+        if width == 0
+            || height == 0
+            || !width_pt.is_finite()
+            || !height_pt.is_finite()
+            || width_pt <= 0.
+            || height_pt <= 0.
+        {
+            return None;
+        }
+        let ratio = width_pt / height_pt;
+        Some(if ratio >= f64::from(width) / f64::from(height) {
+            (width, (f64::from(width) / ratio).round().max(1.) as u32)
+        } else {
+            ((f64::from(height) * ratio).round().max(1.) as u32, height)
+        })
+    }
+
     fn tier(&self, page: u32) -> Option<Tier> {
         if self.visible.contains(&page) {
             Some(Tier::ThumbnailVisible)
@@ -69,41 +93,9 @@ impl ThumbnailDemand {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
-struct Sampling {
-    display: f32,
-    // Even quarter-octaves are the √2 ladder. None requests exact device pixels.
-    tier: Option<i16>,
-}
-
-impl Sampling {
-    #[cfg(feature = "canvas")]
-    fn viewport(self, display: f32) -> Self {
-        let density = super::geometry::density;
-        let tier = if let Some(mut k) = self.tier {
-            // Issue the replacement before exhausting the current backing.
-            // The old key stays pinned until the new texture actually paints.
-            while display >= 0.88 * density(k) {
-                k += 2;
-            }
-            while display < 0.55 * density(k) {
-                k -= 2;
-            }
-            k
-        } else {
-            2 * (2. * (f64::from(display) * 1.25).log2()).ceil() as i16
-        };
-        Self {
-            display,
-            tier: Some(tier),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct NativeView {
     page: raster::NativePage,
-    exact: Option<(raster::NativePage, f32)>,
     region: TileRect,
     density: f32,
     digest: Digest,
@@ -114,53 +106,15 @@ impl NativeView {
         digests: &Digests,
         page: u32,
         d: &RenderDemand,
-        sampling: Sampling,
+        display: f32,
         region: TileRect,
     ) -> Option<Self> {
-        let exact = digests.native(page, d.paper, d.bucket, sampling.display)?;
-        let mut view = Self {
-            page: exact,
-            exact: None,
-            density: sampling.display,
+        Some(Self {
+            page: digests.native(page, d.paper, d.bucket, display)?,
+            density: display,
             region,
             digest: digests.pixels(page, d.paper)?,
-        };
-        if let Some(mut k) = sampling.tier
-            && !exact.tiled()
-        {
-            // Never induce tiling for supersampling, including image scratch.
-            loop {
-                let p = super::geometry::density(k);
-                if p < sampling.display {
-                    break;
-                }
-                if let Some(grid) = digests.native(page, d.paper, k, p).filter(|g| !g.tiled()) {
-                    view.page = grid;
-                    view.density = p;
-                    view.exact = Some((exact, sampling.display));
-                    break;
-                }
-                k -= 2;
-            }
-        }
-        Some(view)
-    }
-
-    fn display_rect(self) -> TileRect {
-        self.exact
-            .map_or(self.page, |(grid, _)| grid)
-            .full
-            .tile_rect
-    }
-
-    // Clipped regions must always use the device grid.
-    fn restore_exact(&mut self) -> bool {
-        if let Some((grid, p)) = self.exact.take() {
-            self.page = grid;
-            self.density = p;
-            return true;
-        }
-        false
+        })
     }
 
     fn refine_failed(&mut self, failed: &LruCache<RasterKey, Failure>, limit: usize) {
@@ -169,7 +123,7 @@ impl NativeView {
             .take(limit)
             .any(|k| matches!(failed.peek(&k), Some(Failure::Deterministic)))
         {
-            if !self.restore_exact() && !self.page.refine() {
+            if !self.page.refine() {
                 break;
             }
         }
@@ -180,9 +134,7 @@ impl NativeView {
     }
 
     fn contains(self, key: RasterKey) -> bool {
-        // A pointer release can change the plan while the first exact
-        // frame is already in flight. Keep it until the upgrade paints.
-        self.exact.is_some_and(|(grid, _)| grid.full == key) || self.keys().any(|k| k == key)
+        self.keys().any(|k| k == key)
     }
 }
 
@@ -202,8 +154,10 @@ struct QueueBuilder<'a> {
     prefetched: &'a HashSet<RasterKey>,
     doc: Option<&'a PreviewSnapshot>,
     policy: PreviewAdmissionPolicy,
-    sampling: Sampling,
+    display: f32,
     interactive: bool,
+    #[cfg(feature = "canvas")]
+    held_pages: &'a [u32],
     backward: bool,
     index_complete_at_rebuild: bool,
 }
@@ -276,27 +230,20 @@ impl QueueBuilder<'_> {
         let mut waiting = false;
         let visible = self.visible;
         for page in visible.pages(d) {
+            #[cfg(feature = "canvas")]
+            if self.interactive && self.held_pages.binary_search(&page).is_ok() {
+                continue;
+            }
             waiting |= self.digests.get(page).is_none();
             if let Some(view) = self.native.get(&page).copied() {
                 if let Some(backing) =
                     self.cache
-                        .best_main_fallback(view.digest, view.display_rect(), None)
+                        .best_main_fallback(view.digest, view.page.full.tile_rect, None)
                 {
                     self.cache.pin(backing);
                     if self.interactive {
                         continue;
                     }
-                }
-                if let Some((grid, _)) = view.exact
-                    && (self.scheduler.running.contains_key(&grid.full)
-                        || self
-                            .scheduler
-                            .ready
-                            .iter()
-                            .any(|r| r.job.key() == grid.full))
-                {
-                    self.enqueue(page, Tier::Visible, grid.full, Some(view));
-                    continue;
                 }
                 #[cfg(feature = "canvas")]
                 if view.page.tiled() && view.keys().any(|key| !self.cache.resident(key)) {
@@ -314,7 +261,7 @@ impl QueueBuilder<'_> {
                     height: 1,
                 };
                 if let Some(mut view) =
-                    NativeView::planned(self.digests, page, d, self.sampling, origin)
+                    NativeView::planned(self.digests, page, d, self.display, origin)
                 {
                     view.refine_failed(self.failed, 1);
                     if let Some(key) = view.keys().next() {
@@ -340,7 +287,10 @@ impl QueueBuilder<'_> {
             {
                 continue;
             }
-            if let Some(key) = self.digests.key(page, d.paper, d.bucket, true) {
+            if let Some(key) = self
+                .digests
+                .thumbnail_key(page, d.paper, self.thumbs.target)
+            {
                 self.enqueue(page, Tier::ThumbnailVisible, key, None);
             }
         }
@@ -382,8 +332,7 @@ impl QueueBuilder<'_> {
         }
         let total = self.doc.map_or(0, |doc| doc.doc.pages().len());
         while let Some(page) = self.walk.next(d, self.backward, total) {
-            let Some(view) =
-                NativeView::planned(self.digests, page, d, self.sampling, first.region)
+            let Some(view) = NativeView::planned(self.digests, page, d, self.display, first.region)
             else {
                 continue;
             };
@@ -419,7 +368,10 @@ impl QueueBuilder<'_> {
             if self.scheduler.stack.len() == QUEUE_LIMIT {
                 return;
             }
-            if let Some(key) = self.digests.key(page, d.paper, d.bucket, true) {
+            if let Some(key) = self
+                .digests
+                .thumbnail_key(page, d.paper, self.thumbs.target)
+            {
                 self.enqueue(page, Tier::ThumbnailWarm, key, None);
             }
         }
@@ -443,7 +395,7 @@ fn pin_ancestor_tiles(cache: &mut Cache, view: NativeView) -> SmallVec<[(RasterK
     let tiles = cache.ancestor_tiles(
         view.digest,
         view.page.full.page_digest,
-        view.display_rect(),
+        view.page.full.tile_rect,
         view.region,
     );
     for &(key, _) in &tiles {
@@ -475,7 +427,7 @@ pub struct RenderEngine {
     digests: Arc<Digests>,
     index_progress: (usize, bool),
     demand: Option<RenderDemand>,
-    sampling: Sampling,
+    display: f32,
     native: HashMap<u32, NativeView>,
     neighbors: smallvec::SmallVec<[(u32, NativeView); 8]>,
     backward: bool,
@@ -483,6 +435,8 @@ pub struct RenderEngine {
     walk: WarmWalk,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     interactive: bool,
+    #[cfg(feature = "canvas")]
+    held_pages: SmallVec<[u32; 8]>,
     #[cfg(feature = "canvas")]
     evict_on_idle: bool,
     thumbs: ThumbnailDemand,
@@ -497,6 +451,9 @@ pub struct RenderEngine {
 }
 
 impl RenderEngine {
+    #[cfg(feature = "canvas")]
+    pub(crate) const INTERACTION_QUIET: Duration = QUIET;
+
     /// Construct with the default 256 MiB logical budget.
     #[cfg(test)]
     pub(crate) fn try_default() -> Result<Self, ThreadPoolBuildError> {
@@ -548,7 +505,7 @@ impl RenderEngine {
             digests: Arc::default(),
             index_progress: (0, false),
             demand: None,
-            sampling: Sampling::default(),
+            display: 0.,
             native: HashMap::new(),
             neighbors: Default::default(),
             backward: false,
@@ -556,6 +513,8 @@ impl RenderEngine {
             walk: WarmWalk::default(),
             wake: None,
             interactive: false,
+            #[cfg(feature = "canvas")]
+            held_pages: SmallVec::new(),
             #[cfg(feature = "canvas")]
             evict_on_idle: false,
             thumbs: ThumbnailDemand::default(),
@@ -587,7 +546,7 @@ impl RenderEngine {
         };
         self.cancel_all();
         if project_changed || next.is_none() {
-            self.sampling = Sampling::default();
+            self.display = 0.;
             self.cache.retire_all();
             self.clear_pdf_assets();
         }
@@ -598,6 +557,8 @@ impl RenderEngine {
         self.backward = false;
         self.visible = VisibleStack::default();
         self.interactive = false;
+        #[cfg(feature = "canvas")]
+        self.held_pages.clear();
         self.resume = None;
         self.dirty = false;
         self.digests.cancel.store(true, Relaxed);
@@ -638,10 +599,7 @@ impl RenderEngine {
                 visible: SmallVec::from_slice(thumbnails),
                 ..Default::default()
             },
-            Sampling {
-                display: density,
-                tier: None,
-            },
+            density,
             false,
         );
     }
@@ -654,11 +612,16 @@ impl RenderEngine {
         display: f32,
         scrubbing: bool,
     ) {
-        if !display.is_finite() || display <= 0. {
-            return;
+        self.submit(next, thumbnails, display, scrubbing);
+    }
+
+    #[cfg(feature = "canvas")]
+    pub(crate) fn hold_shown(&mut self, mut pages: SmallVec<[u32; 8]>) {
+        pages.sort_unstable();
+        if self.held_pages != pages {
+            self.held_pages = pages;
+            self.dirty = true;
         }
-        let sampling = self.sampling.viewport(display);
-        self.submit(next, thumbnails, sampling, scrubbing);
     }
 
     #[cfg(feature = "canvas")]
@@ -697,7 +660,7 @@ impl RenderEngine {
         let view = self.native.get(&page)?;
         let key = self.cache.best_main_fallback(
             view.digest,
-            view.display_rect(),
+            view.page.full.tile_rect,
             Some(view.page.full),
         )?;
         self.pin(key).then_some(key)
@@ -794,7 +757,7 @@ impl RenderEngine {
                 edge.page_1based.saturating_add(1)
             };
             let Some(mut view) =
-                NativeView::planned(&self.digests, page, d, self.sampling, edge.region)
+                NativeView::planned(&self.digests, page, d, self.display, edge.region)
             else {
                 continue;
             };
@@ -819,16 +782,12 @@ impl RenderEngine {
     }
 
     fn index_native(&mut self, d: &RenderDemand) {
-        let sampling = self.sampling;
         for v in d.visible.iter() {
             let page = v.page_1based;
             if let std::collections::hash_map::Entry::Vacant(slot) = self.native.entry(page)
-                && let Some(mut view) =
-                    NativeView::planned(&self.digests, page, d, sampling, v.region)
+                && let Some(view) =
+                    NativeView::planned(&self.digests, page, d, self.display, v.region)
             {
-                if self.interactive && !self.cache.resident(view.page.full) {
-                    view.restore_exact();
-                }
                 slot.insert(view);
             }
         }
@@ -848,7 +807,6 @@ impl RenderEngine {
         }
         if bytes > self.cache.target().saturating_sub(4 << 20) {
             for view in self.native.values_mut() {
-                view.restore_exact();
                 if !view.page.clipped() {
                     view.page.refine();
                 }
@@ -861,11 +819,11 @@ impl RenderEngine {
         &mut self,
         next: RenderDemand,
         thumbnails: ThumbnailDemand,
-        sampling: Sampling,
+        display: f32,
         interactive: bool,
     ) {
-        if !sampling.display.is_finite()
-            || sampling.display <= 0.
+        if !display.is_finite()
+            || display <= 0.
             || self.doc.as_ref().is_none_or(|doc| doc.id != next.build_id)
             || self
                 .demand
@@ -901,7 +859,7 @@ impl RenderEngine {
         let same = self.demand.as_ref().is_some_and(|d| {
             self.interactive == interactive
                 && self.backward == backward
-                && self.sampling == sampling
+                && self.display == display
                 && d.view_epoch == next.view_epoch
                 && d.bucket == next.bucket
                 && d.paper == next.paper
@@ -915,10 +873,10 @@ impl RenderEngine {
             self.backward = backward;
             self.native.clear();
             #[cfg(feature = "canvas")]
-            if self.sampling.display != sampling.display && self.sampling.display > 0. {
+            if self.display != display && self.display > 0. {
                 self.evict_on_idle = true;
             }
-            self.sampling = sampling;
+            self.display = display;
             self.index_native(&next);
         }
         if !same || self.thumbs != thumbnails {
@@ -951,7 +909,11 @@ impl RenderEngine {
         let same_paper = self.demand.as_ref().is_some_and(|d| Some(d.paper) == paper);
         let tier = |page, key, old: Tier| {
             if old.thumbnail() {
-                return if same_paper {
+                return if same_paper
+                    && paper.and_then(|paper| {
+                        self.digests.thumbnail_key(page, paper, self.thumbs.target)
+                    }) == Some(key)
+                {
                     self.thumbs.tier(page).filter(|&tier| {
                         strip_only || tier == Tier::ThumbnailVisible || self.native.is_empty()
                     })
@@ -989,16 +951,23 @@ impl RenderEngine {
         self.demand.as_ref().is_some_and(|d| {
             d.build_id == job.build
                 && d.paper == job.paper
-                && (d.view_epoch == job.epoch
-                    || job.charge.thumbnail && self.thumbs.tier(job.page).is_some()
-                    || self
-                        .native
-                        .get(&job.page)
-                        .is_some_and(|v| v.contains(job.key()))
-                    || self
-                        .neighbors
-                        .iter()
-                        .any(|(n, v)| *n == job.page && v.contains(job.key())))
+                && if job.charge.thumbnail {
+                    self.thumbs.tier(job.page).is_some()
+                        && self
+                            .digests
+                            .thumbnail_key(job.page, d.paper, self.thumbs.target)
+                            == Some(job.key())
+                } else {
+                    d.view_epoch == job.epoch
+                        || self
+                            .native
+                            .get(&job.page)
+                            .is_some_and(|v| v.contains(job.key()))
+                        || self
+                            .neighbors
+                            .iter()
+                            .any(|(n, v)| *n == job.page && v.contains(job.key()))
+                }
         })
     }
 
@@ -1043,8 +1012,10 @@ impl RenderEngine {
             prefetched: &self.prefetched,
             doc: self.doc.as_deref(),
             policy: self.policy,
-            sampling: self.sampling,
+            display: self.display,
             interactive: self.interactive,
+            #[cfg(feature = "canvas")]
+            held_pages: &self.held_pages,
             backward: self.backward,
             index_complete_at_rebuild: self.index_progress.1,
         };
@@ -1225,25 +1196,30 @@ impl RenderEngine {
     /// was deferred. Apply the same PDF brightness gate on both paths.
     pub(crate) fn strip_backing(&mut self, page: u32) -> Option<RasterKey> {
         let paper = self.demand.as_ref()?.paper;
-        let digest = self.digests.pixels(page, paper)?;
+        let target = self
+            .digests
+            .thumbnail_key(page, paper, self.thumbs.target)?;
         let plan = self.digests.thumbnail(page)?;
+        let edge = target.tile_rect.width.max(target.tile_rect.height);
         let key = self
             .cache
-            .strip_source(digest, raster::THUMB_EDGE, plan.min_fallback())?;
+            .strip_source(target.page_digest, edge, plan.min_fallback())?;
         self.pin(key).then_some(key)
     }
 
-    /// Main lookup requires the planned key. Strip images have a fixed edge.
+    /// Lookup requires the planned key, including the strip's device extent.
     pub fn lookup(&mut self, page: u32, _bucket: i16, thumbnail: bool) -> Option<CacheHit> {
         let key = if thumbnail {
             let paper = self.demand.as_ref()?.paper;
-            let digest = self.digests.pixels(page, paper)?;
-            let Some(key) = self.cache.thumb(digest) else {
+            let key = self
+                .digests
+                .thumbnail_key(page, paper, self.thumbs.target)?;
+            if !self.cache.is_thumbnail(key) {
                 return self.strip_backing(page).map(|key| CacheHit {
                     key,
                     is_fallback: true,
                 });
-            };
+            }
             key
         } else {
             let view = self.native.get(&page)?;
@@ -1264,7 +1240,7 @@ impl RenderEngine {
 
     #[cfg(feature = "canvas")]
     pub(crate) fn is_thumbnail(&self, key: RasterKey) -> bool {
-        self.cache.thumb(key.page_digest) == Some(key)
+        self.cache.is_thumbnail(key)
     }
 
     /// Publication handoff must not invalidate identical pixels that are
@@ -1274,11 +1250,14 @@ impl RenderEngine {
         if self.is_thumbnail(key)
             && let Some(d) = self.demand.as_ref()
         {
-            let mut requested = self.thumbs.visible.iter().chain(&self.thumbs.warm);
-            if requested.any(|&page| self.digests.pixels(page, d.paper) == Some(key.page_digest))
-                || d.visible
-                    .iter()
-                    .any(|v| self.digests.pixels(v.page_1based, d.paper) == Some(key.page_digest))
+            let requested = self.thumbs.visible.iter().chain(&self.thumbs.warm).copied();
+            if requested
+                .chain(d.visible.iter().map(|v| v.page_1based))
+                .any(|page| {
+                    self.digests
+                        .thumbnail_key(page, d.paper, self.thumbs.target)
+                        == Some(key)
+                })
             {
                 return;
             }
@@ -1442,7 +1421,7 @@ mod queue_tests {
             .install(|| engine.digests.index(&doc, None));
         engine.doc = Some(doc);
         engine.set_worker_count(2);
-        engine.sampling.display = 1.;
+        engine.display = 1.;
         engine
     }
 
@@ -1453,7 +1432,7 @@ mod queue_tests {
         engine.thumbs.visible.push(1);
         engine.thumbs.warm.push(4);
         let region = d.visible.first().unwrap().region;
-        let blocked_page = NativeView::planned(&engine.digests, 2, &d, engine.sampling, region)
+        let blocked_page = NativeView::planned(&engine.digests, 2, &d, engine.display, region)
             .unwrap()
             .page
             .full;
@@ -1475,8 +1454,8 @@ mod queue_tests {
         let doc = engine.doc.as_deref().unwrap();
         let d = demand(doc, 1, []);
         let region = demand(doc, 1, [1]).visible.first().unwrap().region;
-        let first = NativeView::planned(&engine.digests, 1, &d, engine.sampling, region).unwrap();
-        let second = NativeView::planned(&engine.digests, 2, &d, engine.sampling, region).unwrap();
+        let first = NativeView::planned(&engine.digests, 1, &d, engine.display, region).unwrap();
+        let second = NativeView::planned(&engine.digests, 2, &d, engine.display, region).unwrap();
         engine.neighbors.extend([(1, first), (2, second)]);
 
         let first_bytes = Charge::new(first.page.full, false).unwrap().total();
@@ -1523,18 +1502,6 @@ mod queue_tests {
 #[cfg(test)]
 mod failure_tests {
     use super::*;
-    #[cfg(feature = "canvas")]
-    #[test]
-    fn entry_selects_the_smallest_half_octave_with_headroom() {
-        for n in 1..=2000 {
-            let display = n as f32 / 100.;
-            let tier = Sampling::default().viewport(display).tier.unwrap();
-            assert_eq!(tier % 2, 0);
-            let ratio = crate::layout::geometry::density(tier) / display;
-            assert!((1.25..1.77).contains(&ratio), "{display}: {ratio}");
-        }
-    }
-
     #[test]
     fn failure_history_is_bounded_and_transient_misses_expire() {
         let mut engine = RenderEngine::try_default().unwrap();

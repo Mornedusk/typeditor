@@ -194,6 +194,7 @@ struct SessionState {
     prepared: Option<Book>,
     restore: Option<(ViewEpoch, crate::layout::Anchor, [u8; 32])>,
     last_demand: Option<(ViewEpoch, bool)>,
+    density_hold: Option<Instant>,
     notice: Option<(TextKey, u64)>,
     wake: Option<(u64, gpui::Task<()>)>,
     redraw: bool,

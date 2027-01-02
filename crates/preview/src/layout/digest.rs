@@ -261,15 +261,14 @@ impl Digests {
         self.progress.load(Ordering::Acquire)
     }
 
-    pub fn key(
+    pub fn thumbnail_key(
         &self,
         page: u32,
         paper: PaperColorMode,
-        bucket: i16,
-        thumbnail: bool,
+        target: Option<(u32, u32)>,
     ) -> Option<RasterKey> {
         let id = self.identity(page)?;
-        id.plan.key(self.pixels(page, paper)?, bucket, thumbnail)
+        id.plan.thumbnail_key(self.pixels(page, paper)?, target)
     }
 
     pub fn native(

@@ -6,8 +6,8 @@ use crate::{
 use gpui::{
     BoxShadow, ClickEvent, ContentMask, Element, ElementId, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PinchEvent, Point, ScrollEvent, Style, WeakEntity, div, fill, outline, point, prelude::*, px,
-    quad, relative, rgb, size,
+    PinchEvent, Point, ScrollEvent, Style, TouchPhase, WeakEntity, div, fill, outline, point,
+    prelude::*, px, quad, relative, rgb, size,
 };
 use images::{Coverage, Drawn};
 use smallvec::SmallVec;
@@ -88,8 +88,13 @@ impl Element for PaperViewport {
     ) -> Self::PrepaintState {
         let area = self
             .0
-            .update(cx, |canvas, _| {
-                canvas.session.redraw |= canvas.resize_pane(bounds, window.scale_factor());
+            .update(cx, |canvas, cx| {
+                let density = canvas.nav.density();
+                let resized = canvas.resize_pane(bounds, window.scale_factor());
+                if resized && density != canvas.nav.density() && canvas.images.has_shown() {
+                    canvas.hold_density(cx);
+                }
+                canvas.session.redraw |= resized;
                 canvas.area
             })
             .unwrap_or_default();
@@ -143,13 +148,18 @@ impl Element for PaperViewport {
             if phase.capture()
                 && e.button == MouseButton::Left
                 && let Some(entity) = view.upgrade()
-                && entity.read(cx).scrubbing()
             {
-                entity.update(cx, |this, cx| {
-                    this.drag_scrollbar(e.position, true);
-                    cx.stop_propagation();
-                    cx.notify();
-                });
+                let canvas = entity.read(cx);
+                if canvas.scrubbing() || canvas.session.density_hold.is_some() {
+                    entity.update(cx, |this, cx| {
+                        this.session.density_hold = None;
+                        if this.scrubbing() {
+                            this.drag_scrollbar(e.position, true);
+                            cx.stop_propagation();
+                        }
+                        cx.notify();
+                    });
+                }
             }
         });
     }
@@ -230,21 +240,35 @@ pub(super) fn band_bounds(
 }
 
 fn tile_bounds(paper: Bounds<Pixels>, rect: TileRect, scale: f32) -> Bounds<Pixels> {
-    // Snap both endpoints in window space. Neighbors derive their shared
-    // edge from the same device coordinate, even with fractional DPI.
-    let edge = |v: Pixels, d: u32| {
-        let scale = f64::from(scale);
-        px((((f64::from(v) * scale).round() + f64::from(d)) / scale) as f32)
-    };
-    let left = edge(paper.left(), rect.x);
-    let top = edge(paper.top(), rect.y);
-    Bounds::new(
-        point(left, top),
-        size(
-            edge(paper.left(), rect.x + rect.width) - left,
-            edge(paper.top(), rect.y + rect.height) - top,
+    let device = |v: Pixels| (f64::from(v) * f64::from(scale)).round();
+    device_bounds(device(paper.left()), device(paper.top()), rect, scale)
+}
+
+fn device_bounds(x: f64, y: f64, rect: TileRect, scale: f32) -> Bounds<Pixels> {
+    // Both endpoints come from the same integer grid, including shared seams.
+    let logical = |value: f64| px((value / f64::from(scale)) as f32);
+    let left = x + f64::from(rect.x);
+    let top = y + f64::from(rect.y);
+    Bounds::from_corners(
+        point(logical(left), logical(top)),
+        point(
+            logical(left + f64::from(rect.width)),
+            logical(top + f64::from(rect.height)),
         ),
     )
+}
+
+pub(super) fn tile_intersection(a: TileRect, b: TileRect) -> Option<TileRect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    (x < right && y < bottom).then(|| TileRect {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    })
 }
 
 impl PreviewCanvas {
@@ -275,7 +299,7 @@ impl PreviewCanvas {
         } else if event.modifiers.secondary(cx) || event.modifiers.control {
             let (x, y) = self.local(event.position);
             let zoom = self.nav.view.zoom * (dy / 320.).exp();
-            self.nav.zoom(zoom, x, y);
+            self.zoom_gesture(zoom, x, y, event.touch_phase, cx);
         } else {
             self.pause();
             if event.shift && dx == 0. {
@@ -286,6 +310,29 @@ impl PreviewCanvas {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn hold_density(&mut self, cx: &Context<Self>) {
+        self.session.density_hold =
+            Some(cx.background_executor().now() + RenderEngine::INTERACTION_QUIET);
+    }
+
+    fn zoom_gesture(&mut self, zoom: f64, x: f64, y: f64, phase: TouchPhase, cx: &Context<Self>) {
+        let density = self.nav.density();
+        self.nav.zoom(zoom, x, y);
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.session.density_hold = None;
+        } else if density != self.nav.density() && self.images.has_shown() {
+            self.hold_density(cx);
+        }
+    }
+
+    fn density_hold_until(&self, now: u64, cx: &Context<Self>) -> Option<u64> {
+        let clock = cx.background_executor().now();
+        self.session
+            .density_hold
+            .filter(|&until| until > clock)
+            .map(|until| now + (until - clock).as_millis() as u64 + 1)
     }
 
     fn scrubbing(&self) -> bool {
@@ -372,23 +419,23 @@ impl PreviewCanvas {
         )
     }
 
-    fn issue_demand(&mut self, id: BuildId, bucket: i16) {
-        let interactive = self.nav.scrubbing();
+    fn issue_demand(&mut self, id: BuildId, bucket: i16, interactive: bool) {
         let demand = (self.nav.epoch, interactive);
         if self.session.last_demand == Some(demand) {
             return;
         }
-        let density = (self.nav.view.scale() * self.nav.scale) as f32;
+        let density = self.nav.density();
         let visible =
             self.nav
                 .layout
                 .visible_in_window(self.nav.view, self.nav.scale, self.window_origin());
-        let thumbnails = self.strip.demand(
+        let mut thumbnails = self.strip.demand(
             self.total_pages(),
             self.area.strip_height(),
             self.current_page(),
             interactive,
         );
+        thumbnails.target = Some(super::thumbnails::device_fit_box(self.nav.scale));
         self.engine.submit_viewport(
             RenderDemand {
                 build_id: id,
@@ -413,6 +460,12 @@ impl PreviewCanvas {
         cx: &mut Context<Self>,
     ) {
         let now = self.now();
+        let density_hold = self.density_hold_until(now, cx);
+        if density_hold.is_none() {
+            self.session.density_hold = None;
+        }
+        let interactive =
+            self.nav.scrubbing() || self.strip.transition.is_active() || density_hold.is_some();
         let v = self.nav.view;
         let bucket = dpi_bucket(v.zoom, self.nav.scale);
         let old_low = self.images.low();
@@ -433,8 +486,14 @@ impl PreviewCanvas {
             let visible = self.nav.layout.device_candidates(v);
             let origin = self.window_origin();
             let scale = self.nav.scale;
-            self.images
-                .retain_shown(&mut self.engine, &self.nav, &visible, origin, self.paper);
+            self.images.retain_shown(
+                &mut self.engine,
+                &self.nav,
+                &visible,
+                origin,
+                self.paper,
+                interactive,
+            );
             if self.strip.open {
                 self.strip.track(
                     self.current_page(),
@@ -450,7 +509,7 @@ impl PreviewCanvas {
                     self.engine.pin(key);
                 }
             }
-            self.issue_demand(id, bucket);
+            self.issue_demand(id, bucket, interactive);
             self.engine.pump();
             self.images.promote(&mut self.engine, id, self.nav.epoch);
             window.with_content_mask(
@@ -466,16 +525,8 @@ impl PreviewCanvas {
                         let Some(region) = device.intersection(v, scale) else {
                             continue;
                         };
-                        let paper = Bounds::new(
-                            point(
-                                px((origin.0 + device.x / scale) as f32),
-                                px((origin.1 + device.y / scale) as f32),
-                            ),
-                            size(
-                                px(device.full.width as f32 / scale as f32),
-                                px(device.full.height as f32 / scale as f32),
-                            ),
-                        );
+                        let (x, y) = device.window_origin();
+                        let paper = device_bounds(x, y, device.full, scale as f32);
                         self.paint_page(window, id, page, device.full, paper, region);
                         if self.nav.beacon.is_some_and(|mark| mark.page_1based == page) {
                             self.paint_beacon(window, paper, now, cx);
@@ -506,7 +557,7 @@ impl PreviewCanvas {
                 ));
             });
             self.paint_strip(bucket, strip_hovered, window, cx);
-            if !self.nav.scrubbing()
+            if !interactive
                 && !self.engine.pending()
                 && self.engine.unresolved_native_pages().next().is_some()
             {
@@ -530,6 +581,9 @@ impl PreviewCanvas {
         // A fling or a held scrub may settle without another input sample.
         if let Some(delay) = self.engine.cooldown() {
             self.schedule_wake(now, now + (delay.as_millis() as u64).max(1), cx);
+        }
+        if let Some(until) = density_hold {
+            self.schedule_wake(now, until, cx);
         }
         // Worker completion and indexing have their own event-driven wake.
         if std::mem::take(&mut self.session.redraw)
@@ -619,16 +673,8 @@ impl PreviewCanvas {
             let mut used = false;
             for i in (0..missing.len()).rev() {
                 let rect = missing[i];
-                if !overlaps(tile, rect) {
+                let Some(clip) = tile_intersection(tile, rect) else {
                     continue;
-                }
-                let x = tile.x.max(rect.x);
-                let y = tile.y.max(rect.y);
-                let clip = TileRect {
-                    x,
-                    y,
-                    width: (tile.x + tile.width).min(rect.x + rect.width) - x,
-                    height: (tile.y + tile.height).min(rect.y + rect.height) - y,
                 };
                 let mask = ContentMask {
                     bounds: tile_bounds(bounds, clip, scale),
@@ -692,7 +738,7 @@ impl PreviewCanvas {
         let mut drawn = Drawn {
             id,
             sequence,
-            density: (self.nav.view.scale() * self.nav.scale) as f32,
+            density: self.nav.density(),
             scaled: SmallVec::new(),
             paper: self.paper,
             full,
@@ -799,6 +845,7 @@ impl PreviewCanvas {
         }
         let until = [
             self.nav.next_wake(now),
+            self.density_hold_until(now, cx),
             self.session.notice.map(|(_, until)| until),
             progress,
         ]
@@ -943,8 +990,8 @@ impl Render for PreviewCanvas {
                     return;
                 }
                 let (x, y) = this.local(event.position);
-                this.nav
-                    .zoom(this.nav.view.zoom * (1. + f64::from(event.delta)), x, y);
+                let zoom = this.nav.view.zoom * (1. + f64::from(event.delta));
+                this.zoom_gesture(zoom, x, y, event.phase, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -1145,6 +1192,94 @@ mod tests {
                 let pixel = |x: Pixels| (f32::from(x) * scale).round() as i32;
                 assert_eq!(pixel(left.right()), pixel(right.left()));
                 assert_eq!(pixel(left.right()) - pixel(left.left()), 1536);
+            }
+        }
+    }
+
+    #[test]
+    fn native_whole_tiles_and_bands_align_at_fractional_zoom_and_pane_offsets() {
+        let nav = super::super::tests::nav(3);
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let physical = |bounds: Bounds<Pixels>| {
+                [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(|edge| {
+                    let position = f32::from(edge) * scale;
+                    assert!((position - position.round()).abs() < 0.001);
+                    position.round() as i32
+                })
+            };
+            for zoom in [0.64, 1., 1.08, 1.2, 1.5] {
+                for (origin, scroll) in [
+                    ((21.31, 83.69), (14.17, 16.49)),
+                    ((-7.13, 120.43), (116.53, 211.67)),
+                ] {
+                    let view = Viewport {
+                        width: 687.2,
+                        height: 582.4,
+                        scroll_x: scroll.0,
+                        scroll_y: scroll.1,
+                        zoom,
+                        ..Default::default()
+                    };
+                    let device = nav
+                        .layout
+                        .device_page(0, view, f64::from(scale), origin)
+                        .unwrap();
+                    let (x, y) = device.window_origin();
+                    let full = device.full;
+                    let paper = device_bounds(x, y, full, scale);
+                    let [left, top, right, bottom] = physical(paper);
+                    let density = (view.scale() * f64::from(scale)) as f32;
+                    assert_eq!(right - left, (595. * density).round() as i32);
+                    assert_eq!(bottom - top, (842. * density).round() as i32);
+                    let logical = nav.layout.rect(0, view).unwrap();
+                    let snap = |position: f64| (position * f64::from(scale)).round() as i32;
+                    assert_eq!(
+                        (left, top),
+                        (snap(logical.x + origin.0), snap(logical.y + origin.1))
+                    );
+
+                    let crossing = |start: i32, end: i32, origin: f64, extent: f64| {
+                        (
+                            start.max((origin * f64::from(scale)).floor() as i32),
+                            end.min(((origin + extent) * f64::from(scale)).ceil() as i32),
+                        )
+                    };
+                    let (cut_left, cut_right) = crossing(left, right, origin.0, view.width);
+                    let (cut_top, cut_bottom) = crossing(top, bottom, origin.1, view.height);
+                    assert_eq!(
+                        device.intersection(view, f64::from(scale)),
+                        Some(TileRect {
+                            x: (cut_left - left) as u32,
+                            y: (cut_top - top) as u32,
+                            width: (cut_right - cut_left) as u32,
+                            height: (cut_bottom - cut_top) as u32,
+                        })
+                    );
+
+                    let mut seam = left;
+                    for start in (0..full.width).step_by(1024) {
+                        let tile = TileRect {
+                            x: start,
+                            width: 1024.min(full.width - start),
+                            ..full
+                        };
+                        let [x1, y1, x2, y2] = physical(tile_bounds(paper, tile, scale));
+                        assert_eq!((x1, y1, y2), (seam, top, bottom));
+                        assert_eq!(x2 - x1, tile.width as i32);
+                        seam = x2;
+                    }
+                    assert_eq!(seam, right);
+                    let mut seam = top;
+                    for start in (0..full.height).step_by(257) {
+                        let end = (start + 257).min(full.height);
+                        let [x1, y1, x2, y2] =
+                            physical(band_bounds(paper, scale, full.height, start..end));
+                        assert_eq!((x1, y1, x2), (left, seam, right));
+                        assert_eq!(y2 - y1, (end - start) as i32);
+                        seam = y2;
+                    }
+                    assert_eq!(seam, bottom);
+                }
             }
         }
     }

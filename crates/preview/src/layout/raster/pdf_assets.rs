@@ -1,5 +1,5 @@
 //! Only completed premultiplied surfaces cross the Hayro thread boundary.
-use super::{MAX_EDGE, thumbnail::Span};
+use super::{MAX_EDGE, THUMB_EDGE, ThumbnailPlan, thumbnail::Span};
 use crossbeam_channel::{
     Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError, after, bounded,
     select_biased,
@@ -44,15 +44,29 @@ struct Key {
     edge: u32,
 }
 
-// A full-size technical drawing can have a grid line every point. Retain
-// ~3 samples per PDF point there to preserve white space between hairlines.
-// Small figures still get a 1024px floor regardless of their on-page size.
+// A dense technical drawing can have a grid line every point. Keep at
+// least three samples per point where possible to separate hairlines.
+// Two square surfaces at MAX_EDGE fit within the default byte budget.
+const SAMPLES_PER_POINT: f32 = 3.2;
 const TIERS: [u32; 7] = [1024, 1600, 2048, 2560, 3072, 3584, MAX_EDGE];
+// Reserve room for one square source per lane plus a resident source.
+// The quota only limits extra sampling. A larger device extent can still
+// request a larger tier, subject to MAX_EDGE and the cache's byte limit.
+const SOURCE_BYTES: usize = BUDGET / (LANES + 1);
 
 impl Key {
     fn new(pdf: &PdfImage, target: u32, digest: [u8; 32]) -> Self {
-        let intrinsic = (pdf.width().max(pdf.height()) * 3.2).round() as u32;
-        let minimum = target.max(intrinsic.min(2560));
+        let intrinsic = (pdf.width().max(pdf.height()) * SAMPLES_PER_POINT).round() as u32;
+        // Include the cold thumbnail's supersampling ratio in the reuse
+        // window so a resident figure and the cold strip can share a tier.
+        let cold_ratio = f64::from(ThumbnailPlan::new(true).cold_edge()) / f64::from(THUMB_EDGE);
+        let limit = f64::from(target) * cold_ratio * f64::from(SAMPLES_PER_POINT);
+        let supersample_edge = TIERS
+            .into_iter()
+            .rev()
+            .find(|&n| f64::from(n) <= limit && n as usize * n as usize * 4 <= SOURCE_BYTES)
+            .unwrap_or(TIERS[0]);
+        let minimum = target.max(intrinsic.min(supersample_edge));
         let edge = TIERS
             .into_iter()
             .find(|&n| n >= minimum)
@@ -378,6 +392,25 @@ impl PdfAssetCache {
         }
     }
 
+    pub(super) fn target_edge(pdf: &PdfImage, width: u32, height: u32) -> u32 {
+        let w = pdf.width();
+        let h = pdf.height();
+        let long = w.max(h);
+        // A position-dependent edge round or a non-uniform transform can
+        // give the texture a different aspect ratio than the source page.
+        // Account for both axes when choosing an isotropic source tier.
+        // Hayro uses rounded dimensions, so a short side can reach the
+        // target even when its unrounded value is up to half a pixel less.
+        let axis = |desired: u32, points: f32| {
+            if desired <= 1 {
+                return 1.;
+            }
+            (f64::from(desired) - 0.5) * f64::from(long) / f64::from(points)
+        };
+        let demand = axis(width, w).max(axis(height, h));
+        (demand.ceil() as u32).max(width.max(height))
+    }
+
     pub(super) fn texture(
         &self,
         pdf: &PdfImage,
@@ -385,7 +418,7 @@ impl PdfAssetCache {
         height: u32,
         cancel: &AtomicBool,
     ) -> Option<Arc<Pixmap>> {
-        let image = self.acquire(pdf, width.max(height), cancel)?;
+        let image = self.acquire(pdf, Self::target_edge(pdf, width, height), cancel)?;
         if cancel.load(Ordering::Relaxed) {
             return None;
         }

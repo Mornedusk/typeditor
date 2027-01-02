@@ -1,11 +1,16 @@
 //! Frame traversal in point space. Only the device transform changes for a
 //! crop. Hard frames establish paint coordinates independently of clipping.
+mod ink;
+#[cfg(test)]
+mod text_tests;
+
 use super::{
     PdfAssetCache, glyph_cache,
     resample::resize,
     stroke::{PATH_LIMIT, band_path, stroke_style},
 };
 use crate::contracts::{PaperColorMode, TileRect};
+use ink::{Ink, LINEAR};
 use sk::{Mask, Path, PathBuilder, Pixmap, Transform};
 use std::sync::{
     Arc,
@@ -16,7 +21,7 @@ use ttf_parser::{GlyphId, OutlineBuilder};
 use typst_layout::Page;
 use typst_library::{
     foundations::Smart,
-    layout::{Abs, Frame, FrameItem, Size},
+    layout::{Abs, Frame, FrameItem, Size, Transform as LayoutTransform},
     text::{
         TextItem,
         color::{glyph_frame, should_outline},
@@ -45,32 +50,119 @@ fn rgba(color: &Color) -> [u8; 4] {
     [r, g, b, a].map(|c| (c * 255.).round() as u8)
 }
 
-fn extent(ts: Transform, size: Size) -> (u32, u32) {
+fn round_device(position: f64) -> f64 {
+    // Match tiny-skia's six fractional coordinate bits before snapping.
+    let subpixels = 64.;
+    let coordinate = (position * subpixels + 0.5).floor() / subpixels;
+    (coordinate + 0.5).floor()
+}
+
+#[derive(Clone, Copy)]
+struct Snap {
+    page: LayoutTransform,
+    density: f64,
+    crop: [u32; 2],
+}
+
+impl Snap {
+    fn new(density: f32, crop: [u32; 2]) -> Self {
+        let density = f64::from(density);
+        // The crop wrapper of a hard page has the opposite point
+        // translation. Cancel it before scaling to device coordinates.
+        let [x, y] = crop.map(|px| Abs::pt(f64::from(px) / density));
+        Self {
+            page: LayoutTransform::translate(x, y),
+            density,
+            crop,
+        }
+    }
+
+    fn then(self, transform: LayoutTransform) -> Self {
+        Self {
+            page: self.page.pre_concat(transform),
+            ..self
+        }
+    }
+}
+
+fn extent(
+    ts: Transform,
+    size: Size,
+    snap: bool,
+    phase: Option<Snap>,
+) -> (u32, u32, Option<Transform>) {
+    if snap && ts.kx == 0. && ts.ky == 0. && ts.sx > 0. && ts.sy > 0. {
+        // Round both edges on the device grid. Half ties follow the same
+        // direction on either side of a tile's local origin.
+        let axis = |origin: f64, scale: f64, length: Abs, crop: u32| {
+            let start = round_device(origin);
+            let end = round_device(origin + scale * length.to_pt());
+            ((start - f64::from(crop)) as f32, (end - start) as u32)
+        };
+        let (x, y, sx, sy, [cx, cy]) = phase.map_or(
+            (
+                f64::from(ts.tx),
+                f64::from(ts.ty),
+                f64::from(ts.sx),
+                f64::from(ts.sy),
+                [0, 0],
+            ),
+            |p| {
+                (
+                    p.page.tx.to_pt() * p.density,
+                    p.page.ty.to_pt() * p.density,
+                    p.page.sx.get() * p.density,
+                    p.page.sy.get() * p.density,
+                    p.crop,
+                )
+            },
+        );
+        let (x, w) = axis(x, sx, size.x, cx);
+        let (y, h) = axis(y, sy, size.y, cy);
+        if w > 0 && h > 0 && x.is_finite() && y.is_finite() {
+            return (w, h, Some(Transform::from_translate(x, y)));
+        }
+    }
     let axis =
         |a: f32, b: f32, length: Abs| (libm::hypotf(a, b) * pt(length)).ceil().max(1.) as u32;
-    (axis(ts.sx, ts.ky, size.x), axis(ts.kx, ts.sy, size.y))
+    (axis(ts.sx, ts.ky, size.x), axis(ts.kx, ts.sy, size.y), None)
 }
 
 pub(super) fn has_cold_pdf(frame: &Frame, density: f32, assets: &PdfAssetCache) -> bool {
-    fn visit(frame: &Frame, ts: Transform, assets: &PdfAssetCache) -> bool {
-        frame.items().any(|(_, item)| match item {
-            FrameItem::Group(g) => visit(&g.frame, ts.pre_concat(transform(g.transform)), assets),
-            FrameItem::Image(img, size, _) => match img.kind() {
-                ImageKind::Pdf(pdf) => {
-                    let (w, h) = extent(ts, *size);
-                    !assets.has_warm_pdf(pdf, w.max(h))
-                }
+    fn visit(frame: &Frame, ts: Transform, phase: Snap, assets: &PdfAssetCache) -> bool {
+        frame.items().any(|(pos, item)| {
+            let ts = ts.pre_translate(pt(pos.x), pt(pos.y));
+            let phase = phase.then(LayoutTransform::translate(pos.x, pos.y));
+            match item {
+                FrameItem::Group(g) => visit(
+                    &g.frame,
+                    ts.pre_concat(transform(g.transform)),
+                    phase.then(g.transform),
+                    assets,
+                ),
+                FrameItem::Image(img, size, _) => match img.kind() {
+                    ImageKind::Pdf(pdf) => {
+                        let (w, h, _) = extent(ts, *size, true, Some(phase));
+                        !assets.has_warm_pdf(pdf, PdfAssetCache::target_edge(pdf, w, h))
+                    }
+                    _ => false,
+                },
                 _ => false,
-            },
-            _ => false,
+            }
         })
     }
-    visit(frame, Transform::from_scale(density, density), assets)
+    visit(
+        frame,
+        Transform::from_scale(density, density),
+        Snap::new(density, [0, 0]),
+        assets,
+    )
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct State<'a> {
     pub(super) ts: Transform,
+    phase: Option<Snap>,
     parent: Transform,
     size: Size,
     pub(super) clip: Option<&'a Mask>,
@@ -80,6 +172,7 @@ impl State<'_> {
     fn root(ts: Transform, size: Size) -> Self {
         Self {
             ts,
+            phase: None,
             parent: ts,
             size,
             clip: None,
@@ -92,6 +185,7 @@ pub(super) struct Renderer<'a> {
     assets: &'a PdfAssetCache,
     density: f32,
     paper: PaperColorMode,
+    lcd_text: bool,
     pub(super) pixels: Pixmap,
 }
 
@@ -109,24 +203,32 @@ pub(super) fn render(
     rect: TileRect,
     density: f32,
     paper: PaperColorMode,
+    lcd_text: bool,
     cancel: &AtomicBool,
     assets: &PdfAssetCache,
 ) -> Option<Pixmap> {
-    let mut renderer = Renderer {
-        cancel,
-        assets,
-        density,
-        paper,
-        pixels: Pixmap::new(rect.width, rect.height)?,
-    };
-    let size = page.frame.size();
-    let state = State::root(Transform::from_scale(density, density), size);
     let mut fill = page.fill_or_white();
     if paper == PaperColorMode::DarkPaper
         && let Some(paint) = &mut fill
     {
         super::darken(paint);
     }
+    // The page can be reused over an arbitrary background if its paper is
+    // transparent. Restrict LCD to a known opaque solid paper in every tile.
+    let lcd_text = lcd_text && matches!(&fill, Some(Paint::Solid(color)) if rgba(color)[3] == 255);
+    let mut renderer = Renderer {
+        cancel,
+        assets,
+        density,
+        paper,
+        lcd_text,
+        pixels: Pixmap::new(rect.width, rect.height)?,
+    };
+    let size = page.frame.size();
+    let state = State {
+        phase: Some(Snap::new(density, [rect.x, rect.y])),
+        ..State::root(Transform::from_scale(density, density), size)
+    };
     match fill {
         Some(Paint::Solid(c)) => {
             let [r, g, b, a] = rgba(&c);
@@ -279,11 +381,15 @@ impl Renderer<'_> {
             self.active()?;
             let mut child = State {
                 ts: state.ts.pre_translate(pt(pos.x), pt(pos.y)),
+                phase: state
+                    .phase
+                    .map(|p| p.then(LayoutTransform::translate(pos.x, pos.y))),
                 ..state
             };
             match item {
                 FrameItem::Group(g) => {
                     child.ts = child.ts.pre_concat(transform(g.transform));
+                    child.phase = child.phase.map(|p| p.then(g.transform));
                     if child.ts.invert().is_none()
                         || (g.clip.is_none() && self.outside_group(child.ts, &g.frame))
                     {
@@ -350,6 +456,57 @@ impl Renderer<'_> {
         if let Some(path) = path
             && !self.outside(state.ts, path.bounds(), shape.stroke.as_ref())
         {
+            let mut state = state;
+            let ts = &mut state.ts;
+            if ts.kx == 0. && ts.ky == 0. && ts.sx > 0. && ts.sy > 0. {
+                let snap = |origin: &mut f32, width: f32, centered: bool, vertical_axis: bool| {
+                    if width > 0. && width <= 2. {
+                        let half = width * 0.5;
+                        let offset = match (centered, width <= 1.) {
+                            (true, true) => 0.,
+                            (true, false) => -half,
+                            (false, true) => half,
+                            (false, false) => 0.,
+                        };
+                        // Keep coverage in one pixel when possible. For
+                        // wider rules, align an edge to use only two pixels.
+                        let phase = if width <= 1. { 0.5 } else { 0. };
+                        let (page_origin, crop) =
+                            state.phase.map_or((f64::from(*origin), 0), |p| {
+                                if vertical_axis {
+                                    (p.page.ty.to_pt() * p.density, p.crop[1])
+                                } else {
+                                    (p.page.tx.to_pt() * p.density, p.crop[0])
+                                }
+                            });
+                        let edge = page_origin + f64::from(offset);
+                        let target = round_device(edge - phase) + phase;
+                        *origin = (target - f64::from(crop) - f64::from(offset)) as f32;
+                    }
+                };
+                match (&shape.geometry, &shape.fill, &shape.stroke) {
+                    (Geometry::Line(end), None, Some(stroke))
+                        if stroke.dash.is_none() && matches!(stroke.paint, Paint::Solid(_)) =>
+                    {
+                        let width = pt(stroke.thickness);
+                        if end.y == Abs::zero() && end.x != Abs::zero() {
+                            snap(&mut ts.ty, width * ts.sy, true, true);
+                        } else if end.x == Abs::zero() && end.y != Abs::zero() {
+                            snap(&mut ts.tx, width * ts.sx, true, false);
+                        }
+                    }
+                    (Geometry::Rect(size), Some(Paint::Solid(_)), None) => {
+                        let w = pt(size.x) * ts.sx;
+                        let h = pt(size.y) * ts.sy;
+                        if w > h {
+                            snap(&mut ts.ty, h, false, true);
+                        } else if h > w {
+                            snap(&mut ts.tx, w, false, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             self.path(
                 state,
                 &path,
@@ -431,6 +588,7 @@ impl Renderer<'_> {
                         let sy = pt(cell.y) / ny as f32;
                         let mut pattern = Renderer {
                             paper: PaperColorMode::Standard,
+                            lcd_text: false,
                             pixels: Pixmap::new(nx, ny)?,
                             ..*self
                         };
@@ -502,16 +660,6 @@ impl Renderer<'_> {
     // coordinates include group transforms and tile offsets. Transparent areas
     // of an image still show the paper and should use the paper ink.
     fn bright_backdrop(&self, state: State, text: &TextItem) -> Option<bool> {
-        static LINEAR: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
-            std::array::from_fn(|i| {
-                let c = i as f32 / 255.;
-                if c <= 0.04045 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            })
-        });
         let (mut x, mut y) = (0., 0.);
         let mut sum = 0.;
         let mut count = 0;
@@ -576,21 +724,34 @@ impl Renderer<'_> {
                 if stroke.is_none()
                     && !state.ts.has_skew()
                     && state.ts.sx == state.ts.sy
-                    && (0.0..=96.).contains(&ppem) =>
+                    && ppem > 0.
+                    && ppem <= 96. =>
             {
-                Some((glyph_cache::run(&text.font, ppem), rgba(color)))
+                let color = rgba(color);
+                let lcd = self.lcd_text && color[3] == 255;
+                Some((
+                    glyph_cache::run(&text.font, ppem, lcd),
+                    Ink::new(color, ppem, lcd),
+                ))
             }
             _ => None,
         };
+        let phase = state.phase.map(|p| {
+            (
+                [p.page.tx.to_pt(), p.page.ty.to_pt()],
+                [p.page.sx.get(), p.page.sy.get()],
+                p.density,
+                p.crop.map(f64::from),
+            )
+        });
         let (mut x, mut y) = (0., 0.);
         for (i, g) in text.glyphs.iter().enumerate() {
             if i % 32 == 0 {
                 self.active()?;
             }
-            let ts = state.ts.pre_translate(
-                (x + g.x_offset.at(text.size).to_pt()) as f32,
-                (y - g.y_offset.at(text.size).to_pt()) as f32,
-            );
+            let gx = x + g.x_offset.at(text.size).to_pt();
+            let gy = y - g.y_offset.at(text.size).to_pt();
+            let ts = state.ts.pre_translate(gx as f32, gy as f32);
             x += g.x_advance.at(text.size).to_pt();
             y -= g.y_advance.at(text.size).to_pt();
             let id = GlyphId(g.id);
@@ -600,14 +761,26 @@ impl Renderer<'_> {
                         &frame.into(),
                         State {
                             ts: ts.pre_scale(scale, scale),
+                            phase: None,
                             ..state
                         },
                     )?;
                 }
-            } else if let Some((ref run, color)) = fast {
-                if let Some(bitmap) = run.bitmap(id, ts.tx, ts.ty) {
-                    self.blend(&bitmap, ts, color, state.clip);
-                }
+            } else if let Some((origin, bitmap, ink)) = fast.as_ref().and_then(|(run, ink)| {
+                let (x, y) = phase.map_or_else(
+                    || (ts.tx, (f64::from(ts.ty) + 0.5).floor() as i32),
+                    |([px, py], [sx, sy], density, [cx, cy])| {
+                        let page_x = (px + sx * gx) * density;
+                        let page_y = (py + sy * gy) * density;
+                        (
+                            ((page_x * 4.).round() * 0.25 - cx) as f32,
+                            ((page_y + 0.5).floor() - cy) as i32,
+                        )
+                    },
+                );
+                run.bitmap(id, x).map(|(x, bitmap)| ([x, y], bitmap, ink))
+            }) {
+                self.blend(&bitmap, origin, ink, state.clip);
             } else {
                 let mut builder = Outline(PathBuilder::new(), scale);
                 if text.font.ttf().outline_glyph(id, &mut builder).is_some()
@@ -629,13 +802,13 @@ impl Renderer<'_> {
 
     fn blend(
         &mut self,
-        bitmap: &pixglyph::Bitmap,
-        ts: Transform,
-        color: [u8; 4],
+        bitmap: &glyph_cache::Bitmap,
+        [x, y]: [i32; 2],
+        ink: &Ink,
         clip: Option<&Mask>,
     ) {
-        let left = (ts.tx.floor() as i32).saturating_add(bitmap.left);
-        let top = (ts.ty.floor() as i32).saturating_add(bitmap.top);
+        let left = x.saturating_add(bitmap.left);
+        let top = y.saturating_add(bitmap.top);
         let w = self.pixels.width() as i32;
         let h = self.pixels.height() as i32;
         let start = left.max(0);
@@ -647,23 +820,21 @@ impl Renderer<'_> {
         for y in top.max(0)..top.saturating_add(bitmap.height as i32).min(h) {
             let src = (y - top) as usize * bitmap.width as usize + (start - left) as usize;
             let dst = (y * w + start) as usize;
-            for (i, p) in output[dst..dst + (end - start) as usize]
-                .iter_mut()
-                .enumerate()
-            {
-                let mul = |a: u32, b: u8| (a * u32::from(b) + 127) / 255;
-                let mut alpha = mul(u32::from(color[3]), bitmap.coverage[src + i]);
-                if let Some(mask) = clip {
-                    alpha = mul(alpha, mask.data()[dst + i]);
+            let len = (end - start) as usize;
+            let pixels = &mut output[dst..dst + len];
+            let clip_at = |i| clip.map_or(255, |mask| mask.data()[dst + i]);
+            if bitmap.lcd {
+                let packed = &bitmap.coverage[src * 3..(src + len) * 3];
+                for (i, (pixel, &coverage)) in
+                    pixels.iter_mut().zip(packed.as_chunks::<3>().0).enumerate()
+                {
+                    ink.lcd(pixel, coverage, clip_at(i));
                 }
-                if alpha == 0 {
-                    continue;
+            } else {
+                let coverage = &bitmap.coverage[src..src + len];
+                for (i, (pixel, &coverage)) in pixels.iter_mut().zip(coverage).enumerate() {
+                    ink.gray(pixel, coverage, clip_at(i));
                 }
-                for c in 0..3 {
-                    p[c] = ((alpha * u32::from(color[c]) + (255 - alpha) * u32::from(p[c]) + 127)
-                        / 255) as u8;
-                }
-                p[3] = (alpha + mul(255 - alpha, p[3])) as u8;
             }
         }
     }
@@ -676,7 +847,12 @@ impl Renderer<'_> {
         if self.outside(state.ts, area, None) {
             return Some(());
         }
-        let (w, h) = extent(state.ts, size);
+        let (w, h, snapped) = extent(
+            state.ts,
+            size,
+            matches!(image.kind(), ImageKind::Pdf(_)),
+            state.phase,
+        );
         let nearest = image.scaling() == Smart::Custom(ImageScaling::Pixelated);
         let texture = match image.kind() {
             ImageKind::Pdf(pdf) => self.assets.texture(pdf, w, h, self.cancel)?,
@@ -732,11 +908,14 @@ impl Renderer<'_> {
             }
         };
         self.active()?;
-        let ts = state.ts.pre_scale(
-            pt(size.x) / texture.width() as f32,
-            pt(size.y) / texture.height() as f32,
-        );
-        let quality = if nearest {
+        let integral = snapped.filter(|_| (w, h) == (texture.width(), texture.height()));
+        let ts = integral.unwrap_or_else(|| {
+            state.ts.pre_scale(
+                pt(size.x) / texture.width() as f32,
+                pt(size.y) / texture.height() as f32,
+            )
+        });
+        let quality = if nearest || integral.is_some() {
             sk::FilterQuality::Nearest
         } else {
             sk::FilterQuality::Bilinear
@@ -799,6 +978,7 @@ fn cancel_during_frame_stops_before_the_final_item() {
         assets: &assets,
         density: 1.,
         paper: PaperColorMode::Standard,
+        lcd_text: true,
         pixels: Pixmap::new(256, 256).unwrap(),
     };
     std::thread::scope(|s| {

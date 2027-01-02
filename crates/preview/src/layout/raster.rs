@@ -173,7 +173,7 @@ impl OutputPlan {
     pub fn new(page: &Page) -> Self {
         let size = page.frame.size();
         let mut images = ImageProfile::default();
-        images.measure(&page.frame, Transform::identity());
+        images.measure(&page.frame);
         Self {
             size,
             images,
@@ -188,17 +188,40 @@ impl OutputPlan {
     }
 
     pub fn thumbnail(&self) -> ThumbnailPlan {
-        ThumbnailPlan {
-            has_pdf: self.images.has_pdf,
+        ThumbnailPlan::new(self.images.has_pdf)
+    }
+
+    pub fn thumbnail_key(
+        &self,
+        page_digest: [u8; 32],
+        target: Option<(u32, u32)>,
+    ) -> Option<RasterKey> {
+        let Some(target) = target else {
+            return self.key(page_digest, 0, true);
+        };
+        let (width, height) =
+            super::engine::ThumbnailDemand::fit(target, self.size.x.to_pt(), self.size.y.to_pt())?;
+        let tile_rect = TileRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        if width.max(height) > MAX_EDGE || tile_rect.byte_len()? > MAX_BYTES {
+            return None;
         }
+        let density = f64::from(width.max(height)) / self.size.x.to_pt().max(self.size.y.to_pt());
+        Some(RasterKey {
+            page_digest,
+            dpi_bucket: (4. * (density as f32).log2()).round() as i16,
+            tile_rect,
+        })
     }
 
     pub fn native(&self, digest: [u8; 32], dpi_bucket: i16, p: f32) -> Option<NativePage> {
         let tile_rect = dimensions_at(self.size, p)?;
         let tiled = tile_rect.width.max(tile_rect.height) > MAX_EDGE
-            || tile_rect.byte_len()? > UPLOAD_LIMIT
-            || tile_rect.width.max(tile_rect.height) > TILE_EDGE
-                && self.images.largest * f64::from(p).powi(2) * 12. > SCRATCH_PER_WORKER as f64;
+            || tile_rect.byte_len()? > UPLOAD_LIMIT;
         // Bind the exact IEEE density to the visual digest. Tiles (including
         // the upper left at 0,0) must never alias a whole-page cache entry.
         // Keep thumbnails in their own namespace even if an exact native
@@ -244,19 +267,18 @@ impl OutputPlan {
 // cropped RGBA inputs live together until the renderer finishes the tile.
 #[derive(Default, Clone, Copy)]
 struct ImageProfile {
-    largest: f64,
     raster_layers: usize,
     has_pdf: bool,
     scratch: bool,
 }
 
 impl ImageProfile {
-    fn measure(&mut self, frame: &Frame, ts: Transform) {
+    fn measure(&mut self, frame: &Frame) {
         for (_, item) in frame.items() {
             match item {
                 FrameItem::Group(g) => {
                     self.scratch |= g.clip.is_some();
-                    self.measure(&g.frame, ts.pre_concat(g.transform));
+                    self.measure(&g.frame);
                 }
                 FrameItem::Shape(s, _) => {
                     self.scratch |= s
@@ -273,12 +295,8 @@ impl ImageProfile {
                             .as_ref()
                             .is_some_and(|s| !matches!(s.paint, Paint::Solid(_)));
                 }
-                FrameItem::Image(image, size, _) => {
+                FrameItem::Image(image, ..) => {
                     self.scratch = true;
-                    let aspect = image.width() / image.height();
-                    let w = ts.sx.get().hypot(ts.kx.get())
-                        * size.x.to_pt().max(aspect * size.y.to_pt());
-                    self.largest = self.largest.max(w * w / aspect);
                     match image.kind() {
                         ImageKind::Raster(_) => self.raster_layers += 1,
                         ImageKind::Pdf(_) => self.has_pdf = true,
@@ -704,8 +722,12 @@ fn render_region(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
+    // Only the CPU thumbnail caller reserves an intermediate surface at
+    // this boundary. Tile scratch is added after choosing the sampling mode.
+    let lcd_text = scratch == 0;
+    let options = RenderOptions { scratch, lcd_text };
     let mut pixels = if rect == full {
-        render_at(page, full, paper, p, cancel, scratch, assets)?.take()
+        render_at(page, full, paper, p, cancel, options, assets)?.take()
     } else {
         // Clipping a long edge at different positions changes tiny-skia's
         // fixed-point slope even well beyond its AA fringe. Split arbitrary
@@ -738,7 +760,10 @@ fn render_region(
                     paper,
                     p,
                     cancel,
-                    scratch.checked_add(padded.byte_len()?)?,
+                    RenderOptions {
+                        scratch: scratch.checked_add(padded.byte_len()?)?,
+                        ..options
+                    },
                     assets,
                 )?;
                 let x0 = x.max(rect.x);
@@ -758,15 +783,32 @@ fn render_region(
     if pixels.capacity() > len {
         return None;
     }
+    // Crop preserves solid paper, dark paper preserves its alpha, and all
+    // draws onto the paper preserve an opaque destination.
+    let opaque = matches!(page.fill_or_white(), Some(Paint::Solid(color))
+        if color.to_rgb().into_components().3 == 1.);
     for block in pixels.chunks_mut(4 * 4096) {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        for pixel in block.as_chunks_mut::<4>().0 {
-            swap_rgba_pa_to_bgra(pixel)
+        let (block, _) = block.as_chunks_mut::<4>();
+        if opaque {
+            for pixel in block {
+                pixel.swap(0, 2);
+            }
+        } else {
+            for pixel in block {
+                swap_rgba_pa_to_bgra(pixel);
+            }
         }
     }
     Some((key, BgraBuffer::new(rect.width, rect.height, pixels)?))
+}
+
+#[derive(Clone, Copy)]
+struct RenderOptions {
+    scratch: usize,
+    lcd_text: bool,
 }
 
 fn render_at(
@@ -775,7 +817,7 @@ fn render_at(
     paper: PaperColorMode,
     p: f32,
     cancel: &AtomicBool,
-    scratch: usize,
+    RenderOptions { scratch, lcd_text }: RenderOptions,
     assets: &PdfAssetCache,
 ) -> Option<tiny_skia::Pixmap> {
     let mask = rect.byte_len()? / 4;
@@ -801,7 +843,7 @@ fn render_at(
         }
         Err(_) => return None,
     };
-    frame::render(source, rect, p, paper, cancel, assets)
+    frame::render(source, rect, p, paper, lcd_text, cancel, assets)
 }
 
 #[cfg(test)]
@@ -825,7 +867,9 @@ pub(super) fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::swap_rgba_pa_to_bgra;
+    use super::*;
+    use typst_library::foundations::Content;
+
     #[test]
     fn straight_bgra_matches_gpui_at_every_alpha() {
         for alpha in 0..=255u8 {
@@ -834,6 +878,62 @@ mod tests {
             gpui::swap_rgba_pa_to_bgra(&mut expected);
             swap_rgba_pa_to_bgra(&mut pixel);
             assert_eq!(pixel, expected);
+        }
+    }
+
+    #[test]
+    fn region_conversion_matches_gpui_across_block_boundary() {
+        let mut frame = Frame::hard(Size::new(Abs::pt(65.), Abs::pt(65.)));
+        frame.push(
+            Point::new(Abs::pt(1.), Abs::pt(63.)),
+            FrameItem::Shape(
+                Geometry::Rect(Size::new(Abs::pt(2.), Abs::pt(2.)))
+                    .filled(Color::from_u8(210, 118, 36, 128)),
+                typst::syntax::Span::detached(),
+            ),
+        );
+        let mut page = Page {
+            frame,
+            bleed: Default::default(),
+            fill: Smart::Auto,
+            numbering: None,
+            supplement: Content::empty(),
+            number: 1,
+        };
+        let full = dimensions_at(page.frame.size(), 1.).unwrap();
+        let tile = TileRect {
+            x: 1,
+            width: 64,
+            ..full
+        };
+        let cancel = AtomicBool::new(false);
+        let assets = PdfAssetCache::new();
+        for fill in [Smart::Auto, Smart::Custom(None)] {
+            let opaque = matches!(fill, Smart::Auto);
+            page.fill = fill;
+            for paper in [PaperColorMode::Standard, PaperColorMode::DarkPaper] {
+                let rgba = frame::render(&page, full, 1., paper, true, &cancel, &assets).unwrap();
+                for rect in [full, tile] {
+                    let key = RasterKey {
+                        page_digest: [0; 32],
+                        dpi_bucket: 0,
+                        tile_rect: rect,
+                    };
+                    let (_, bgra) =
+                        render_region(&page, key, paper, 1., &cancel, 0, &assets).unwrap();
+                    let (pixels, _) = bgra.pixels().as_chunks::<4>();
+                    assert_eq!(pixels[0][3], if opaque { 255 } else { 0 });
+                    assert_eq!(pixels[4096][3], if opaque { 255 } else { 128 });
+                    let expected = rgba
+                        .data()
+                        .chunks_exact(full.width as usize * 4)
+                        .flat_map(|row| row[rect.x as usize * 4..].as_chunks::<4>().0);
+                    for (actual, mut expected) in pixels.iter().zip(expected.copied()) {
+                        gpui::swap_rgba_pa_to_bgra(&mut expected);
+                        assert_eq!(*actual, expected);
+                    }
+                }
+            }
         }
     }
 }

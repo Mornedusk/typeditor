@@ -113,7 +113,6 @@ impl Charge {
 struct Variants {
     whole: SmallVec<[RasterKey; 2]>,
     grids: HashMap<Digest, Grid>,
-    thumb: Option<RasterKey>,
 }
 
 // Clipped subdivisions never cross a native cell. Index them with their
@@ -299,8 +298,8 @@ impl Cache {
             .map(|(k, _)| k)
     }
 
-    pub fn thumb(&self, digest: Digest) -> Option<RasterKey> {
-        self.variants.get(&digest)?.thumb
+    pub fn is_thumbnail(&self, key: RasterKey) -> bool {
+        self.thumbs.contains(&key)
     }
 
     pub fn attach(&mut self, key: RasterKey, pixels: Arc<dyn Pixels>) {
@@ -311,7 +310,12 @@ impl Cache {
         }
     }
 
-    pub fn source(&self, digest: Digest, min_edge: u32) -> Option<(RasterKey, Arc<dyn Pixels>)> {
+    pub fn source(
+        &self,
+        digest: Digest,
+        dest: TileRect,
+        min_edge: u32,
+    ) -> Option<(RasterKey, Arc<dyn Pixels>)> {
         self.variants
             .get(&digest)?
             .whole
@@ -319,7 +323,10 @@ impl Cache {
             .rev()
             .find_map(|&key| {
                 let r = key.tile_rect;
-                if r.width.max(r.height) < min_edge {
+                if r.width.max(r.height) < min_edge
+                    || r.width < dest.width
+                    || r.height < dest.height
+                {
                     return None;
                 }
                 Some((key, self.main.peek(&key)?.source.as_ref()?.upgrade()?))
@@ -370,10 +377,10 @@ impl Cache {
         }
         self.retiring.insert(key, c);
         self.notifications.push_back(key);
-        if let Some(v) = self.variants.get_mut(&c.digest) {
-            if c.thumbnail {
-                v.thumb = None;
-            } else if c.grid.is_some() {
+        if !c.thumbnail
+            && let Some(v) = self.variants.get_mut(&c.digest)
+        {
+            if c.grid.is_some() {
                 if let Some(grid) = v.grids.get_mut(&key.page_digest) {
                     let coord = cell(key.tile_rect);
                     if let Some(keys) = grid.cells.get_mut(&coord) {
@@ -389,7 +396,7 @@ impl Cache {
             } else {
                 v.whole.retain(|k| *k != key);
             }
-            if v.whole.is_empty() && v.grids.is_empty() && v.thumb.is_none() {
+            if v.whole.is_empty() && v.grids.is_empty() {
                 self.variants.remove(&c.digest);
             }
         }
@@ -526,24 +533,24 @@ impl Cache {
                     frame: self.frame,
                 },
             );
-            let variants = self.variants.entry(c.digest).or_default();
-            if c.thumbnail {
-                variants.thumb = Some(c.key);
-            } else if let Some(full) = c.grid {
-                let grid = variants
-                    .grids
-                    .entry(c.key.page_digest)
-                    .or_insert_with(|| Grid {
-                        full,
-                        cells: HashMap::new(),
-                    });
-                debug_assert_eq!(grid.full, full);
-                grid.cells
-                    .entry(cell(c.key.tile_rect))
-                    .or_default()
-                    .push(c.key);
-            } else {
-                variants.whole.push(c.key);
+            if !c.thumbnail {
+                let variants = self.variants.entry(c.digest).or_default();
+                if let Some(full) = c.grid {
+                    let grid = variants
+                        .grids
+                        .entry(c.key.page_digest)
+                        .or_insert_with(|| Grid {
+                            full,
+                            cells: HashMap::new(),
+                        });
+                    debug_assert_eq!(grid.full, full);
+                    grid.cells
+                        .entry(cell(c.key.tile_rect))
+                        .or_default()
+                        .push(c.key);
+                } else {
+                    variants.whole.push(c.key);
+                }
             }
         } else {
             if c.thumbnail {

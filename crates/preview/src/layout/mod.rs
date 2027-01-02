@@ -18,9 +18,9 @@
 //! 3. On viewport changes issue a new ViewEpoch with [LayoutIndex::visible_pages_at]
 //!    and [RenderEngine::demand_native] at the same physical density.
 //! 4. Each frame begin_frame, pin in-use native images, pump, then promote
-//!    take_ready buffers and lookup resident keys. Limit new promotions to 32 MiB
-//!    and check the 2 ms cold upload budget between texture paints.
-//!    A 240 Hz frame allows about 4.16 ms. The foreground p99 target is
+//!    ready buffers and look up resident keys. Promote up to 8 MiB per frame,
+//!    or 32 MiB for the first image. Check the 1,200 µs cold upload budget
+//!    between texture paints. At 240 Hz, the foreground p99 target is
 //!    3.5 ms and needs measurement on the target hardware.
 //!    Drain take_retired, release the corresponding platform images, and call
 //!    ack_retired only when no submitted draw can reference them.

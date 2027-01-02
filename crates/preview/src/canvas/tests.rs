@@ -533,13 +533,13 @@ pub(super) mod compile_status {
             #[cfg(debug_assertions)]
             assert!(visual.debug_bounds("preview-last-success").is_none());
         }
-        // Click a quarter across the actual paper, independent of SSAA texture size.
+        // Click a quarter across the painted device extent.
         let (before_click, point) = canvas.update(&mut app, |view, _| {
             view.ide = Arc::new(TestIde {
                 click: Some((recovery.id, recovery.sequence, location.clone())),
             });
             let drawn = view.images.page_draw(1).unwrap();
-            assert!(drawn.keys[0].tile_rect.width > drawn.full.width);
+            assert_eq!(drawn.keys[0].tile_rect, drawn.full);
             let origin = view.area.paper.origin;
             let page = view
                 .nav
@@ -785,9 +785,10 @@ pub(super) mod compile_status {
         });
         app.read(|cx| {
             let v = canvas.read(cx);
-            assert_eq!(v.stats().raster_count, 7 + u64::from(!warm));
+            assert_eq!(v.stats().raster_count, 7);
             let page = v.images.page_draw(7).unwrap();
-            assert!(page.keys[0].tile_rect.width > page.full.width);
+            assert_eq!(page.keys[0].tile_rect, page.full);
+            assert!(!page.inherited);
         });
     }
 
@@ -882,10 +883,7 @@ pub(super) mod compile_status {
                 assert_eq!(drawn.full.width, (595. * density).round() as u32);
                 assert_eq!(drawn.full.height, (842. * density).round() as u32);
                 assert_eq!(drawn.source(key), key.tile_rect);
-                assert!(
-                    key.tile_rect.width >= drawn.full.width
-                        && key.tile_rect.height >= drawn.full.height
-                );
+                assert_eq!(key.tile_rect, drawn.full);
                 assert!(!v.images.deferred());
                 cx.notify();
             });
@@ -901,9 +899,14 @@ pub(super) mod compile_status {
     }
 
     #[test]
-    fn fit_width_strip_resize_submits_immediately_and_reuses_the_shown_tier() {
+    fn animated_strip_reuses_shown_backing_until_terminal_frame() {
         let (mut app, mut visual, canvas) = pending_at(690.);
         canvas.update(&mut app, |view, cx| {
+            view.engine
+                .set_admission_policy(crate::layout::PreviewAdmissionPolicy {
+                    allow_prefetch: false,
+                    allow_thumbnails: false,
+                });
             view.publish(Some(sized_snapshot(&[(595., 842.)])));
             cx.notify();
         });
@@ -925,13 +928,141 @@ pub(super) mod compile_status {
             frame(&mut visual);
             app.read(|cx| {
                 let v = canvas.read(cx);
+                assert!(v.strip.transition.is_active());
                 assert!(v.viewport().zoom < before);
-                assert_eq!(v.session.last_demand, Some((v.nav.epoch, false)));
+                assert_eq!(v.session.last_demand, Some((v.nav.epoch, true)));
                 assert!(!v.images.low());
-                assert_eq!(v.images.page_draw(1).unwrap().keys.as_slice(), &[key]);
+                let drawn = v.images.page_draw(1).unwrap();
+                assert_eq!(drawn.keys.as_slice(), &[key]);
+                assert!(drawn.inherited);
                 assert_eq!(v.stats().raster_count, count);
+                assert_eq!(v.last_upload_bytes(), 0);
             });
         }
+        app.executor().advance_clock(Duration::from_millis(250));
+        wait_for(&mut visual, &canvas, |v| {
+            !v.strip.transition.is_active()
+                && v.images.page_draw(1).is_some_and(|d| !d.inherited)
+                && !v.engine.pending()
+        });
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            let drawn = v.images.page_draw(1).unwrap();
+            assert_eq!(v.session.last_demand, Some((v.nav.epoch, false)));
+            assert_ne!(drawn.keys[0], key);
+            assert_eq!(drawn.keys[0].tile_rect, drawn.full);
+            assert_eq!(v.stats().raster_count, count + 1);
+        });
+    }
+
+    #[test]
+    fn host_resize_and_wheel_zoom_settle_once_and_release_shown_atlas() {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point};
+        let (mut app, mut visual, canvas) = pending_at(850.);
+        canvas.update(&mut app, |v, cx| {
+            v.engine
+                .set_admission_policy(crate::layout::PreviewAdmissionPolicy {
+                    allow_prefetch: false,
+                    allow_thumbnails: false,
+                });
+            v.publish(Some(sized_snapshot(&[(595., 842.)])));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.page_draw(1).is_some_and(|d| !d.inherited) && !v.engine.pending()
+        });
+        let mut all_textures = Vec::new();
+        for wheel in [false, true] {
+            let (key, textures, count, center) = visual.update(|window, cx| {
+                let v = canvas.read(cx);
+                let key = v.images.page_draw(1).unwrap().keys[0];
+                let textures = v.images.textures(key);
+                assert!(textures.len() > 1);
+                assert!(
+                    textures
+                        .iter()
+                        .all(|image| window.has_image_atlas_entry(image))
+                );
+                (key, textures, v.stats().raster_count, v.area.paper.center())
+            });
+            if wheel {
+                visual.simulate_event(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(42.))),
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            } else {
+                visual.simulate_resize(size(px(900.), px(480.)));
+            }
+            frame(&mut visual);
+            visual.update(|window, cx| {
+                let v = canvas.read(cx);
+                let shown = v.images.page_draw(1).unwrap();
+                assert_eq!(shown.keys.as_slice(), &[key]);
+                assert!(shown.inherited);
+                visible_page_center(v);
+                assert!(v.session.density_hold.is_some());
+                assert_eq!(v.stats().raster_count, count);
+                assert_eq!(v.last_upload_bytes(), 0);
+                assert!(
+                    textures
+                        .iter()
+                        .all(|image| window.has_image_atlas_entry(image))
+                );
+            });
+            app.executor()
+                .advance_clock(RenderEngine::INTERACTION_QUIET + Duration::from_millis(2));
+            wait_for(&mut visual, &canvas, |v| {
+                v.session.density_hold.is_none()
+                    && v.images.page_draw(1).is_some_and(|d| !d.inherited)
+                    && !v.engine.pending()
+            });
+            visual.update(|window, cx| {
+                let v = canvas.read(cx);
+                let drawn = v.images.page_draw(1).unwrap();
+                assert_ne!(drawn.keys[0], key);
+                assert_eq!(drawn.keys[0].tile_rect, drawn.full);
+                assert_eq!(v.stats().raster_count, count + 1);
+                assert!(
+                    textures
+                        .iter()
+                        .all(|image| !window.has_image_atlas_entry(image))
+                );
+            });
+            all_textures.extend(textures);
+        }
+        idle(&mut visual, &canvas);
+
+        struct EmptyView;
+        impl gpui::Render for EmptyView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        let released = canvas.downgrade();
+        visual.update(|window, cx| {
+            let v = canvas.read(cx);
+            let live = v.images.textures(v.images.page_draw(1).unwrap().keys[0]);
+            assert!(live.len() > 1);
+            assert!(live.iter().all(|image| window.has_image_atlas_entry(image)));
+            all_textures.extend(live);
+            drop(window.replace_root(cx, |_, _| EmptyView));
+        });
+        drop(canvas);
+        frame(&mut visual);
+        visual.update(|window, _| {
+            assert!(released.upgrade().is_none());
+            assert!(
+                all_textures
+                    .iter()
+                    .all(|image| !window.has_image_atlas_entry(image))
+            );
+        });
+        assert_eq!(frame(&mut visual), 0);
     }
 
     #[test]
@@ -1325,14 +1456,22 @@ pub(super) mod compile_status {
         wait_for(&mut visual, &canvas, |v| {
             v.images.page_draw(1).is_some() && !v.engine.pending()
         });
-        let hold = canvas.update(&mut app, |v, cx| {
-            let thumbnail = v.engine.lookup(2, 0, true).unwrap().key;
-            assert_eq!(thumbnail.tile_rect.height, 320);
-            assert!(v.engine.is_thumbnail(thumbnail) && v.images.resident(thumbnail));
-            let hold = v.engine.park_rasters();
-            v.command(PreviewCommand::Jump(position(2)));
-            cx.notify();
-            hold
+        let hold = visual.update(|window, cx| {
+            canvas.update(cx, |v, cx| {
+                let thumbnail = v.engine.lookup(2, 0, true).unwrap().key;
+                let target = thumbnails::device_fit_box(f64::from(window.scale_factor()));
+                let (width, height) =
+                    crate::layout::ThumbnailDemand::fit(target, 595., 844.).unwrap();
+                assert_eq!(
+                    (thumbnail.tile_rect.width, thumbnail.tile_rect.height),
+                    (width, height)
+                );
+                assert!(v.engine.is_thumbnail(thumbnail) && v.images.resident(thumbnail));
+                let hold = v.engine.park_rasters();
+                v.command(PreviewCommand::Jump(position(2)));
+                cx.notify();
+                hold
+            })
         });
         wait_for(&mut visual, &canvas, |v| {
             v.current_page() == Some(2) && v.stats().active_workers > 0

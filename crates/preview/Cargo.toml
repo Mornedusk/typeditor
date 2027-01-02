@@ -9,7 +9,7 @@ publish.workspace = true
 default = []
 layout = [
     "dep:bytemuck", "dep:hayro", "dep:image", "dep:libm", "dep:parking_lot",
-    "dep:pixglyph", "dep:resvg", "dep:tiny-skia", "dep:ttf-parser", "dep:typst-assets",
+    "dep:resvg", "dep:skrifa", "dep:tiny-skia", "dep:ttf-parser", "dep:typst-assets",
 ]
 canvas = [
     "layout",
@@ -30,8 +30,8 @@ bytemuck = { workspace = true, optional = true }
 hayro = { workspace = true, optional = true }
 libm = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
-pixglyph = { workspace = true, optional = true }
 resvg = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
 tiny-skia = { workspace = true, optional = true }
 ttf-parser = { workspace = true, optional = true }
 typst-assets = { workspace = true, optional = true }

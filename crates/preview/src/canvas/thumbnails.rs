@@ -12,6 +12,65 @@ use typeditor_theme::{
 
 pub(super) const WIDTH: f64 = 120.;
 const ROW: f64 = 146.;
+const FIT_BOX: (f64, f64) = (88., 114.);
+
+pub(super) fn device_fit_box(scale: f64) -> (u32, u32) {
+    (
+        (FIT_BOX.0 * scale).round() as u32,
+        (FIT_BOX.1 * scale).round() as u32,
+    )
+}
+
+fn thumbnail_bounds(center: (f64, f64), (width, height): (u32, u32), scale: f64) -> Bounds<Pixels> {
+    let width = f64::from(width);
+    let height = f64::from(height);
+    let left = (center.0 * scale - width / 2.).round();
+    let top = (center.1 * scale - height / 2.).round();
+    let logical = |device| px((device / scale) as f32);
+    Bounds::from_corners(
+        point(logical(left), logical(top)),
+        point(logical(left + width), logical(top + height)),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn thumbnail_bounds_match_device_texels_at_fractional_dpi() {
+    for (scale, box_width, box_height) in [
+        (1., 88u32, 114u32),
+        (1.25, 110, 143),
+        (1.5, 132, 171),
+        (1.75, 154, 200),
+        (2., 176, 228),
+    ] {
+        let target = device_fit_box(scale);
+        assert_eq!(target, (box_width, box_height));
+        for (width, height, expected) in [
+            (400., 800., (box_height.div_ceil(2), box_height)),
+            (800., 400., (box_width, box_width / 2)),
+            (400., 400., (box_width, box_width)),
+        ] {
+            let fitted = ThumbnailDemand::fit(target, width, height).unwrap();
+            assert_eq!(fitted, expected);
+            for center in [(56.84, 96.64), (80.21, -16.39)] {
+                let rect = thumbnail_bounds(center, fitted, scale);
+                let device = |value: Pixels| {
+                    let value = f64::from(value) * scale;
+                    assert!((value - value.round()).abs() < 0.0001);
+                    value.round() as i32
+                };
+                assert_eq!(
+                    (device(rect.right()) - device(rect.left())) as u32,
+                    fitted.0
+                );
+                assert_eq!(
+                    (device(rect.bottom()) - device(rect.top())) as u32,
+                    fitted.1
+                );
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Strip {
@@ -222,6 +281,8 @@ impl PreviewCanvas {
                 0.
             });
         let origin = bounds.origin;
+        let scale = self.nav.scale;
+        let target = device_fit_box(scale);
         let page = self.strip.focused;
         let content = Bounds::new(origin, size(lane.max(px(0.)), bounds.size.height));
         window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
@@ -251,19 +312,18 @@ impl PreviewCanvas {
                 else {
                     continue;
                 };
-                if meta.width_pt <= 0. || meta.height_pt <= 0. {
+                let Some(extent) = ThumbnailDemand::fit(target, meta.width_pt, meta.height_pt)
+                else {
                     continue;
-                }
-                let scale = (88. / meta.width_pt).min(114. / meta.height_pt);
-                let (width, height) = (meta.width_pt * scale, meta.height_pt * scale);
+                };
                 let y = f64::from(i) * ROW - self.strip.offset;
-                let rect = Bounds::new(
-                    origin
-                        + point(
-                            (lane - px(width as f32)) / 2.,
-                            px((y + 64. - height / 2.) as f32),
-                        ),
-                    size(px(width as f32), px(height as f32)),
+                let rect = thumbnail_bounds(
+                    (
+                        f64::from(origin.x) + f64::from(lane) / 2.,
+                        f64::from(origin.y) + y + 64.,
+                    ),
+                    extent,
+                    scale,
                 );
                 let active = page == Some(i + 1);
                 let color: Hsla = rgb(if active {

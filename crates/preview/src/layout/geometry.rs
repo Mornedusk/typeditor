@@ -212,10 +212,15 @@ impl LayoutIndex {
             typst::layout::Abs::pt(meta.height_pt),
         );
         let full = super::raster::dimensions_at(size, (scale * v.scale()) as f32)?;
-        let snap = |x: f64, o: f64| ((x + o) * scale).round() - o * scale;
+        let window = (
+            ((r.x + origin.0) * scale).round(),
+            ((r.y + origin.1) * scale).round(),
+        );
         Some(DevicePage {
-            x: snap(r.x, origin.0),
-            y: snap(r.y, origin.1),
+            x: window.0 - origin.0 * scale,
+            y: window.1 - origin.1 * scale,
+            #[cfg(feature = "canvas")]
+            window,
             full,
         })
     }
@@ -437,10 +442,17 @@ impl LayoutIndex {
 pub(crate) struct DevicePage {
     pub x: f64,
     pub y: f64,
+    #[cfg(feature = "canvas")]
+    window: (f64, f64),
     pub full: TileRect,
 }
 
 impl DevicePage {
+    #[cfg(feature = "canvas")]
+    pub fn window_origin(&self) -> (f64, f64) {
+        self.window
+    }
+
     pub fn intersection(&self, v: Viewport, scale: f64) -> Option<TileRect> {
         let axis = |start: f64, max: u32, limit: f64| {
             let first = (-start).floor() as u32;

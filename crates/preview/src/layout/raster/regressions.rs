@@ -1,3 +1,6 @@
+#[cfg(feature = "canvas")]
+mod reading_bench;
+
 use super::*;
 use std::fmt::Write;
 use typst::{
@@ -252,8 +255,13 @@ fn overlay_and_body_keep_contrast_on_both_papers_at_main_and_zoom() {
                 for y in 20 * scale..90 * scale {
                     for xx in (x + 20) * scale..(x + 140) * scale {
                         let pixel = at(xx, y);
-                        assert_eq!([pixel[0]; 3], pixel[..3]);
-                        let ink = luminance(pixel[0]);
+                        let low = *pixel[..3].iter().min().unwrap();
+                        let high = *pixel[..3].iter().max().unwrap();
+                        assert!(high - low <= 8, "unbounded text fringe: {pixel:?}");
+                        // The raster output is BGRA.
+                        let ink = 0.2126 * luminance(pixel[2])
+                            + 0.7152 * luminance(pixel[1])
+                            + 0.0722 * luminance(pixel[0]);
                         let contrast = (background.max(ink) + 0.05) / (background.min(ink) + 0.05);
                         if contrast >= 10. {
                             legible += 1;
@@ -280,8 +288,16 @@ fn one_cold_pdf_serves_main_zoom_and_bright_thumbnail() {
     let cancel = AtomicBool::new(false);
     let draw = |p| {
         let rect = dimensions_at(page.frame.size(), p).unwrap();
-        let pixels =
-            frame::render(&page, rect, p, PaperColorMode::Standard, &cancel, &assets).unwrap();
+        let pixels = frame::render(
+            &page,
+            rect,
+            p,
+            PaperColorMode::Standard,
+            false,
+            &cancel,
+            &assets,
+        )
+        .unwrap();
         assert_eq!((pixels.width(), pixels.height()), (rect.width, rect.height));
         (pixels, rect)
     };
@@ -363,7 +379,15 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
             ),
         );
         let draw = |cancel: &AtomicBool| {
-            frame::render(&page, rect, 1., PaperColorMode::Standard, cancel, &assets)
+            frame::render(
+                &page,
+                rect,
+                1.,
+                PaperColorMode::Standard,
+                true,
+                cancel,
+                &assets,
+            )
         };
         let cancel = AtomicBool::new(false);
         let (started, observed) = crossbeam_channel::bounded(0);
@@ -648,6 +672,7 @@ fn cropped_tile_skips_pdf_and_retains_overflow_and_stroke() {
         rect,
         1.,
         PaperColorMode::Standard,
+        true,
         &false.into(),
         &assets,
     )
@@ -707,6 +732,156 @@ fn compare_with_reference(page: &Page, name: &str, paper: PaperColorMode, tolera
     assert!(error <= tolerance, "{name}: {error} > {tolerance}");
 }
 
+fn text_reference(page: &Page, density: f64) -> tiny_skia::Pixmap {
+    let mut transparent = page.clone();
+    // For black text over transparency, Typst's alpha channel records the
+    // original geometric coverage independently of its sRGB RGB blend.
+    transparent.fill = Smart::Custom(None);
+    typst_render::render(
+        &transparent,
+        &typst_render::RenderOptions {
+            pixel_per_pt: density.into(),
+            render_bleed: false,
+        },
+    )
+}
+
+fn compare_text_with_reference(page: &Page, name: &str, paper: PaperColorMode, tolerance: f64) {
+    let (fg, bg) = match paper {
+        PaperColorMode::Standard => (0, 255),
+        PaperColorMode::DarkPaper => (237, 31),
+    };
+    let linear = |value: u8| {
+        let srgb = f64::from(value) / 255.;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let encode = |light: f64| {
+        let srgb = if light <= 0.0031308 {
+            12.92 * light
+        } else {
+            1.055 * light.powf(1. / 2.4) - 0.055
+        };
+        (srgb * 255.).round() as u8
+    };
+    let start = linear(bg);
+    let end = linear(fg);
+
+    // At four pixels per point the test fonts render above the small-size
+    // hinting band. Compare their gray geometry after applying the same
+    // linear-light source-over operation to Typst's coverage.
+    let rect = dimensions_at(page.frame.size(), 4.).unwrap();
+    let high = frame::render(
+        page,
+        rect,
+        4.,
+        paper,
+        false,
+        &false.into(),
+        &PdfAssetCache::new(),
+    )
+    .unwrap();
+    let reference = text_reference(page, 4.);
+    assert_eq!(
+        (high.width(), high.height()),
+        (reference.width(), reference.height())
+    );
+    let mut delta = 0u64;
+    let mut ink = 0u64;
+    for (actual, expected) in high.pixels().iter().zip(reference.pixels()) {
+        let predicted = encode(start + (end - start) * f64::from(expected.alpha()) / 255.);
+        for actual_channel in [actual.red(), actual.green(), actual.blue()] {
+            delta += u64::from(actual_channel.abs_diff(predicted));
+            ink += u64::from(predicted.abs_diff(bg));
+        }
+    }
+    assert!(ink > 0);
+    let error = delta as f64 / ink as f64;
+    eprintln!("{name} {paper:?} high-ppem linear ink error {error:.5}");
+    assert!(error <= tolerance, "{name}: {error} > {tolerance}");
+
+    let reading = native(page, paper);
+    let reference = text_reference(page, 1.);
+    assert_eq!(
+        (reading.width(), reading.height()),
+        (reference.width(), reference.height())
+    );
+    let actual: Vec<_> = reading
+        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| {
+            let light =
+                0.2126 * linear(pixel[2]) + 0.7152 * linear(pixel[1]) + 0.0722 * linear(pixel[0]);
+            (((light - start) / (end - start)).clamp(0., 1.) * 255.).round() as u8
+        })
+        .collect();
+    let expected: Vec<_> = reference
+        .pixels()
+        .iter()
+        .map(|pixel| pixel.alpha())
+        .collect();
+    let (width, height) = (reference.width() as usize, reference.height() as usize);
+    let neighbors = |i: usize| {
+        let (x, y) = (i % width, i / width);
+        (y.saturating_sub(1)..=(y + 1).min(height - 1)).flat_map(move |row| {
+            (x.saturating_sub(1)..=(x + 1).min(width - 1)).map(move |col| row * width + col)
+        })
+    };
+    // Hinting can move a stem one pixel at reading size. Check both
+    // directions so missing and excess coverage count against parity.
+    let relative_miss = |from: &[u8], to: &[u8]| {
+        let mut missed = 0u64;
+        let mut ink = 0u64;
+        for (i, &coverage) in from
+            .iter()
+            .enumerate()
+            .filter(|&(_, &coverage)| coverage != 0)
+        {
+            let nearby = neighbors(i).map(|at| to[at]).max().unwrap();
+            missed += u64::from(coverage.saturating_sub(nearby));
+            ink += u64::from(coverage);
+        }
+        assert!(ink > 0);
+        missed as f64 / ink as f64
+    };
+    let error = relative_miss(&expected, &actual).max(relative_miss(&actual, &expected));
+    eprintln!("{name} {paper:?} reading-size coverage error within one pixel {error:.5}");
+    assert!(error <= tolerance, "{name}: {error} > {tolerance}");
+
+    // Check each reference ink island individually. Ink on one glyph
+    // cannot compensate for an absent disconnected glyph or its dot.
+    let mut visited = vec![false; expected.len()];
+    let mut remaining = Vec::new();
+    for (i, &coverage) in expected.iter().enumerate() {
+        if coverage < 128 || visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        remaining.push(i);
+        let mut matched = false;
+        while let Some(pixel) = remaining.pop() {
+            for at in neighbors(pixel) {
+                matched |= actual[at] >= 64;
+                if expected[at] >= 128 && !visited[at] {
+                    visited[at] = true;
+                    remaining.push(at);
+                }
+            }
+        }
+        assert!(
+            matched,
+            "{name} {paper:?} missing ink at ({}, {})",
+            i % width,
+            i / width
+        );
+    }
+}
+
 #[test]
 fn reference_pixel_parity_on_both_papers() {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -755,7 +930,11 @@ fn reference_pixel_parity_on_both_papers() {
     ] {
         let page = compile(body, asset);
         for paper in [PaperColorMode::Standard, PaperColorMode::DarkPaper] {
-            compare_with_reference(&page, name, paper, tolerance);
+            if matches!(name, "text" | "math") {
+                compare_text_with_reference(&page, name, paper, tolerance);
+            } else {
+                compare_with_reference(&page, name, paper, tolerance);
+            }
         }
     }
 }
@@ -795,4 +974,238 @@ fn concurrent_pdf_requests_share_one_flight_and_probe_reports_warmth() {
     assert_eq!(assets.stats().hits, 1);
     assert!(!backend.has_cold_pdf(&page, 1.35, &assets));
     assert!(backend.has_cold_pdf(&page, 5., &assets));
+}
+
+#[test]
+fn thin_solid_rules_hold_peak_coverage_at_fractional_phases() {
+    use typst::{syntax::Span, visualize::FixedStroke};
+
+    let mut page = compile("", vec![]);
+    for (i, phase) in [0., 0.125, 0.25, 0.5, 0.75, 0.875].into_iter().enumerate() {
+        let y = 20. + i as f64 * 20.;
+        for (j, width) in [0.4_f64, 1., 1.6, 2.].into_iter().enumerate() {
+            let x = 20. + j as f64 * 65.;
+            for (column, shape) in [
+                (
+                    x,
+                    Geometry::Line(Point::with_x(Abs::pt(20.)))
+                        .stroked(FixedStroke::from_pair(Color::BLACK, Abs::pt(width))),
+                ),
+                (
+                    x + 30.,
+                    Geometry::Rect(Size::new(Abs::pt(20.), Abs::pt(width)))
+                        .filled(Paint::Solid(Color::BLACK)),
+                ),
+            ] {
+                page.frame.push(
+                    Point::new(Abs::pt(column), Abs::pt(y + phase)),
+                    FrameItem::Shape(shape, Span::detached()),
+                );
+            }
+        }
+    }
+
+    let buf = native(&page, PaperColorMode::Standard);
+    let pixels = buf.pixels().as_chunks::<4>().0;
+    for i in 0..6 {
+        let y = 20 + i * 20;
+        for (j, width) in [0.4_f64, 1., 1.6, 2.].into_iter().enumerate() {
+            for x in [30 + j * 65, 60 + j * 65] {
+                let rows: Vec<_> = (y - 3..y + 4)
+                    .map(|row| 255 - pixels[row * 320 + x][0])
+                    .filter(|&coverage| coverage != 0)
+                    .collect();
+                let peak = f64::from(*rows.iter().max().unwrap()) / 255.;
+                assert_eq!(
+                    rows.len(),
+                    width.ceil() as usize,
+                    "phase {i}, ({x}, {y}), {rows:?}"
+                );
+                assert!(
+                    peak >= width.min(1.) - 0.035,
+                    "phase {i}, ({x}, {y}), peak {peak}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn typst_fraction_bar_keeps_single_row_peak_across_phases() {
+    let (mut min_peak, mut max_peak) = (255, 0);
+    for phase in [0., 0.125, 0.25, 0.5, 0.75, 0.875] {
+        let page = compile(
+            &format!(
+                "#place(top + left, dx: 20pt, dy: {}pt)[ $ 123456789 / 123456789 $ ]",
+                20. + phase
+            ),
+            vec![],
+        );
+        let image = native(&page, PaperColorMode::Standard);
+        let strengths: Vec<_> = image
+            .pixels()
+            .as_chunks::<{ 320 * 4 }>()
+            .0
+            .iter()
+            .map(|row| {
+                row.as_chunks::<4>().0[25..55]
+                    .iter()
+                    .map(|pixel| 255 - pixel[0])
+                    .min()
+                    .unwrap()
+            })
+            .filter(|&strength| strength > 0)
+            .collect();
+        assert_eq!(strengths.len(), 1, "phase {phase}, strengths {strengths:?}");
+        assert!(strengths[0] >= 90, "phase {phase}, strengths {strengths:?}");
+        min_peak = min_peak.min(strengths[0]);
+        max_peak = max_peak.max(strengths[0]);
+    }
+    eprintln!("Typst fraction peak coverage across six phases: {min_peak}–{max_peak}/255");
+}
+
+#[test]
+fn fractional_pdf_edges_match_integer_placement_and_overlapping_crop() {
+    let fixture = pdf_with_content("0 g 0 0 160 240 re f\n1 g 160 0 160 240 re f\n");
+    let compile_figure = |x: f64, y: f64, width: f64| {
+        compile(
+            &format!(
+                r#"#place(top + left, dx: {x}pt, dy: {y}pt, image("figure.pdf", width: {width}pt))"#
+            ),
+            fixture.clone(),
+        )
+    };
+    let page = compile_figure(40.5, 30.5, 80.);
+    let aligned = compile_figure(41., 31., 80.);
+    let assets = PdfAssetCache::new();
+    let cancel = AtomicBool::new(false);
+    let full = dimensions_at(page.frame.size(), 1.).unwrap();
+    let draw = |page: &Page, rect, density| {
+        frame::render(
+            page,
+            rect,
+            density,
+            PaperColorMode::Standard,
+            false,
+            &cancel,
+            &assets,
+        )
+        .unwrap()
+    };
+    let actual = draw(&page, full, 1.);
+    let expected = draw(&aligned, full, 1.);
+    assert_eq!(actual.data(), expected.data());
+    let pixels = actual.data().as_chunks::<4>().0;
+    assert_eq!(pixels[31 * 320 + 40], [255; 4]);
+    assert_eq!(pixels[31 * 320 + 41], [0, 0, 0, 255]);
+    assert_eq!(pixels[31 * 320 + 80], [0, 0, 0, 255]);
+    assert_eq!(pixels[31 * 320 + 81], [255; 4]);
+    assert!(!frame::has_cold_pdf(&page.frame, 1., &assets));
+    let overlap = TileRect {
+        x: 42,
+        y: 32,
+        width: 100,
+        height: 80,
+    };
+    let cropped = super::crop(&page, overlap, 1., PaperColorMode::Standard);
+    let tile = draw(&cropped, overlap, 1.);
+    for (y, row) in tile.data().as_chunks::<{ 100 * 4 }>().0.iter().enumerate() {
+        let start = ((y + 32) * 320 + 42) * 4;
+        assert_eq!(row, &actual.data()[start..start + 100 * 4], "row {y}");
+    }
+    assert_eq!(assets.stats().cold_pdf_renders, 1);
+
+    let density = 1.35_f32;
+    let points = |pixels| pixels / f64::from(density);
+    let overlap = TileRect {
+        x: 100,
+        y: 0,
+        width: 100,
+        height: 100,
+    };
+    for x in [105.49, 105.4921875, 105.493, 105.5, 105.51] {
+        let mut page = compile_figure(points(x), points(30.5), points(80.));
+        page.frame.push(
+            Point::new(Abs::pt(points(x)), Abs::pt(points(5.))),
+            FrameItem::Shape(
+                Geometry::Rect(Size::new(Abs::pt(points(1.6)), Abs::pt(points(18.))))
+                    .filled(Color::BLACK),
+                typst::syntax::Span::detached(),
+            ),
+        );
+        let full = dimensions_at(page.frame.size(), density).unwrap();
+        let actual = draw(&page, full, density);
+        let cropped = super::crop(&page, overlap, density, PaperColorMode::Standard);
+        let tile = draw(&cropped, overlap, density);
+        assert!(tile.data().as_chunks::<{ 100 * 4 }>().0[10].contains(&0));
+        for (y, row) in tile.data().as_chunks::<{ 100 * 4 }>().0.iter().enumerate() {
+            let start = (y * full.width as usize + 100) * 4;
+            assert_eq!(
+                row,
+                &actual.data()[start..start + 100 * 4],
+                "x {x}, row {y}"
+            );
+        }
+    }
+    assert_eq!(assets.stats().cold_pdf_renders, 1);
+}
+
+#[test]
+fn small_poster_uses_the_viewport_sampling_budget() {
+    // Same byte length keeps the fixture's cross-reference table valid.
+    let pdf = String::from_utf8(pdf_with_content("0 g 0 0 960 720 re f\n"))
+        .unwrap()
+        .replace("/MediaBox [0 0 320 240]", "/MediaBox [0 0 960 720]");
+    let page = compile(r#"#image("poster.pdf", width: 80pt)"#, pdf.into_bytes());
+    let assets = PdfAssetCache::new();
+    let cancel = AtomicBool::new(false);
+    let full = dimensions_at(page.frame.size(), 1.).unwrap();
+    let image = frame::render(
+        &page,
+        full,
+        1.,
+        PaperColorMode::Standard,
+        false,
+        &cancel,
+        &assets,
+    )
+    .unwrap();
+    assert_eq!(image.data()[..4], [0, 0, 0, 255]);
+    assert_eq!(assets.stats().bytes, 1024 * 768 * 4);
+    assert_eq!(assets.stats().cold_pdf_renders, 1);
+    assert!(!frame::has_cold_pdf(&page.frame, 1., &assets));
+}
+
+#[test]
+fn pdf_tier_accounts_for_rounded_short_sides() {
+    use typst::visualize::{ImageKind, PdfImage};
+
+    fn pdf_in(frame: &Frame) -> Option<&PdfImage> {
+        frame.items().find_map(|(_, item)| match item {
+            FrameItem::Image(image, ..) => match image.kind() {
+                ImageKind::Pdf(pdf) => Some(pdf),
+                _ => None,
+            },
+            FrameItem::Group(group) => pdf_in(&group.frame),
+            _ => None,
+        })
+    }
+
+    let assets = PdfAssetCache::new();
+    let cancel = AtomicBool::new(false);
+    for (short_points, short_pixels) in [("239", 765), ("001", 3)] {
+        let pdf = String::from_utf8(pdf_with_content("0 g 0 0 320 240 re f\n"))
+            .unwrap()
+            .replace(
+                "/MediaBox [0 0 320 240]",
+                &format!("/MediaBox [0 0 320 {short_points}]"),
+            );
+        let page = compile(r#"#image("figure.pdf", width: 80pt)"#, pdf.into_bytes());
+        let figure = pdf_in(&page.frame).unwrap();
+        assert_eq!(PdfAssetCache::target_edge(figure, 1024, short_pixels), 1024);
+        let texture = assets.texture(figure, 1024, short_pixels, &cancel).unwrap();
+        assert_eq!((texture.width(), texture.height()), (1024, short_pixels));
+        assert_eq!(assets.stats().bytes, 1024 * short_pixels as usize * 4);
+        drop(assets.clear());
+    }
 }

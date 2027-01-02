@@ -1613,9 +1613,17 @@ fn assert_native_probe(probe: ImageProbe, paper: PaperColorMode) {
     let doc = snapshot(1, vec![sheet]);
     let mut engine = RenderEngine::new(192).unwrap();
     engine.publish(Some(doc.clone()));
-    // Exercise both the whole-page path and genuine over-budget
-    // subdivision, including the combined scratch of all four layers.
-    for (epoch, density, tiled) in [(1, 4., false), (3, 6., true)] {
+    // The middle raster fits both output limits but exhausts image scratch.
+    // It must recover on the same density after attempting a whole page.
+    for (epoch, density, initially_tiled, tiled) in [
+        (1, 4., false, false),
+        (3, 5.25, false, true),
+        (5, 6., true, true),
+    ] {
+        let initial = raster::OutputPlan::new(&doc.doc.pages()[0])
+            .native([0; 32], 0, density)
+            .unwrap();
+        assert_eq!(initial.tiled(), initially_tiled);
         let mut request = demand(&doc, epoch, [1]);
         request.paper = paper;
         request.bucket = dpi_bucket(f64::from(density) * 0.375, 2.);
@@ -2567,6 +2575,93 @@ fn thumbnails_reuse_completed_and_resident_pages_without_another_raster() {
     }
 }
 
+#[cfg(feature = "canvas")]
+#[test]
+fn sized_thumbnails_use_cold_and_warm_pixels_and_keep_resident_variants_distinct() {
+    let doc = snapshot(1, vec![page(600., 800., Color::BLUE)]);
+    let mut engine = RenderEngine::new(192).unwrap();
+    engine.publish(Some(doc.clone()));
+    let strip = |target| engine::ThumbnailDemand {
+        visible: [1].into_iter().collect(),
+        target: Some(target),
+        ..Default::default()
+    };
+    engine.submit_viewport(demand(&doc, 1, []), strip((88, 114)), 1., false);
+    let cold = settle(&mut engine).pop().unwrap();
+    assert_eq!((cold.buffer.width(), cold.buffer.height()), (86, 114));
+    let cold_charge = cache::Charge::new(cold.key, true).unwrap().total();
+    assert_eq!(engine.stats().thumbnails, cold_charge);
+
+    engine.demand_native(demand(&doc, 2, [1]), &[], 1.);
+    let main = settle(&mut engine).pop().unwrap();
+    let raster_count = engine.stats().raster_count;
+    engine.submit_viewport(demand(&doc, 3, [1]), strip((176, 228)), 1., false);
+    let stand_in = engine.lookup(1, 0, true).unwrap();
+    assert!(stand_in.is_fallback);
+    assert_eq!(stand_in.key, main.key);
+    let warm = settle(&mut engine).pop().unwrap();
+    assert_eq!((warm.buffer.width(), warm.buffer.height()), (171, 228));
+    assert_eq!(&warm.buffer.pixels()[..4], &cold.buffer.pixels()[..4]);
+    assert_eq!(engine.stats().raster_count, raster_count);
+    let warm_charge = cache::Charge::new(warm.key, true).unwrap().total();
+    assert_eq!(engine.stats().thumbnails, cold_charge + warm_charge);
+    assert_eq!(engine.lookup(1, 0, true).unwrap().key, warm.key);
+
+    engine.retire_superseded(cold.key);
+    assert_eq!(engine.take_retired(), Some(cold.key));
+    assert_eq!(engine.stats().thumbnails, cold_charge + warm_charge);
+    engine.ack_retired(cold.key);
+    assert_eq!(engine.stats().thumbnails, warm_charge);
+    assert_eq!(engine.lookup(1, 0, true).unwrap().key, warm.key);
+}
+
+#[cfg(feature = "canvas")]
+#[test]
+fn thumbnail_dpi_change_discards_ready_and_running_previous_extents() {
+    let doc = snapshot(
+        1,
+        vec![page(400., 800., Color::BLUE), page(800., 400., Color::BLUE)],
+    );
+    let mut engine = RenderEngine::new(192).unwrap();
+    engine.set_worker_count(2);
+    engine.publish(Some(doc.clone()));
+    until(&mut engine, |engine| engine.indexed());
+    let strip = |target| engine::ThumbnailDemand {
+        visible: [1, 2].into_iter().collect(),
+        target: Some(target),
+        ..Default::default()
+    };
+    let (gate, arrivals, release) = Gate::new();
+    engine.next_raster_gate = Some(gate);
+    engine.submit_viewport(demand(&doc, 1, []), strip((88, 114)), 1., false);
+    until(&mut engine, |engine| {
+        !arrivals.is_empty() && engine.stats().ready_items == 1
+    });
+    let before = engine.stats();
+    assert!(before.reserved > 0 && before.ready > 0);
+    assert_eq!(before.thumbnails, before.reserved + before.ready);
+
+    engine.submit_viewport(demand(&doc, 1, []), strip((132, 171)), 1., false);
+    let changed = engine.stats();
+    assert_eq!(changed.ready_items, 0);
+    assert_eq!(changed.stale_drops, before.stale_drops + 1);
+    assert_eq!(changed.thumbnails, before.reserved);
+    assert!(engine.lookup(1, 0, true).is_none());
+    assert!(engine.lookup(2, 0, true).is_none());
+    drop(release);
+
+    let mut exact = settle(&mut engine);
+    exact.sort_unstable_by_key(|out| out.page_1based);
+    let extent = |out: &ReadyRaster| (out.buffer.width(), out.buffer.height());
+    assert_eq!(
+        exact.iter().map(extent).collect::<Vec<_>>(),
+        [(86, 171), (132, 66)]
+    );
+    assert_eq!(engine.stats().stale_drops, before.stale_drops + 2);
+    assert_eq!(engine.stats().reserved + engine.stats().ready, 0);
+    assert_eq!(engine.stats().thumbnails, engine.stats().resident_effective);
+}
+
 #[test]
 fn fractional_box_weights_are_exact_in_both_axes_and_alpha_composites_before_filtering() {
     let source = TileRect {
@@ -2618,7 +2713,7 @@ fn settled_zoom_requests_one_background_trim_after_the_final_upload() {
 
 #[cfg(feature = "canvas")]
 #[test]
-fn widening_reuses_a_single_tier_until_proactive_upgrade_and_prunes_after_paint() {
+fn exact_density_changes_keep_backing_until_replacement_paints() {
     let mut engine = RenderEngine::new(192).unwrap();
     let doc = snapshot(1, vec![page(595., 842., Color::WHITE)]);
     engine.publish(Some(doc.clone()));
@@ -2627,43 +2722,44 @@ fn widening_reuses_a_single_tier_until_proactive_upgrade_and_prunes_after_paint(
         d.bucket = dpi_bucket(f64::from(display) * 0.75, 1.);
         engine.submit_viewport(d, Default::default(), display, false);
     };
-    submit(&mut engine, 1, (750. - 60.) / 595.);
-    let old = settle(&mut engine)[0].key;
-    assert_eq!(old.tile_rect.width, 1190);
-    for width in [850, 950, 1050] {
-        submit(&mut engine, width, (width as f32 - 60.) / 595.);
-        assert_eq!(engine.lookup(1, 0, false).unwrap().key, old);
+    let display = 1.16_f32;
+    submit(&mut engine, 1, display);
+    let mut old = settle(&mut engine)[0].key;
+    assert_eq!(old.tile_rect.width, (595. * display).round() as u32);
+    // Equal rounded extents and buckets still require separate raster identities.
+    for (i, next) in [f32::from_bits(display.to_bits() + 1), 1.57, 0.84]
+        .into_iter()
+        .enumerate()
+    {
+        let epoch = 2 + i as u64 * 2;
+        submit(&mut engine, epoch, next);
+        assert_eq!(engine.page_backing(1), Some(old));
+        let new = engine.visible_tiles(1).next().unwrap();
+        assert_ne!(new.page_digest, old.page_digest);
+        if i == 0 {
+            assert_eq!(new.tile_rect, old.tile_rect);
+            assert_eq!(new.dpi_bucket, old.dpi_bucket);
+        }
+        assert_eq!(new.tile_rect.width, (595. * next).round() as u32);
+        assert_eq!(new.tile_rect.height, (842. * next).round() as u32);
+        until(&mut engine, |e| e.has_ready());
+        assert_eq!(engine.promote(usize::MAX, true).unwrap().key, new);
+        assert!(engine.pin(old));
+        engine.confirm_page(1);
+        assert!(!engine.pin(old));
+        assert!(engine.pin(new));
+        assert_eq!(engine.take_retired(), Some(old));
+        engine.ack_retired(old);
+        submit(&mut engine, epoch + 1, next);
         assert!(settle(&mut engine).is_empty());
-        assert_eq!(engine.stats().raster_count, 1);
+        old = new;
     }
-    submit(&mut engine, 1051, 1.76);
-    engine.pump();
-    assert_eq!(engine.stats().active_workers, 1);
-    assert_eq!(engine.page_backing(1), Some(old));
-    let new = engine.visible_tiles(1).next().unwrap();
-    assert_eq!(new.tile_rect.width, (595. * 8f32.sqrt()).round() as u32);
-    until(&mut engine, |e| e.has_ready());
-    assert_eq!(engine.promote(usize::MAX, true).unwrap().key, new);
-    assert!(engine.pin(old));
-    engine.confirm_page(1);
-    assert!(!engine.pin(old));
-    assert!(engine.pin(new));
-    assert_eq!(engine.take_retired(), Some(old));
-    engine.ack_retired(old);
-    for display in [1.759, 1.76, 0.55 * 8f32.sqrt()] {
-        submit(&mut engine, 1052, display);
-        assert!(settle(&mut engine).is_empty());
-        assert_eq!(engine.lookup(1, 0, false).unwrap().key, new);
-    }
-    submit(&mut engine, 1053, 0.55 * 8f32.sqrt() - 0.001);
-    assert_eq!(engine.page_backing(1), Some(new));
-    assert_eq!(settle(&mut engine)[0].key, old);
-    assert!(!engine.pin(new));
+    assert_eq!(engine.stats().raster_count, 4);
 }
 
 #[cfg(feature = "canvas")]
 #[test]
-fn supersampling_caps_whole_pages_and_preserves_exact_tile_coordinates() {
+fn native_viewport_plans_exact_whole_and_tile_coordinates() {
     let doc = snapshot(
         1,
         vec![
@@ -2678,8 +2774,9 @@ fn supersampling_caps_whole_pages_and_preserves_exact_tile_coordinates() {
     until(&mut engine, |e| e.indexed());
     let mut d = demand(&doc, 1, 1..=4);
     Arc::make_mut(&mut d.visible)[3].region.x = 2345;
-    engine.submit_viewport(d, Default::default(), 2.4, false);
-    for (page, density) in [(1, 4.), (2, 8f32.sqrt()), (3, 2.4)] {
+    let density = 2.4;
+    engine.submit_viewport(d, Default::default(), density, false);
+    for page in 1..=3 {
         let sheet = &doc.doc.pages()[page as usize - 1];
         assert_eq!(
             engine.whole_extent(page),
@@ -2708,6 +2805,7 @@ fn rail_drag_promotes_running_and_ready_thumbnails_and_discards_only_departures(
     let strip = |visible: &[u32], warm: &[u32]| ThumbnailDemand {
         visible: smallvec::SmallVec::from_slice(visible),
         warm: smallvec::SmallVec::from_slice(warm),
+        target: None,
     };
     let parked = e.park_rasters();
     e.submit_viewport(demand(&doc, 1, []), strip(&[], &[10, 11]), 1., false);
@@ -2789,7 +2887,7 @@ fn main_backing_compares_physical_extents_and_preserves_the_thumbnail() {
         Some(keys[2])
     );
     cache.prune(digest, keys[2].page_digest);
-    assert_eq!(cache.thumb(digest), Some(thumb.key));
+    assert!(cache.is_thumbnail(thumb.key));
     assert_eq!(
         cache.best_main_fallback(digest, square(700), None),
         Some(keys[2])
@@ -3080,7 +3178,7 @@ fn scrub_isolates_text_from_saturated_pdf_workers_and_skips_intermediate_figures
 
 #[cfg(feature = "canvas")]
 #[test]
-fn held_pdf_waits_for_quiet_and_release_upgrades_without_losing_coverage() {
+fn held_pdf_waits_for_quiet_and_release_reuses_exact_coverage() {
     let doc = snapshot(1, vec![grid_pdf(&[19], 0.4)]);
     let mut e = RenderEngine::new(512).unwrap();
     e.publish(Some(doc.clone()));
@@ -3097,12 +3195,8 @@ fn held_pdf_waits_for_quiet_and_release_upgrades_without_losing_coverage() {
     e.submit_viewport(demand(&doc, 2, [1]), Default::default(), 1., false);
     e.pump();
     assert!(e.cooldown().is_none());
-    assert_eq!(e.page_backing(1), Some(old));
-    until(&mut e, |e| e.has_ready());
-    let new = e.promote(usize::MAX, true).unwrap().key;
-    assert!(new.tile_rect.height > old.tile_rect.height);
+    assert_eq!(e.visible_tiles(1).next(), Some(old));
+    assert!(settle(&mut e).is_empty());
     assert!(e.pin(old));
-    e.confirm_page(1);
-    assert!(!e.pin(old));
-    assert!(e.pin(new));
+    assert_eq!(e.stats().raster_count, 1);
 }

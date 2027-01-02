@@ -332,6 +332,10 @@ impl Navigation {
         )
     }
 
+    pub fn density(&self) -> f32 {
+        (self.view.scale() * self.scale) as f32
+    }
+
     pub fn resize(&mut self, width: f64, height: f64, scale: f64) -> bool {
         let mut view = self.view;
         view.width = width;

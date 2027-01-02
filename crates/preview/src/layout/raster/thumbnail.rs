@@ -12,19 +12,38 @@ pub(in crate::layout) const THUMB_EDGE: u32 = 320;
 #[derive(Clone, Copy)]
 pub(crate) struct ThumbnailPlan {
     pub(in crate::layout) has_pdf: bool,
+    edge: u32,
 }
 
 impl ThumbnailPlan {
+    pub fn new(has_pdf: bool) -> Self {
+        Self {
+            has_pdf,
+            edge: THUMB_EDGE,
+        }
+    }
+
+    pub fn for_extent(self, rect: TileRect) -> Self {
+        Self {
+            edge: rect.width.max(rect.height),
+            ..self
+        }
+    }
+
     pub fn min_fallback(self) -> u32 {
         if self.has_pdf { 2 * THUMB_EDGE } else { 0 }
     }
 
     pub fn min_source(self) -> u32 {
-        2 * THUMB_EDGE
+        (2 * self.edge).max(self.min_fallback())
     }
 
     pub fn cold_edge(self) -> u32 {
-        3 * THUMB_EDGE
+        3 * if self.has_pdf {
+            self.edge.max(THUMB_EDGE)
+        } else {
+            self.edge
+        }
     }
 
     pub fn density(page: &Page, edge: u32) -> f32 {
@@ -42,11 +61,12 @@ pub(in crate::layout) fn render_thumbnail(
     assets: &PdfAssetCache,
 ) -> Option<(RasterKey, BgraBuffer)> {
     let size = page.frame.size();
-    // Charge the temporary target as well as renderer scratch. On a
-    // preflight miss, try the remaining smaller integer ratios.
-    let fallback = (1..=plan.min_fallback() / THUMB_EDGE)
+    let dest = key.tile_rect;
+    // Keep the established PDF sampling density for fine strokes. If
+    // preflight rejects it, try the smaller PDF intermediate sizes.
+    let fallback = (1..=if plan.has_pdf { 2 } else { 0 })
         .rev()
-        .map(|n| n * THUMB_EDGE);
+        .map(|factor| factor * plan.edge.max(THUMB_EDGE));
     let (rect, source) = std::iter::once(plan.cold_edge())
         .chain(fallback)
         .find_map(|edge| {
@@ -55,6 +75,9 @@ pub(in crate::layout) fn render_thumbnail(
             }
             let p = ThumbnailPlan::density(page, edge);
             let rect = dimensions_at(size, p)?;
+            if rect.width < dest.width || rect.height < dest.height {
+                return None;
+            }
             let (_, source) = render_region(
                 page,
                 RasterKey {
@@ -69,7 +92,7 @@ pub(in crate::layout) fn render_thumbnail(
             )?;
             Some((rect, source))
         })?;
-    let thumb = downsample(source.pixels(), rect, key.tile_rect, paper, cancel)?;
+    let thumb = downsample(source.pixels(), rect, dest, paper, cancel)?;
     Some((key, thumb))
 }
 

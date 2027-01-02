@@ -1,6 +1,6 @@
 use super::*;
 use crate::contracts::{BgraBuffer, RasterKey, TileRect};
-use crate::layout::{PixelSource, UPLOAD_LIMIT, overlaps, scaled_rect};
+use crate::layout::{PixelSource, UPLOAD_LIMIT, overlaps, scaled_rect, uncovered};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use rustc_hash::FxHashMap;
@@ -167,6 +167,10 @@ impl Images {
         self.deferred = false;
     }
 
+    pub fn has_shown(&self) -> bool {
+        !self.shown.is_empty()
+    }
+
     pub fn page_draw(&self, page: u32) -> Option<&Drawn> {
         self.shown.get(&page)
     }
@@ -190,7 +194,11 @@ impl Images {
         visible: &Range<usize>,
         origin: (f64, f64),
         paper: PaperColorMode,
+        interactive: bool,
     ) {
+        let mut held = SmallVec::new();
+        let resident = &self.resident;
+        let frame = self.frame;
         let view = nav.view;
         let scale = nav.scale;
         let density = (view.scale() * scale) as f32;
@@ -209,15 +217,36 @@ impl Images {
                 return false;
             };
             let mut kept = SmallVec::new();
+            let mut missing = SmallVec::new();
+            if interactive {
+                missing.push(region);
+            }
             for &key in &drawn.keys {
                 let rect = scaled_rect(key.tile_rect, drawn.source(key), device.full);
-                if overlaps(rect, region) && !engine.is_thumbnail(key) && engine.pin(key) {
-                    kept.push(key);
+                if !overlaps(rect, region) || engine.is_thumbnail(key) || !engine.pin(key) {
+                    continue;
                 }
+                kept.push(key);
+                if resident
+                    .get(&key)
+                    .is_some_and(|image| (0..image.last_paint.len()).all(|i| image.warm(i, frame)))
+                {
+                    for i in (0..missing.len()).rev() {
+                        let part = missing[i];
+                        if let Some(clip) = viewport::tile_intersection(part, rect) {
+                            missing.swap_remove(i);
+                            uncovered(part, clip, &mut missing);
+                        }
+                    }
+                }
+            }
+            if interactive && missing.is_empty() {
+                held.push(page);
             }
             drawn.keys = kept;
             !drawn.keys.is_empty()
         });
+        engine.hold_shown(held);
     }
 
     pub fn mark_superseded(&mut self, keys: impl IntoIterator<Item = RasterKey>) {

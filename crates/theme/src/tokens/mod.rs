@@ -149,8 +149,8 @@ const fn syntax(mode: ThemeMode) -> SyntaxColorTokens {
     let s = mode.surfaces();
     SyntaxColorTokens {
         current_line: match mode {
-            ThemeMode::Dark => 0x24272E,
-            ThemeMode::Light => ui.bg_elevated,
+            ThemeMode::Dark => 0x2D323C,
+            ThemeMode::Light => 0xE7ECF3,
         },
         text: ui.text_primary,
         heading: s.blue,

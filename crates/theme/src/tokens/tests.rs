@@ -114,7 +114,7 @@ fn frame_palette() {
                 s.teal,
                 s.azure,
                 ui.text_muted,
-                th.pair(0x24272E, 0xFBFCFD)
+                th.pair(0x2D323C, 0xE7ECF3)
             ]
         );
     }
@@ -389,14 +389,57 @@ fn focus_halo_is_centered_and_leaves_layout_unchanged() {
 
 #[test]
 fn syntax_contrast() {
-    for t in MODES {
-        for role in ROLES {
-            for base in [t.ui().bg_editor, t.ui().bg_canvas, t.syntax().current_line] {
-                for bg in [base, t.active_surface(base)] {
-                    assert_contrast(t.syntax().color(role), bg, 4.5);
-                }
+    for theme in MODES {
+        let mode = theme.mode();
+        let syntax = theme.syntax();
+        for (surface, base) in [
+            ("editor", theme.ui().bg_editor),
+            ("canvas", theme.ui().bg_canvas),
+            ("current line", syntax.current_line),
+        ] {
+            for (state, bg) in [("base", base), ("active", theme.active_surface(base))] {
+                let (role, ratio) = ROLES
+                    .into_iter()
+                    .map(|role| {
+                        let ratio = contrast(syntax.color(role), bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{mode:?} / {surface} ({state}) #{bg:06X} / {role:?} has contrast {ratio}, expected at least 4.5"
+                        );
+                        (role, ratio)
+                    })
+                    .min_by(|left, right| left.1.total_cmp(&right.1))
+                    .expect("syntax roles are nonempty");
+                println!(
+                    "{mode:?} / {surface} ({state}) #{bg:06X} minimum {ratio:.6}:1 ({role:?})"
+                );
             }
         }
+    }
+}
+
+#[test]
+fn syntax_contrast_current_line_lift() {
+    for theme in MODES {
+        let editor = theme.ui().bg_editor;
+        let wash = theme.syntax().current_line;
+        let ratio = contrast(wash, editor);
+        let mode = theme.mode();
+        let range = match mode {
+            ThemeMode::Dark => {
+                assert!(luminance(wash) > luminance(editor));
+                1.24..=1.30
+            }
+            ThemeMode::Light => {
+                assert!(luminance(wash) < luminance(editor));
+                1.10..=1.14
+            }
+        };
+        println!("{mode:?} / current line #{wash:06X} on editor #{editor:06X} {ratio:.6}:1");
+        assert!(
+            range.contains(&ratio),
+            "{mode:?} current-line contrast {ratio} is outside {range:?}"
+        );
     }
 }
 

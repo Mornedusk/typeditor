@@ -473,6 +473,7 @@ enum ViewAnchor {
     #[default]
     Infer,
     KeepScroll,
+    ScrubEnd,
     Pin(usize, f64),
 }
 
@@ -599,7 +600,11 @@ impl SourceProjection {
 
     pub(super) fn scrub(&mut self, progress: f64) {
         self.scroll(0., 0.);
-        self.scroll_y = self.max_scroll() * progress.clamp(0., 1.);
+        let progress = progress.clamp(0., 1.);
+        if progress == 1. {
+            self.anchor = ViewAnchor::ScrubEnd;
+        }
+        self.scroll_y = self.max_scroll() * progress;
     }
 
     /// A hidden line lands on its owning folded group. Prefixes include
@@ -637,21 +642,22 @@ impl SourceProjection {
         let visible = self
             .rows()
             .any(|(row, _)| row.source.start <= replaced.end && replaced.start <= row.source.end);
-        self.anchor = if visible || self.anchor == ViewAnchor::KeepScroll {
-            ViewAnchor::KeepScroll
-        } else {
-            let lock = match self.anchor {
-                ViewAnchor::Pin(byte, baseline) => Some((byte, baseline)),
-                _ => self.lock(self.caret),
-            };
-            match lock {
-                Some((byte, y)) if byte < replaced.start => ViewAnchor::Pin(byte, y),
-                Some((byte, y)) if byte > replaced.end => {
-                    ViewAnchor::Pin(new.len() - (old.len() - byte), y)
+        self.anchor =
+            if visible || matches!(self.anchor, ViewAnchor::KeepScroll | ViewAnchor::ScrubEnd) {
+                ViewAnchor::KeepScroll
+            } else {
+                let lock = match self.anchor {
+                    ViewAnchor::Pin(byte, baseline) => Some((byte, baseline)),
+                    _ => self.lock(self.caret),
+                };
+                match lock {
+                    Some((byte, y)) if byte < replaced.start => ViewAnchor::Pin(byte, y),
+                    Some((byte, y)) if byte > replaced.end => {
+                        ViewAnchor::Pin(new.len() - (old.len() - byte), y)
+                    }
+                    _ => ViewAnchor::KeepScroll,
                 }
-                _ => ViewAnchor::KeepScroll,
-            }
-        };
+            };
         self.last_hit.set(None);
         self.upstream = None;
         let total = self.tree.total();
@@ -1037,7 +1043,7 @@ impl SourceProjection {
         let at_end =
             shape.review().is_some() && self.scroll_y > 0. && self.scroll_y == self.max_scroll();
         let lock = match anchor {
-            ViewAnchor::KeepScroll => None,
+            ViewAnchor::KeepScroll | ViewAnchor::ScrubEnd => None,
             ViewAnchor::Pin(byte, y) => Some((byte, y)),
             ViewAnchor::Infer
                 if resized
@@ -1086,7 +1092,10 @@ impl SourceProjection {
         };
         let mut frame = std::mem::take(&mut self.next_frame);
         let mut start = prefix;
-        if anchor == ViewAnchor::KeepScroll && reveal.is_some_and(|(_, center)| !center) {
+        let keep_offset = anchor == ViewAnchor::KeepScroll && !resized;
+        if matches!(anchor, ViewAnchor::KeepScroll | ViewAnchor::ScrubEnd)
+            && reveal.is_some_and(|(_, center)| !center)
+        {
             // Resolve edited or rewrapped rows above the caret before deciding
             // whether it overflows. Bound the work even for a very large paste.
             let guard = self.scroll_y.max(prefix.height - height) - margin;
@@ -1105,15 +1114,18 @@ impl SourceProjection {
                 };
                 (byte, align)
             });
-        let stick_to_end = at_end && target.is_none();
+        let mut stick_to_end = at_end && target.is_none();
         let group = self.measure(
             prefix.lines,
             &shape,
             self.scroll_y - prefix.height,
             focus,
-            stick_to_end.then_some(self.scroll_y),
+            (stick_to_end && !keep_offset).then_some(self.scroll_y),
             reveal.is_some(),
         );
+        // A page scroll can clamp at the old maximum just as a measured
+        // deletion grows. Keep this offset so the new rows enter in order.
+        stick_to_end &= !(keep_offset && group.review.forward_growth());
         if let Some(byte) = target {
             let row = group.row(byte, self.upstream == Some(byte));
             let top = prefix.height + group.review.prefix_height() + row.top;
@@ -1157,11 +1169,12 @@ impl SourceProjection {
                 &shape,
                 self.scroll_y - bottom,
                 None,
-                stick_to_end.then_some(self.scroll_y),
+                (stick_to_end && !keep_offset).then_some(self.scroll_y),
                 false,
             );
             next += g.metrics.lines;
             bottom += g.metrics().height;
+            stick_to_end &= !(keep_offset && g.review.forward_growth());
             frame.push_back(g);
             if stick_to_end {
                 self.scroll_y = self.max_scroll();

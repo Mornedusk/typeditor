@@ -188,6 +188,202 @@ fn long_mixed_wrapped_deletion_keeps_overlapping_rows_and_tail() {
 }
 
 #[test]
+fn wrapped_deletion_walks_every_row_and_scrubs_to_exact_suffix() {
+    use DeletionTraversal::{Bottom, Middle, Page, Rows};
+
+    let mut baseline = "光谱测量数据与重复实验结果。".repeat(110);
+    for i in 0..215 {
+        write!(baseline, "第{i:04}次实验的光谱测量数据与重复实验结果。")
+            .expect("write numbered record");
+    }
+    baseline.push_str("末尾终章。");
+    assert_eq!(baseline.len(), 17_750);
+    check_wrapped_deletion_walks(&baseline, &[Rows(1), Rows(4), Page, Middle, Bottom]);
+
+    const MIXED_BYTES: usize = 65_536;
+    const ASCII_PREFIX_BYTES: usize = 5 * 1024;
+    const ASCII_SUFFIX_BYTES: usize = 2 * 1024;
+    const MIXED_END: &str = "MIXED-END";
+    let mut mixed = "W".repeat(ASCII_PREFIX_BYTES);
+    mixed.push_str(&"光".repeat((MIXED_BYTES - ASCII_PREFIX_BYTES - ASCII_SUFFIX_BYTES) / 3));
+    mixed.push_str(&"z".repeat(MIXED_BYTES - mixed.len() - MIXED_END.len()));
+    mixed.push_str(MIXED_END);
+    assert_eq!(mixed.len(), MIXED_BYTES);
+    check_wrapped_deletion_walks(&mixed, &[Page, Middle, Bottom]);
+    check_wrapped_deletion_walks(&"光".repeat(300_000), &[Page, Bottom]);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DeletionTraversal {
+    Rows(usize),
+    Page,
+    Middle,
+    Bottom,
+}
+
+fn check_wrapped_deletion_walks(baseline: &str, traversals: &[DeletionTraversal]) {
+    use DeletionTraversal::{Bottom, Middle, Page, Rows};
+
+    let expected_tail = [
+        (RowKind::Source, 0..1),
+        (RowKind::Actions(7), 0..1),
+        (RowKind::Source, 1..2),
+    ];
+    let visible = |p: &SourceProjection, step: f64| {
+        let mut rows = p.rows().peekable();
+        let mut bottom = rows.peek().expect("visible rows").1;
+        assert!(bottom <= p.viewport.top() + px(0.01), "gap at viewport top");
+        let mut deleted = Vec::new();
+        let mut tail = 0;
+        for (row, top) in rows {
+            assert!((f32::from(top - bottom)).abs() < 0.01, "row gap or overlap");
+            assert!(row.height > 0.);
+            bottom = top + px(row.height);
+            if row.kind == RowKind::Deleted {
+                assert_eq!(tail, 0, "deletion after source or actions");
+                assert!(row.width > 0.);
+                let index = (row.top / step).round() as usize;
+                assert!(
+                    (row.top - index as f64 * step).abs() < 0.01,
+                    "misaligned deleted row at {}",
+                    row.top
+                );
+                deleted.push((index, deleted_row_text(row)));
+            } else {
+                if row.kind == RowKind::Source {
+                    assert!(row.width > 0., "blank source row");
+                }
+                assert_eq!(
+                    expected_tail.get(tail),
+                    Some(&(row.kind, row.lines.clone())),
+                    "misordered tail row {tail}"
+                );
+                tail += 1;
+            }
+        }
+        assert!(
+            bottom >= p.viewport.bottom() - px(0.01),
+            "gap at viewport bottom"
+        );
+        assert!(!deleted.is_empty(), "no visible deleted rows");
+        assert!(
+            deleted.windows(2).all(|rows| rows[0].0 + 1 == rows[1].0),
+            "visible deleted row indices are not consecutive"
+        );
+        (deleted, tail)
+    };
+
+    let mut walked_rows = None;
+    for &traversal in traversals {
+        with_wrapped_deletion(baseline.to_owned(), |p, bounds, layout| {
+            let initial_bytes = layout(p, bounds);
+            assert_eq!(p.scroll_y, 0.);
+            let row_height = p.rows().next().expect("top row").0.height;
+            let step = f64::from(row_height);
+            let mut peak_bytes = initial_bytes;
+            let step_rows = match traversal {
+                Rows(rows) => rows,
+                Middle => {
+                    p.scrub(0.7);
+                    peak_bytes = peak_bytes.max(layout(p, bounds));
+                    assert!(p.scroll_y >= f64::from(p.viewport.size.height));
+                    assert!(p.scroll_y < p.max_scroll());
+                    4
+                }
+                Bottom => {
+                    p.scrub(1.);
+                    peak_bytes = peak_bytes.max(layout(p, bounds));
+                    assert_eq!(p.scroll_y, p.max_scroll());
+                    1
+                }
+                Page => (f32::from(p.viewport.size.height) / row_height) as usize,
+            };
+            assert!(step_rows > 0);
+            let mut frame = visible(p, step);
+            let first = frame.0[0].0;
+            let mut seen = Vec::<String>::new();
+            let mut tail_row_count = None;
+            // Each wrapped row consumes at least one character. Allow a final
+            // clamped step to show the source and review controls.
+            let max_steps = baseline.chars().count().div_ceil(step_rows) + 1;
+            let mut advances = 0;
+            loop {
+                if matches!(traversal, Middle) && advances > 0 {
+                    assert!(
+                        frame.0[0].0 < first + seen.len(),
+                        "middle walk lost overlap"
+                    );
+                }
+                for (index, text) in &frame.0 {
+                    let relative = index
+                        .checked_sub(first)
+                        .expect("walk moved before first row");
+                    if let Some(previous) = seen.get(relative) {
+                        assert!(previous == text, "{traversal:?}: row {index} changed");
+                    } else {
+                        assert_eq!(relative, seen.len(), "{traversal:?}: skipped row {index}");
+                        seen.push(text.clone());
+                    }
+                }
+                if frame.1 > 0 {
+                    tail_row_count.get_or_insert(seen.len());
+                }
+                if p.scroll_y == p.max_scroll() {
+                    break;
+                }
+                assert!(
+                    advances < max_steps,
+                    "stride {step_rows}: did not reach bottom"
+                );
+                let before = p.scroll_y;
+                p.scroll(0., row_height * step_rows as f32);
+                peak_bytes = peak_bytes.max(layout(p, bounds));
+                assert!(
+                    p.scroll_y > before,
+                    "stride {step_rows}: stalled at {before}"
+                );
+                advances += 1;
+                frame = visible(p, step);
+            }
+            let text = seen.concat();
+            if matches!(traversal, Rows(_) | Page) {
+                assert_eq!(first, 0);
+                assert!(
+                    text == baseline,
+                    "{traversal:?}: incorrect complete deletion"
+                );
+                assert_eq!(*walked_rows.get_or_insert(seen.len()), seen.len());
+            } else {
+                assert!(
+                    first > 0,
+                    "{traversal:?}: expected to start within deletion"
+                );
+                assert!(
+                    baseline.ends_with(&text),
+                    "{traversal:?}: incorrect EOF suffix"
+                );
+            }
+            assert_eq!(
+                tail_row_count,
+                Some(seen.len()),
+                "{traversal:?}: premature tail"
+            );
+            assert_eq!(frame.1, expected_tail.len(), "incomplete bottom tail");
+            let end = p.scroll_y;
+            layout(p, bounds);
+            assert_eq!(p.scroll_y, end);
+            assert_eq!(p.scroll_y, p.max_scroll());
+            assert!(visible(p, step) == frame, "bottom changed on repaint");
+            eprintln!(
+                "{}-byte deletion, {traversal:?}, stride {step_rows}: {} rows, initial {initial_bytes} shaped bytes, peak {peak_bytes}",
+                baseline.len(),
+                seen.len(),
+            );
+        });
+    }
+}
+
+#[test]
 fn wrapped_deletion_keeps_cjk_and_combining_rows_stable_at_bottom() {
     const FLAGS: &str = "🇨🇦🇯🇵";
     let marks = "\u{300}\u{301}\u{302}\u{308}";
@@ -404,7 +600,7 @@ fn half_megabyte_deleted_baseline_shapes_bounded_views_at_both_widths() {
     with_wrapped_deletion(baseline, |p, bounds, layout| {
         let check_budget = |bytes, phase| {
             eprintln!("560,763-byte deletion, {phase}: shaped {bytes} bytes");
-            assert!(bytes > 0 && bytes < 32 * 1024, "{phase}: {bytes} bytes");
+            assert!((1..=2 * 1024).contains(&bytes), "{phase}: {bytes} bytes");
         };
         let check_top = |p: &SourceProjection| {
             assert_eq!(p.scroll_y, 0.);

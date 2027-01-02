@@ -389,12 +389,9 @@ impl<'a> Shaper<'a> {
         f64::from(geometry(self.ascent, self.descent, self.step).0)
     }
 
-    // Measure whole rows, leaving out the partial row at the sample edge.
     // For repeated scalars, one glyph gives a cheap bound on the probe size.
-    fn deleted_sample<'t>(&self, text: &'t str) -> (usize, Option<&'t str>) {
-        let Some(ch) = text.chars().next() else {
-            return (1, None);
-        };
+    fn deleted_repeat<'t>(&self, text: &'t str) -> Option<(usize, &'t str)> {
+        let ch = text.chars().next()?;
         let scalar = &text[..ch.len_utf8()];
         let width = if ch == '\t' {
             self.tab
@@ -415,10 +412,17 @@ impl<'a> Shaper<'a> {
                 }
             });
             if first > 0 {
-                return (first, Some(scalar));
+                return Some((first, scalar));
             }
         }
+        None
+    }
 
+    // Measure whole rows, leaving out the partial row at the sample edge.
+    fn deleted_sample<'t>(&self, text: &'t str) -> (usize, Option<&'t str>) {
+        if let Some((bytes, scalar)) = self.deleted_repeat(text) {
+            return (bytes, Some(scalar));
+        }
         let end = deleted_boundary(text, MAX_RUN.min(text.len())).unwrap_or(0);
         let mut last = 0;
         let mut breaks = 0;
@@ -443,22 +447,37 @@ impl<'a> Shaper<'a> {
         text: &str,
         rows: Range<usize>,
         total: usize,
-        anchor: Option<(usize, usize)>,
+        anchor: Option<usize>,
     ) -> Vec<Range<usize>> {
         if rows.is_empty() {
             return Vec::new();
         }
-        let (bytes, repeat) = self.deleted_sample(text);
+        let anchor = anchor.filter(|&byte| text.is_char_boundary(byte));
+        let (bytes, repeat) = anchor.map_or_else(
+            || self.deleted_sample(text),
+            |offset| {
+                self.deleted_repeat(&text[offset..])
+                    .map_or((0, None), |(bytes, scalar)| (bytes, Some(scalar)))
+            },
+        );
         if let Some(scalar) = repeat {
-            let edge = |row: usize| row.saturating_mul(bytes).min(text.len());
-            let (start, end) = (edge(rows.start), edge(rows.end));
+            let (origin, offset) = anchor.map_or((0, 0), |byte| (rows.start, byte));
+            let available = (text.len() - offset).div_ceil(bytes);
+            let edge = |row: usize| {
+                offset
+                    .saturating_add((row - origin).saturating_mul(bytes))
+                    .min(text.len())
+            };
+            let stop = rows.end.min(origin + available);
+            let (start, end) = (edge(rows.start), edge(stop));
             if start < end
-                && total == text.len().div_ceil(bytes)
+                && (anchor.is_some() || total == available)
                 && deleted_boundary(text, start) == Some(start)
                 && deleted_boundary(text, end) == Some(end)
+                && (end == text.len() || text[end..].starts_with(scalar))
                 && deleted_repeats(&text[start..end], scalar)
             {
-                return rows.map(|i| edge(i)..edge(i + 1)).collect();
+                return (rows.start..stop).map(|i| edge(i)..edge(i + 1)).collect();
             }
         }
 
@@ -469,30 +488,23 @@ impl<'a> Shaper<'a> {
         let columns = (self.limit / self.advance).ceil() as usize;
         let per_row = columns.saturating_mul(char::MAX.len_utf8()).min(MAX_RUN);
         let requested = rows.len();
-        let anchor = anchor.filter(|&(row, byte)| row <= rows.start && text.is_char_boundary(byte));
-        let (seek, skip) = anchor.map_or(
-            (rows.start.saturating_mul(bytes).min(text.len()), 0),
-            |(row, byte)| (byte, rows.start - row),
-        );
-        let needed = requested + skip;
+        let seek = anchor.unwrap_or_else(|| rows.start.saturating_mul(bytes).min(text.len()));
         // One normal cluster per column is the worst case for a row of
         // monospace bases with non-advancing marks. MAX_RUN limits a single
         // shaping call, while one such row may span several calls.
-        let cap = needed
+        let cap = requested
             .saturating_mul(columns)
             .saturating_add(1)
             .saturating_mul(MAX_CLUSTER)
             .min(text.len());
-        let mut extent = needed
+        let mut extent = requested
             .saturating_mul(per_row)
             .saturating_add(MAX_CLUSTER)
             .min(cap);
-        let at_eof = rows.end == total && rows.start > 0;
-        // Preserve a measured wrap phase all the way to EOF. Only backfill
-        // from the tail if the seek cannot cover the requested final rows.
-        let remaining = text.len() - seek;
-        let mut backfill = at_eof && remaining > cap;
-        let mut edges = Vec::with_capacity(needed + 1);
+        // Final slots in a cold seek are relative to EOF. A measured
+        // anchor can cross the estimated end without changing wrap phase.
+        let mut backfill = anchor.is_none() && rows.end == total && rows.start > 0;
+        let mut edges = Vec::with_capacity(requested + 1);
         loop {
             let begin = if backfill { text.len() - extent } else { seek };
             let Some(start) = (if !backfill && anchor.is_some() {
@@ -503,29 +515,29 @@ impl<'a> Shaper<'a> {
                 return Vec::new();
             };
             let limit = begin.saturating_add(extent).min(text.len());
-            let end = deleted_boundary(text, limit).unwrap_or_else(|| {
-                let probe = &text[start..text.floor_char_boundary(limit)];
-                probe
-                    .grapheme_indices(true)
-                    .next_back()
-                    .map_or(start, |(at, _)| start + at)
-            });
+            let end = deleted_boundary(&text[start..], limit - start).map_or_else(
+                || {
+                    let probe = &text[start..text.floor_char_boundary(limit)];
+                    probe
+                        .grapheme_indices(true)
+                        .next_back()
+                        .map_or(start, |(at, _)| start + at)
+                },
+                |end| start + end,
+            );
             edges.clear();
             edges.push(start);
             self.deleted_breaks(&text[start..end], |at| edges.push(start + at));
             if end == text.len() && start < end {
                 edges.push(end);
             }
-            if edges.len() > needed {
-                if at_eof && end < text.len() && !backfill {
-                    // The measured suffix contains more rows than the cold
-                    // estimate. A bottom scrub must still include its end.
-                    backfill = true;
-                    continue;
-                }
+            if edges.len() > requested {
                 break;
             }
-            if end == text.len() && start > 0 && !backfill {
+            if end == text.len() && !backfill {
+                if anchor.is_some() || start == 0 {
+                    break;
+                }
                 backfill = true;
                 continue;
             }
@@ -544,10 +556,10 @@ impl<'a> Shaper<'a> {
             }
             extent = extent.saturating_mul(2).min(cap);
         }
-        let first = if backfill || (at_eof && anchor.is_none()) {
+        let first = if backfill {
             edges.len().saturating_sub(requested + 1)
         } else {
-            skip.min(edges.len())
+            0
         };
         edges[first..]
             .windows(2)

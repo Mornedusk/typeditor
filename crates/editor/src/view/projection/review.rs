@@ -22,13 +22,66 @@ pub(super) struct Band {
     window: Option<Range<f64>>,
     deleted: Option<Rc<Vec<Row>>>,
     actions: Option<Rc<Vec<Row>>>,
-    long_windows: Option<Rc<Vec<LongWindow>>>,
+    wrap_revision: usize,
+    forward_growth: bool,
 }
 
+#[derive(Clone)]
 struct LongWindow {
-    logical: usize,
     first: usize,
     bytes: Vec<Range<usize>>,
+}
+
+impl LongWindow {
+    fn end(&self) -> usize {
+        self.first + self.bytes.len()
+    }
+
+    fn reaches_end(&self, text: &str) -> bool {
+        self.bytes.last().is_some_and(|last| last.end == text.len())
+    }
+
+    fn anchors(&self, row: usize) -> bool {
+        !self.bytes.is_empty() && self.first <= row && row <= self.end()
+    }
+
+    fn measure(
+        shape: &Shaper,
+        text: &str,
+        rows: Range<usize>,
+        total: usize,
+        previous: Option<Self>,
+        require_tail: bool,
+    ) -> Self {
+        if let Some(mut window) = previous.filter(|old| old.anchors(rows.start)) {
+            // Keep one window behind the requested start. If EOF shrinks
+            // the estimate, clamping can expose those same rows again.
+            let first = window.first.max(rows.start.saturating_sub(rows.len()));
+            let end = window.end();
+            if first > window.first {
+                window.bytes.drain(..first - window.first);
+                window.first = first;
+            }
+            if end < rows.end
+                && let Some(last) = window.bytes.last()
+                && last.end < text.len()
+            {
+                let anchor = last.end;
+                window
+                    .bytes
+                    .extend(shape.deleted_window(text, end..rows.end, total, Some(anchor)));
+            }
+            if !require_tail || window.reaches_end(text) {
+                return window;
+            }
+        }
+
+        let anchor = (rows.start == 0).then_some(0);
+        Self {
+            first: rows.start,
+            bytes: shape.deleted_window(text, rows, total, anchor),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -40,6 +93,7 @@ impl WrapCache {
             && !index.exact
         {
             index.breaks = FxHashMap::default();
+            index.long_windows = FxHashMap::default();
         }
     }
 }
@@ -47,11 +101,13 @@ impl WrapCache {
 struct WrapIndex {
     exact: bool,
     extra: usize,
+    revision: usize,
     // Sparse Fenwick tree. Each logical line contributes one implicit row.
     sums: FxHashMap<usize, usize>,
     continuations: FxHashMap<usize, usize>,
     // Exact bands retain their breaks. Large bands retain the last window.
     breaks: FxHashMap<usize, Rc<[usize]>>,
+    long_windows: FxHashMap<usize, LongWindow>,
 }
 
 struct Deleted<'a> {
@@ -99,9 +155,11 @@ impl WrapIndex {
         let mut index = Self {
             exact: false,
             extra: 0,
+            revision: 0,
             sums: FxHashMap::default(),
             continuations: FxHashMap::default(),
             breaks: FxHashMap::default(),
+            long_windows: FxHashMap::default(),
         };
         // One baseline byte per logical line is a lower bound. For smaller
         // line counts, spend at most EXACT_BYTES probing nonempty hunks.
@@ -160,14 +218,25 @@ impl WrapIndex {
     }
 
     fn record(&mut self, count: usize, logical: usize, extra: usize) {
-        if extra == 0 {
+        let old = self.rows(logical) - 1;
+        if extra == old {
             return;
         }
-        self.continuations.insert(logical, extra);
-        self.extra += extra;
+        if extra == 0 {
+            self.continuations.remove(&logical);
+        } else {
+            self.continuations.insert(logical, extra);
+        }
+        self.extra = self.extra - old + extra;
+        self.revision += 1;
         let mut i = logical + 1;
         while i <= count {
-            *self.sums.entry(i).or_default() += extra;
+            let sum = self.sums.get(&i).copied().unwrap_or(0) - old + extra;
+            if sum == 0 {
+                self.sums.remove(&i);
+            } else {
+                self.sums.insert(i, sum);
+            }
             i += i.isolate_lowest_one();
         }
     }
@@ -195,15 +264,23 @@ impl WrapIndex {
         1 + self.continuations.get(&logical).copied().unwrap_or(0)
     }
 
-    fn refine(&mut self, shape: &Shaper, deleted: &Deleted, window: Range<usize>, reverse: bool) {
+    fn refine(
+        &mut self,
+        shape: &Shaper,
+        deleted: &Deleted,
+        window: Range<usize>,
+        reverse: bool,
+        require_tail: bool,
+    ) -> bool {
         if self.exact || window.is_empty() {
-            return;
+            return false;
         }
         let row = if reverse {
             window.end - 1
         } else {
             window.start
         };
+        let row = row.min(deleted.count + self.extra - 1);
         let (mut logical, top) = self.seek(deleted.count, row);
         let mut edge = if reverse {
             top + self.rows(logical)
@@ -212,33 +289,73 @@ impl WrapIndex {
         };
         let first = logical;
         let mut lower = window.start;
+        let mut upper = window.end;
+        let mut forward_growth = false;
         while logical < deleted.count {
             let text = deleted.line(logical);
             let old = self.rows(logical);
-            if !self.breaks.contains_key(&logical) {
-                let (breaks, extra) = if text.len() > MAX_RUN {
-                    let extra = if old == 1 {
-                        shape.deleted_estimate(text).saturating_sub(1)
-                    } else {
-                        old - 1
-                    };
-                    (Rc::default(), extra)
+            if text.len() > MAX_RUN {
+                let total = if old == 1 {
+                    shape.deleted_estimate(text)
                 } else {
-                    let breaks = exact_breaks(shape, text);
-                    let extra = breaks.len();
-                    (breaks, extra)
+                    old
                 };
-                if old == 1 {
-                    self.record(deleted.count, logical, extra);
+                let top = if reverse { edge - old } else { edge };
+                let start = if reverse && total != old {
+                    total.saturating_sub(edge.saturating_sub(lower))
+                } else {
+                    lower.saturating_sub(top).min(total - 1)
+                };
+                let previous = self.long_windows.get(&logical);
+                let joined = previous.is_some_and(|old| old.anchors(start));
+                // A cold middle seek estimates the row number. Once the
+                // next window joins it, the byte boundary is still usable.
+                let forward = (start == 0 || joined) && !require_tail;
+                let end = if reverse && total != old {
+                    total.saturating_sub(edge.saturating_sub(upper))
+                } else {
+                    upper.saturating_sub(top)
+                };
+                let end = if forward { end } else { end.min(total) };
+                let parts = start..end;
+                let mut rows = total;
+                if !parts.is_empty() {
+                    let tail = require_tail && end == total;
+                    if previous.is_some_and(|old| !joined || (tail && !old.reaches_end(text))) {
+                        self.revision += 1;
+                    }
+                    let window = LongWindow::measure(
+                        shape,
+                        text,
+                        parts,
+                        total,
+                        self.long_windows.remove(&logical),
+                        tail,
+                    );
+                    if forward && !window.bytes.is_empty() {
+                        rows = if window.reaches_end(text) {
+                            window.end()
+                        } else {
+                            total.max(window.end() + 1)
+                        };
+                        forward_growth |= rows > old && joined;
+                    }
+                    self.long_windows.insert(logical, window);
                 }
+                self.record(deleted.count, logical, rows - 1);
+            } else if !self.breaks.contains_key(&logical) {
+                let breaks = exact_breaks(shape, text);
+                self.record(deleted.count, logical, breaks.len());
                 self.breaks.insert(logical, breaks);
             }
             let rows = self.rows(logical);
             if reverse {
-                // New continuations grow toward the beginning. Relative
-                // to the end, the unvisited window also moves by that delta.
+                // Keep the remaining window relative to the group's end
+                // when a line changes the prefix in either direction.
                 edge -= old;
-                lower += rows - old;
+                let shift = |row: usize| (row + rows).saturating_sub(old);
+                lower = shift(lower);
+                upper = shift(upper);
                 if edge <= lower || logical == 0 {
                     break;
                 }
@@ -253,6 +370,8 @@ impl WrapIndex {
         }
         let measured = first.min(logical)..=first.max(logical);
         self.breaks.retain(|line, _| measured.contains(line));
+        self.long_windows.retain(|line, _| measured.contains(line));
+        forward_growth
     }
 }
 
@@ -323,6 +442,8 @@ impl Band {
         let anchors = Self::anchors(shape, first, lines);
         let deleted = Deleted::new(review, anchors.before());
         let mut prefix = deleted.count;
+        let mut wrap_revision = 0;
+        let mut forward_growth = false;
         let suffix = anchors.after().len();
         let step = shape.baseline_row_height();
         if shape.limit.is_finite() && prefix > 0 {
@@ -336,6 +457,7 @@ impl Band {
             let pad = step.max(f64::from(ACTION_HEIGHT)) * 2.;
             // A width change can invalidate the previous prefix. Resolve
             // the end window if the old seek now lies past the deletion.
+            let require_tail = end.is_some();
             let (top, reverse) = end.map_or_else(
                 || {
                     if y >= bottom {
@@ -356,15 +478,19 @@ impl Band {
                     (top, true)
                 },
             );
-            let window = slots(top - pad..top + height + pad, 0., step, prefix);
-            wraps.refine(shape, &deleted, window, reverse);
+            let limit = if require_tail { prefix } else { usize::MAX };
+            let window = slots(top - pad..top + height + pad, 0., step, limit);
+            forward_growth = wraps.refine(shape, &deleted, window, reverse, require_tail);
             prefix = deleted.count + wraps.extra;
+            wrap_revision = wraps.revision;
         }
         Self {
             prefix,
             suffix,
             step,
             epoch,
+            wrap_revision,
+            forward_growth,
             ..Self::default()
         }
     }
@@ -387,6 +513,10 @@ impl Band {
 
     pub fn prefix_rows(&self) -> usize {
         self.prefix
+    }
+
+    pub fn forward_growth(&self) -> bool {
+        self.forward_growth
     }
 
     pub fn deleted(&self) -> &[Row] {
@@ -423,9 +553,11 @@ impl Band {
             return;
         }
         let old = old.filter(|old| old.epoch == self.epoch);
+        let wraps = cache.0.get(&source.first);
         if let Some(old) = old.filter(|old| {
             old.prefix == self.prefix
                 && old.suffix == self.suffix
+                && old.wrap_revision == self.wrap_revision
                 && old.window.as_ref().is_some_and(|window| {
                     window.start <= visible.start && visible.end <= window.end
                 })
@@ -433,7 +565,6 @@ impl Band {
             self.window = old.window.clone();
             self.deleted = old.deleted.clone();
             self.actions = old.actions.clone();
-            self.long_windows = old.long_windows.clone();
             return;
         }
         let pad = self.step.max(f64::from(ACTION_HEIGHT)) * 2.;
@@ -454,9 +585,7 @@ impl Band {
         let anchors = Self::anchors(shape, source.first, source.metrics.lines);
         if !deleted.is_empty() {
             let baseline = Deleted::new(review, anchors.before());
-            let wraps = cache.0.get(&source.first);
             let mut rows = Vec::with_capacity(deleted.len());
-            let mut long_windows = Vec::new();
             let (mut logical, mut top) = wraps.map_or((deleted.start, deleted.start), |index| {
                 index.seek(baseline.count, deleted.start)
             });
@@ -484,36 +613,30 @@ impl Band {
                     });
                     rows.push(row);
                 };
-                if wraps.is_some_and(|index| !index.exact) && text.len() > MAX_RUN {
-                    let anchor = old
-                        .and_then(|old| old.long_windows.as_deref())
-                        .and_then(|windows| {
-                            windows
-                                .binary_search_by_key(&logical, |w| w.logical)
-                                .ok()
-                                .map(|i| &windows[i])
-                        })
-                        .filter(|w| {
-                            w.first <= parts.start && parts.start - w.first <= w.bytes.len()
-                        })
-                        .and_then(|w| {
-                            let i = (parts.start - w.first).min(w.bytes.len().checked_sub(1)?);
-                            Some((w.first + i, w.bytes[i].start))
-                        });
-                    let estimate = if total == 1 {
-                        shape.deleted_estimate(text).max(1)
+                if let Some(index) = wraps.filter(|index| !index.exact && text.len() > MAX_RUN) {
+                    let cached = index.long_windows.get(&logical);
+                    let measured;
+                    let window = if let Some(cached) = cached
+                        .filter(|window| window.first <= parts.start && parts.end <= window.end())
+                    {
+                        cached
                     } else {
-                        total
+                        // Source positioning can move the final viewport
+                        // after band measurement (for example on reveal).
+                        measured = LongWindow::measure(
+                            shape,
+                            text,
+                            parts.clone(),
+                            total,
+                            cached.cloned(),
+                            parts.end == total,
+                        );
+                        &measured
                     };
-                    let bytes = shape.deleted_window(text, parts.clone(), estimate, anchor);
-                    for (i, part) in parts.clone().enumerate() {
-                        emit(part, bytes.get(i).cloned().unwrap_or(0..0));
+                    let first = parts.start - window.first;
+                    for (part, bytes) in parts.zip(window.bytes[first..].iter().cloned()) {
+                        emit(part, bytes);
                     }
-                    long_windows.push(LongWindow {
-                        logical,
-                        first: parts.start,
-                        bytes,
-                    });
                 } else {
                     let measured;
                     let breaks: &[usize] = match wraps {
@@ -534,9 +657,6 @@ impl Band {
                 }
                 logical += 1;
                 top += total;
-            }
-            if !long_windows.is_empty() {
-                self.long_windows = Some(Rc::new(long_windows));
             }
             self.deleted = Some(Rc::new(rows));
         }

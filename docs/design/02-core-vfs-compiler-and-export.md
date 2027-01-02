@@ -117,4 +117,4 @@
 | 写入 | `crates/core/src/lsp/decode/workspace.rs` 校验服务端文档版本，将范围转换为半开 UTF-8 字节区间，并计算 `LspFileTextEdit.base_digest`。`crates/app/src/shell/lsp/workspace_edit.rs` 重新计算目标内容的 BLAKE3，由 `check_base_digest` 在已提供的基线摘要不符时拒绝应用 |
 | 退出与恢复 | 禁用、`Failed` 或 `Unavailable` 时保留文档快照，配置更新或显式重启后重放。`shutdown` 与 `exit` 共用 900 ms 期限。`crates/core/src/lsp/process.rs` 的 `spawn` 委托给 `crates/process/` 的 `ProcessTree`，后者持有 Unix 进程组或 Windows Job Object，析构时清理进程树并等待直接子进程退出 |
 
-语言补全、签名、悬停和重构经 Tinymist。`compiler/ide.rs` 在成功租约上优先调用 `typst-ide`，按字形簇细化命中。正向定位无原生命中时才通过 `OnceLock` 构建并复用 `SyncMap`，反向回退只查点击页。返回前复核租约。交互接纳条件见[编辑、预览与语言服务](03-editor-preview-and-lsp-ux.md)。
+语言补全、签名、悬停和重构经 Tinymist。`compiler/ide.rs` 在成功租约上优先调用 `typst-ide`，按字形簇细化命中。正向定位无原生命中时才通过 `OnceLock` 构建并复用 `SyncMap`（忽略 Typst 原生 `ArtifactElem` 页眉/页脚/背景装饰以免抢占正文定位），反向回退只查点击页。返回前复核租约。交互接纳条件见[编辑、预览与语言服务](03-editor-preview-and-lsp-ux.md)。

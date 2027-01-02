@@ -3,15 +3,16 @@ use super::*;
 use crate::shell::chat::ai_text;
 use crate::shell::menus::{Command, ContextMenu, MenuRow};
 use typeditor_ai::{ConfigCategory as Cat, ConfigOption, ContextUsage};
+use typeditor_theme::ui::{ControlSize, TextSize, UiButton};
 
 pub(in crate::shell) const USAGE_WIDTH: f32 = 54.;
 
-const ICON: f32 = 14.;
-const INSET: f32 = 4.;
+const ICON: f32 = ControlSize::Sm.icon_size();
+const TRIGGER: f32 = ControlSize::Sm.height();
+const INSET: f32 = (TRIGGER - ICON) / 2. - METRICS.focus_ring_width;
 const GAP: f32 = 2.;
-const FONT: f32 = 12.;
+const FONT: f32 = TextSize::Sm.px();
 const CHEVRON: f32 = 12.;
-const TRIGGER: f32 = ICON + 2. * (INSET + METRICS.focus_ring_width);
 const OPTION_GAP: f32 = 4.;
 
 #[derive(Clone, Copy)]
@@ -333,10 +334,10 @@ impl Workbench {
             suffix: Suffix::None,
             width: TRIGGER,
         });
-        let title = if label == caption {
-            label.clone()
+        let title: SharedString = if label == caption {
+            label.clone().into()
         } else {
-            format!("{caption} · {label}")
+            format!("{caption} · {label}").into()
         };
         let mut rows = self.group_options(options);
         if model {
@@ -351,20 +352,28 @@ impl Workbench {
                 .checked(self.settings.agent.active == p.id)
             }));
         }
-        let arrow = options.iter().any(|o| o.choices.len() > 1);
+        let enabled =
+            !rows.is_empty() && (model || more || options.iter().any(|o| o.choices.len() > 1));
         let tint = self.ui().text_secondary;
-        row()
-            .id(selector)
+        let button = UiButton::new(
+            selector,
+            self.theme.mode(),
+            self.ui().bg_elevated,
+            title.clone(),
+        )
+        .size(ControlSize::Sm)
+        .text_size(TextSize::Sm);
+        let button = if enabled {
+            button
+        } else {
+            button.disabled(title.clone())
+        };
+        button
+            .frame()
             .debug_selector(move || selector.into())
-            .h(px(TRIGGER))
             .w(px(width))
-            .map(|d| keyboard_focus(d, self.theme.mode()))
-            .flex_shrink_0()
             .px(px(INSET))
-            .rounded(px(4.))
             .gap(px(GAP))
-            .text_size(px(FONT))
-            .aria_label(title.clone())
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
             .child(if model {
                 self.active_harness_icon(ICON, tint)
@@ -372,7 +381,6 @@ impl Workbench {
             } else {
                 chrome::command_icon(glyph, ICON, tint)
             })
-            .when(width == TRIGGER, |d| d.justify_center())
             .when(width > TRIGGER, |d| {
                 let text = StyledText::new(label);
                 #[cfg(test)]
@@ -381,32 +389,27 @@ impl Workbench {
                         .trigger_layout
                         .replace(Some(text.layout().clone()));
                 }
-                d.child(
-                    div()
-                        .debug_selector(move || format!("{selector}-label"))
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .when(width < natural, |d| d.truncate().text_ellipsis_middle())
-                        .child(text),
-                )
-                .map(|d| match suffix {
-                    Suffix::None => d,
-                    Suffix::Pending => d.child(div().flex_shrink_0().child("…")),
-                    Suffix::Chevron => {
-                        d.child(chrome::icon("chevron-down", CHEVRON, tint).flex_shrink_0())
-                    }
-                })
-            })
-            .when(!rows.is_empty() && (arrow || model || more), |d| {
-                d.cursor_pointer()
-                    .tab_index(0)
-                    .hover({
-                        let bg = self.ui().bg_editor;
-                        move |d| d.bg(rgb(bg))
+                d.justify_start()
+                    .child(
+                        div()
+                            .debug_selector(move || format!("{selector}-label"))
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .when(width < natural, |d| d.truncate().text_ellipsis_middle())
+                            .child(text),
+                    )
+                    .map(|d| match suffix {
+                        Suffix::None => d,
+                        Suffix::Pending => d.child(div().flex_shrink_0().child("…")),
+                        Suffix::Chevron => {
+                            d.child(chrome::icon("chevron-down", CHEVRON, tint).flex_shrink_0())
+                        }
                     })
-                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                        s.open_menu(ContextMenu::new(e.position(), rows.clone()).above(), w, cx)
-                    }))
+            })
+            .when(enabled, |d| {
+                d.on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                    s.open_menu(ContextMenu::new(e.position(), rows.clone()).above(), w, cx)
+                }))
             })
     }
     pub(in crate::shell) fn assistant_controls(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
@@ -570,6 +573,26 @@ fn running_composer_stages_visible_and_overflow_options_before_followup() {
     };
 
     assert!(v.debug_bounds("assistant-mode").is_none());
+    let options = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let options = s.live.snapshot.options.clone();
+            let mut single_choice = options.clone();
+            single_choice[1].choices.truncate(1);
+            s.consume(Ev::ConfigOptionsUpdated(single_choice), w, cx);
+            s.notify_assistant(cx);
+            options
+        })
+    });
+    v.run_until_parked();
+    click(&mut v, "assistant-effort");
+    assert!(v.debug_bounds("menu-row-1").is_none());
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+            s.notify_assistant(cx);
+        });
+    });
+    v.run_until_parked();
     for (id, selector, label) in [
         ("model", "assistant-model", "Enabled"),
         ("effort", "assistant-effort", "Enabled"),

@@ -1,5 +1,81 @@
 //! GPU telemetry for the background HUD sampler.
 
+use super::{PerfHudView, REFRESH};
+use gpui::{Context, Task};
+use std::sync::Arc;
+
+pub(super) struct Slot {
+    available: async_channel::Receiver<()>,
+    release: async_channel::Sender<()>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        let (release, available) = async_channel::bounded(1);
+        release.try_send(()).expect("empty GPU slot");
+        Self { available, release }
+    }
+}
+
+struct Permit(Arc<Slot>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.release.try_send(()).expect("held GPU slot");
+    }
+}
+
+pub(super) fn poll(slot: Arc<Slot>, cx: &mut Context<PerfHudView>) -> Task<()> {
+    let executor = cx.background_executor().clone();
+    #[cfg(all(test, feature = "desktop", debug_assertions))]
+    let probe = cx
+        .try_global::<super::poll_tests::Probe>()
+        .map(|p| p.gpu.clone());
+    cx.spawn(async move |view, cx| {
+        // A reopened popup waits here without starting another native worker.
+        // The slot stays held through destruction of the previous GPU sampler.
+        slot.available.recv().await.expect("open GPU slot");
+        let permit = Permit(slot);
+        let (requests, pending) = async_channel::bounded(1);
+        let (results, samples) = async_channel::bounded(1);
+        executor
+            .spawn(async move {
+                let _permit = permit;
+                let mut sampler = GpuSampler::default();
+                #[cfg(all(test, feature = "desktop", debug_assertions))]
+                let lifetime = Arc::new(());
+                while pending.recv().await.is_ok() && !results.is_closed() {
+                    #[cfg(all(test, feature = "desktop", debug_assertions))]
+                    if let Some(probe) = &probe {
+                        probe.pause(Arc::downgrade(&lifetime)).await;
+                        assert!(pending.is_empty(), "GPU request queued during a sample");
+                        if results.is_closed() {
+                            break;
+                        }
+                    }
+                    let sample = sampler.sample();
+                    if results.send(sample).await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+        while requests.send(()).await.is_ok() {
+            let Ok(sample) = samples.recv().await else {
+                break;
+            };
+            if view
+                .update(cx, |hud, cx| hud.refresh_gpu(sample, cx))
+                .is_err()
+            {
+                break;
+            }
+            executor.timer(REFRESH).await;
+        }
+    })
+}
+
 #[cfg(not(target_os = "windows"))]
 #[derive(Default)]
 pub(super) struct GpuSampler {
@@ -651,7 +727,22 @@ mod platform {
                     assert!(capacity > 0);
                 }
             }
-            eprintln!("Windows GPU probe first={first:?}, next={next:?}");
+            let close_status = sampler
+                .hardware
+                .as_mut()
+                .and_then(|hardware| hardware.counters.as_mut())
+                .map(|counters| {
+                    let status = Arc::new(AtomicU32::new(u32::MAX));
+                    counters.query.close_status = Some(Arc::clone(&status));
+                    status
+                });
+            drop(sampler);
+            let closed = close_status.map(|status| {
+                let status = status.load(Ordering::Relaxed);
+                assert_eq!(status, ERROR_SUCCESS.0);
+                status
+            });
+            eprintln!("Windows GPU probe first={first:?}, next={next:?}, PDH close={closed:?}");
         }
     }
 }

@@ -3,6 +3,7 @@
 use super::*;
 use gpui_component::input::{InlineToken, Textarea, TextareaState};
 use typeditor_ai::QuoteRole;
+use typeditor_theme::ui::{Elevation, UiPopoverFrame};
 #[derive(Clone)]
 pub(in crate::shell) struct Excerpt {
     pub anchor: QuoteAnchor,
@@ -595,7 +596,8 @@ impl Workbench {
                 .px(button_pad - focus_width)
                 .when(!can_send, |d| d.opacity(0.45).cursor_default());
             let focused = ed.draft.focus_handle(cx).is_focused(w);
-            let card = typeditor_theme::tokens::popup_frame(self.theme.mode())
+            let card = UiPopoverFrame::new(self.theme.mode(), Elevation::Menu)
+                .build()
                 .id("comment-entry")
                 .debug_selector(|| "comment-entry".into())
                 .occlude()
@@ -607,7 +609,6 @@ impl Workbench {
                 .max_h(height.max(px(0.)))
                 .overflow_hidden()
                 .w(width)
-                .bg(rgb(ui.bg_canvas))
                 .opacity(track.value())
                 .text_size(px(12.))
                 .line_height(px(18.))
@@ -970,6 +971,32 @@ mod tests {
                 assert_inside(card, s.assistant.chat.scroll.viewport_bounds());
                 let editor_bounds = editor.read(cx).hunk_comment_viewport();
                 assert!(card.left() >= editor_bounds.right());
+            });
+            v.simulate_keystrokes("escape");
+            v.run_until_parked();
+            assert!(v.debug_bounds("comment-entry").is_none());
+
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.begin_ai_diff_comment(0, "A long excerpt to wrap. ".repeat(64), w, cx);
+                });
+            });
+            v.run_until_parked();
+            let card = v.debug_bounds("comment-entry").unwrap();
+            let excerpt = v.debug_bounds("comment-excerpt").unwrap();
+            let input = v.debug_bounds("comment-input-ring").unwrap();
+            assert!((excerpt.size.height - px(36.)).abs() <= px(0.5));
+            assert!(excerpt.bottom() < input.top());
+            v.update(|w, cx| {
+                let s = shell.read(cx);
+                assert_inside(card, s.assistant.chat.scroll.viewport_bounds());
+                let bounds = w.pixel_snap_bounds(card).scale(w.scale_factor());
+                let popup = rgb(s.theme.popup_bg());
+                assert!(
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| { q.bounds == bounds && q.background == popup.into() })
+                );
             });
             v.simulate_keystrokes("escape");
             v.run_until_parked();

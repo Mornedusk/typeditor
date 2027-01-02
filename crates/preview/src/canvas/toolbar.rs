@@ -1,8 +1,8 @@
 use super::*;
 use TextKey as K;
 use gpui::{
-    AnyElement, Entity, KeyDownEvent, Keystroke, Role, SharedString, Subscription, div, prelude::*,
-    px, rgb,
+    AnyElement, Entity, KeyDownEvent, Keystroke, SharedString, Subscription, div, prelude::*, px,
+    rgb,
 };
 use gpui_component::{
     Sizable,
@@ -14,7 +14,7 @@ use gpui_component::{
 };
 use typeditor_theme::{
     contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS, Rgb},
-    tokens::{FOCUS_CLEARANCE, field_border, focus_ring_shadow, icon_svg, keyboard_focus},
+    tokens::{FOCUS_CLEARANCE, METRICS, field_border, focus_ring_shadow, icon_svg},
     ui::{
         BannerStyle, BannerTone, ControlSize, Elevation, TextSize, UiBanner, UiButton,
         UiPopoverFrame, UiToggle,
@@ -688,6 +688,7 @@ impl PreviewCanvas {
     fn zoom_surface(&self, cx: &Context<Self>) -> gpui::Div {
         let ui = self.ui;
         let open = self.session.bar.zoom_open;
+        let theme = Theme::new(self.mode);
         let rows = zoom_presets(self.tr.as_ref())
             .enumerate()
             .map(|(i, (label, cmd))| {
@@ -698,35 +699,49 @@ impl PreviewCanvas {
                         i >= 3 && cmd == PreviewCommand::Zoom(self.nav.view.zoom)
                     }
                 };
-                div()
-                    .id(("preview-zoom-option", i))
-                    .flex()
+                let row = if open {
+                    let id = ("preview-zoom-option", i);
+                    let host = theme.popup_bg();
+                    let control = if i == 0 {
+                        UiButton::new(id, self.mode, host, label.clone())
+                            .text_size(TextSize::Sm)
+                            .frame()
+                    } else {
+                        UiToggle::new(id, self.mode, host, label.clone(), selected)
+                            .text_size(TextSize::Sm)
+                            .frame()
+                    };
+                    control
+                        .debug_selector(move || format!("preview-zoom-option-{i}"))
+                        .track_focus(&self.session.bar.zoom_list.stops[i])
+                        .aria_selected(selected)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.session.bar.zoom_open = false;
+                            this.command(cmd);
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }))
+                } else {
+                    // Exit rows retain their paint without button semantics or focus stops.
+                    div()
+                        .id(("preview-zoom-option", i))
+                        .border(px(METRICS.focus_ring_width))
+                        .border_color(gpui::transparent_black())
+                };
+                row.flex()
                     .flex_none()
                     .items_center()
+                    .justify_start()
+                    .gap(px(0.))
                     .w_full()
                     .h(px(25.))
                     .px(px(8.))
                     .rounded(px(ROW_RADIUS))
-                    .map(|row| keyboard_focus(row, self.mode))
+                    .text_color(rgb(ui.text_primary))
                     .when(i == 3, |d| d.mt(px(4.)))
                     .when(selected, |d| {
-                        d.bg(rgb(Theme::new(self.mode).selected_bg()))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(ui.text_primary))
-                    })
-                    .when(open, |d| {
-                        d.role(Role::Button)
-                            .track_focus(&self.session.bar.zoom_list.stops[i])
-                            .aria_label(label.clone())
-                            .cursor_pointer()
-                            .aria_selected(selected)
-                            .when(!selected, |d| d.hover(move |s| s.bg(rgb(ui.bg_editor))))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.session.bar.zoom_open = false;
-                                this.command(cmd);
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            }))
+                        d.font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(!open, |d| d.bg(rgb(theme.selected_bg())))
                     })
                     .child(label)
                     .when(selected, |d| {
@@ -1239,6 +1254,78 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn zoom_controls_activate_presets_and_return_focus_to_the_canvas() {
+        use crate::canvas::tests::compile_status::{frame, pending};
+        use gpui::KeyUpEvent;
+        use navigation::ZoomMode;
+
+        let (app, mut visual, canvas) = pending();
+        visual.update(|_, cx| {
+            canvas.update(cx, |view, cx| {
+                view.set_appearance(
+                    &Theme::new(view.mode),
+                    Arc::new(I18nBundle::default()),
+                    true,
+                );
+                cx.notify();
+            });
+        });
+        frame(&mut visual);
+        // Start with a non-100% preset so resetting also changes the scale.
+        let selectors = [
+            "preview-zoom-option-0",
+            "preview-zoom-option-1",
+            "preview-zoom-option-2",
+            "preview-zoom-option-3",
+            "preview-zoom-option-4",
+            "preview-zoom-option-5",
+            "preview-zoom-option-6",
+            "preview-zoom-option-7",
+            "preview-zoom-option-8",
+            "preview-zoom-option-9",
+            "preview-zoom-option-10",
+        ];
+        let mut choices = zoom_presets(&I18nBundle::default()).collect::<Vec<_>>();
+        choices.rotate_left(1);
+        for (i, (_, command)) in (1..selectors.len()).chain([0]).zip(choices) {
+            let trigger = visual.debug_bounds("preview-zoom-trigger").unwrap();
+            visual.simulate_click(trigger.center(), Default::default());
+            frame(&mut visual);
+            let option = visual.debug_bounds(selectors[i]).unwrap();
+            assert_eq!(option.size.height, px(25.));
+            if command == PreviewCommand::FitPage {
+                visual.simulate_keystrokes("tab tab tab");
+                visual.update(|window, cx| {
+                    assert!(canvas.read(cx).session.bar.zoom_list.stops[i].is_focused(window));
+                });
+                visual.simulate_keystrokes("enter");
+                visual.simulate_event(KeyUpEvent {
+                    keystroke: Keystroke::parse("enter").unwrap(),
+                });
+            } else {
+                visual.simulate_click(option.center(), Default::default());
+            }
+            frame(&mut visual);
+            visual.update(|window, cx| {
+                let view = canvas.read(cx);
+                assert!(!view.session.bar.zoom_open);
+                assert!(view.focus.is_focused(window));
+                match command {
+                    PreviewCommand::FitWidth => assert!(view.nav.zoom_mode == ZoomMode::FitWidth),
+                    PreviewCommand::FitPage => assert!(view.nav.zoom_mode == ZoomMode::FitPage),
+                    PreviewCommand::Zoom(scale) => {
+                        assert!(view.nav.zoom_mode == ZoomMode::Fixed);
+                        assert_eq!(view.nav.view.zoom, scale);
+                    }
+                    _ => panic!("unexpected zoom preset"),
+                }
+            });
+        }
+        app.quit();
+    }
+
     #[test]
     fn motion_zoom_and_page_hint_keep_inert_exit_content_and_go_idle() {
         use crate::canvas::tests::compile_status::{frame, pending};
@@ -1301,6 +1388,28 @@ mod tests {
                             "{surface} open={open} {actual:?} vs {expected:?}"
                         );
                     });
+                    if zoom {
+                        let reset = visual.debug_bounds("preview-zoom-option-0");
+                        assert_eq!(reset.is_some(), open);
+                        if !open {
+                            let surface = visual.debug_bounds(surface).unwrap();
+                            let first_row = surface.origin + gpui::point(px(16.), px(16.));
+                            visual.simulate_click(first_row, Default::default());
+                            visual.simulate_keystrokes("tab");
+                            visual.update(|window, cx| {
+                                let view = canvas.read(cx);
+                                assert!(view.nav.zoom_mode == navigation::ZoomMode::FitWidth);
+                                assert!(
+                                    view.session
+                                        .bar
+                                        .zoom_list
+                                        .stops
+                                        .iter()
+                                        .all(|stop| !stop.is_focused(window))
+                                );
+                            });
+                        }
+                    }
                 }
                 // Emulate a stalled foreground frame. Wall time wins over
                 // the 32 ms integration clamp.

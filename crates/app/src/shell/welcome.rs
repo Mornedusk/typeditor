@@ -4,6 +4,7 @@ use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 use typeditor_sidebar::panels::styled_search_input;
 use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
+use typeditor_theme::ui::{TextSize, UiButton};
 use unicode_segmentation::UnicodeSegmentation;
 
 const ACTIONS: [(K, &str); 3] = [
@@ -338,35 +339,41 @@ impl Workbench {
                         .gap(px(12.))
                         .children(group.iter().map(|&(key, g)| {
                             let label = self.t(key);
-                            col()
-                                .id(("first-launch", key as usize))
-                                .group("home-card")
-                                .role(Role::Button)
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .w(slot)
-                                .gap(px(8.))
-                                .items_center()
-                                .aria_label(label.clone())
-                                .rounded(px(TAB_RADIUS))
-                                .map(|d| keyboard_focus(d, self.theme.mode()))
-                                .child(
-                                    row()
-                                        .debug_selector(move || format!("welcome-tile-{g}"))
-                                        .justify_center()
-                                        .size(px(52.))
-                                        .rounded(px(ISLAND_RADIUS))
-                                        .border_1()
-                                        .border_color(rgb(ui.border_strong))
-                                        .when(key == K::WelcomeNewProject, |d| {
-                                            d.border_2().border_color(rgb(ui.accent_brand))
-                                        })
-                                        .bg(rgb(ui.bg_elevated))
-                                        .group_hover("home-card", move |d| d.bg(rgb(ui.bg_editor)))
-                                        .child(icon(g, 22., ui.text_secondary)),
-                                )
-                                .child(div().text_size(px(12.)).line_height(px(18.)).child(label))
-                                .on_click(cx.listener(move |s, _, w, cx| s.home_action(key, w, cx)))
+                            UiButton::new(
+                                ("first-launch", key as usize),
+                                self.theme.mode(),
+                                ui.bg_editor,
+                                label.clone(),
+                            )
+                            .text_size(TextSize::Sm)
+                            .frame()
+                            .group("home-card")
+                            .flex_col()
+                            .h_auto()
+                            .min_h_0()
+                            .min_w_0()
+                            .px_0()
+                            .whitespace_normal()
+                            .w(slot)
+                            .gap(px(8.))
+                            .rounded(px(TAB_RADIUS))
+                            .child(
+                                row()
+                                    .debug_selector(move || format!("welcome-tile-{g}"))
+                                    .justify_center()
+                                    .size(px(52.))
+                                    .rounded(px(ISLAND_RADIUS))
+                                    .border_1()
+                                    .border_color(rgb(ui.border_strong))
+                                    .when(key == K::WelcomeNewProject, |d| {
+                                        d.border_2().border_color(rgb(ui.accent_brand))
+                                    })
+                                    .bg(rgb(ui.bg_elevated))
+                                    .group_hover("home-card", move |d| d.bg(rgb(ui.bg_editor)))
+                                    .child(icon(g, 22., ui.text_secondary)),
+                            )
+                            .child(div().line_height(px(18.)).child(label))
+                            .on_click(cx.listener(move |s, _, w, cx| s.home_action(key, w, cx)))
                         }))
                 }),
             ))
@@ -665,10 +672,27 @@ mod tests {
                 }
             }
             v.simulate_resize(size(px(1200.), px(720.)));
-            v.update(|_, cx| {
+            v.run_until_parked();
+            let new_project = v.debug_bounds("welcome-tile-new-folder").unwrap();
+            v.simulate_mouse_move(new_project.center(), None, Default::default());
+            v.run_until_parked();
+            v.update(|w, cx| {
+                let bounds = w.pixel_snap_bounds(new_project).scale(w.scale_factor());
+                let hover = rgb(shell.read(cx).ui().bg_editor);
+                assert!(
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| { q.bounds == bounds && q.background == hover.into() })
+                );
+            });
+            v.simulate_click(new_project.center(), Default::default());
+            v.run_until_parked();
+            assert!(v.debug_bounds("new-project-body").is_some());
+            assert!(v.debug_bounds("welcome-tile-new-folder").is_none());
+            v.update(|w, cx| {
                 shell.update(cx, |s, cx| {
                     s.settings.recent.push(PathBuf::from("Project Alpha"));
-                    cx.notify();
+                    s.home_action(K::WelcomeProjects, w, cx);
                 })
             });
             v.run_until_parked();

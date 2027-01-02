@@ -1,7 +1,10 @@
 //! Sampling and the transient performance popover.
 use super::*;
 use gpui_component::ActiveTheme;
-use sysinfo::{CpuRefreshKind, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate,
+    System,
+};
 
 mod gpu;
 
@@ -189,6 +192,7 @@ pub(super) struct HudSamples {
     warmed_up: bool,
     frames: VecDeque<Duration>,
     live: Option<(Instant, f64)>,
+    gpu_slot: std::sync::OnceLock<std::sync::Arc<gpu::Slot>>,
 }
 
 impl HudSamples {
@@ -289,12 +293,42 @@ struct ResourceSample {
     gpu: GpuSample,
 }
 
+#[derive(Clone, Copy)]
+struct ProcessCpu {
+    pid: Pid,
+    start_time: u64,
+    generation: Option<u64>,
+    measured_at: Instant,
+    total_ms: u64,
+    usage: Option<f32>,
+}
+
+impl ProcessCpu {
+    fn with_previous(mut self, previous: Self, cores: usize) -> Self {
+        if self.start_time != previous.start_time
+            || self.generation != previous.generation
+            || self.total_ms < previous.total_ms
+        {
+            return self;
+        }
+        let elapsed = self
+            .measured_at
+            .saturating_duration_since(previous.measured_at);
+        if elapsed < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL || elapsed.is_zero() {
+            return previous;
+        }
+        let cpu_seconds = (self.total_ms - previous.total_ms) as f64 / 1000.;
+        let usage = (100. * cpu_seconds / elapsed.as_secs_f64()) as f32;
+        self.usage = cpu_percent(true, Some(usage), cores);
+        self
+    }
+}
+
 struct ResourceSampler {
     host: Option<System>,
-    children: Option<System>,
-    tracked_children: Vec<Pid>,
-    gpu: gpu::GpuSampler,
-    baseline: Option<Instant>,
+    host_baseline: Option<Instant>,
+    host_cpu: Option<f32>,
+    process_cpu: [Option<ProcessCpu>; 3],
     #[cfg(test)]
     lifetime: std::sync::Arc<()>,
 }
@@ -303,10 +337,9 @@ impl ResourceSampler {
     fn new() -> Self {
         Self {
             host: Self::system(),
-            children: None,
-            tracked_children: Vec::new(),
-            gpu: gpu::GpuSampler::default(),
-            baseline: None,
+            host_baseline: None,
+            host_cpu: None,
+            process_cpu: [None; 3],
             #[cfg(test)]
             lifetime: std::sync::Arc::default(),
         }
@@ -323,77 +356,45 @@ impl ResourceSampler {
     }
 
     fn sample(&mut self, query: ProcessQuery, now: Instant) -> ResourceSample {
-        let mut result = ResourceSample {
-            gpu: self.gpu.sample(),
-            ..Default::default()
-        };
-        let Some(host) = &mut self.host else {
-            return result;
-        };
-        let ready = self.baseline.is_some_and(|last| {
-            now.saturating_duration_since(last) >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL
-        });
-        host.refresh_memory();
-        let total = host.total_memory();
-        result.memory = (total > 0).then(|| (host.used_memory(), total));
-        if ready || self.baseline.is_none() {
-            host.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage());
-            self.baseline = Some(now);
-        }
-        let cores = host.cpus().len();
-        result.cpu = cpu_percent(ready && cores > 0, Some(host.global_cpu_usage()), 1);
+        let mut result = ResourceSample::default();
         let app = Pid::from_u32(std::process::id());
-        Self::refresh_processes(host, &[app], query, ready, cores, &mut result.processes);
-        self.sample_children(query, ready, cores, &mut result.processes);
-        result
-    }
-
-    fn sample_children(
-        &mut self,
-        query: ProcessQuery,
-        ready: bool,
-        cores: usize,
-        processes: &mut Vec<Process>,
-    ) {
-        let mut pids = Vec::with_capacity(2);
+        let mut pids = [app; 3];
+        let mut len = 1;
         for pid in [query.service, query.harness]
             .into_iter()
             .flatten()
-            .filter(|&pid| pid != std::process::id())
             .map(Pid::from_u32)
         {
-            if !pids.contains(&pid) {
-                pids.push(pid);
+            if !pids[..len].contains(&pid) {
+                pids[len] = pid;
+                len += 1;
             }
         }
-        // Partial sysinfo refreshes cannot evict an unrequested live PID.
-        // Replace only the child cache so host and app counters keep their baseline.
-        if pids.is_empty() {
-            self.children = None;
-        } else if self.tracked_children.is_empty()
-            || self.tracked_children.iter().any(|pid| !pids.contains(pid))
-        {
-            self.children = Self::system();
-        }
-        if let Some(cache) = &mut self.children {
-            Self::refresh_processes(cache, &pids, query, ready, cores, processes);
-        }
-        self.tracked_children = pids;
-    }
+        let pids = &pids[..len];
 
-    fn refresh_processes(
-        cache: &mut System,
-        pids: &[Pid],
-        query: ProcessQuery,
-        ready: bool,
-        cores: usize,
-        processes: &mut Vec<Process>,
-    ) {
-        let previous = pids
-            .iter()
-            .map(|&pid| cache.process(pid).map(sysinfo::Process::start_time))
-            .collect::<Vec<_>>();
-        cache.refresh_processes_specifics(
+        // Scoped sysinfo refreshes only evict dead PIDs in the requested set.
+        // Release the old process handles before rebuilding on membership removals.
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.processes().keys().any(|pid| !pids.contains(pid)))
+        {
+            drop(self.host.take());
+            self.host = Self::system();
+            self.host_baseline = None;
+        }
+        let Some(host) = &mut self.host else {
+            self.process_cpu = [None; 3];
+            return result;
+        };
+        let ready = self.host_baseline.is_some_and(|last| {
+            now.saturating_duration_since(last) >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL
+        });
+        host.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let total = host.total_memory();
+        result.memory = (total > 0).then(|| (host.used_memory(), total));
+        // Read process counters close to now, before cold host CPU setup can delay them.
+        host.refresh_processes_specifics(
             ProcessesToUpdate::Some(pids),
             true,
             ProcessRefreshKind::nothing()
@@ -401,30 +402,54 @@ impl ResourceSampler {
                 .with_memory()
                 .with_cpu(),
         );
-        processes.extend(pids.iter().zip(previous).filter_map(|(&pid, previous)| {
-            let p = cache.process(pid)?;
-            if matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie) {
-                return None;
+        if ready || self.host_baseline.is_none() {
+            host.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage());
+            self.host_baseline = Some(now);
+            if ready {
+                self.host_cpu =
+                    cpu_percent(!host.cpus().is_empty(), Some(host.global_cpu_usage()), 1);
             }
-            let pid = pid.as_u32();
-            let kind = if pid == std::process::id() {
+        }
+        result.cpu = self.host_cpu;
+        let cores = host.cpus().len();
+        let previous = std::mem::take(&mut self.process_cpu);
+        for (slot, &pid) in self.process_cpu.iter_mut().zip(pids) {
+            let Some(process) = host.process(pid).filter(|p| {
+                p.start_time() != 0
+                    && !matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie)
+            }) else {
+                continue;
+            };
+            let kind = if pid == app {
                 ProcessKind::App
-            } else if Some(pid) == query.service {
+            } else if Some(pid.as_u32()) == query.service {
                 ProcessKind::Tinymist
             } else {
                 ProcessKind::Assistant
             };
-            Some(Process {
-                kind,
+            // Windows supplies cumulative CPU time even on the first refresh,
+            // before its own CPU percentage has a valid baseline.
+            let mut cpu = ProcessCpu {
                 pid,
-                rss: p.memory(),
-                cpu: cpu_percent(
-                    ready && previous == Some(p.start_time()),
-                    Some(p.cpu_usage()),
-                    cores,
-                ),
-            })
-        }));
+                start_time: process.start_time(),
+                generation: (pid != app && Some(pid.as_u32()) == query.harness)
+                    .then_some(query.generation),
+                measured_at: now,
+                total_ms: process.accumulated_cpu_time(),
+                usage: None,
+            };
+            if let Some(previous) = previous.iter().flatten().find(|p| p.pid == pid) {
+                cpu = cpu.with_previous(*previous, cores);
+            }
+            *slot = Some(cpu);
+            result.processes.push(Process {
+                kind,
+                pid: pid.as_u32(),
+                rss: process.memory(),
+                cpu: cpu.usage,
+            });
+        }
+        result
     }
 }
 
@@ -454,7 +479,12 @@ fn app_total(weights: [u64; 4]) -> u64 {
 
 fn resource_colors(theme: Theme) -> [u32; 4] {
     let palette = theme.mode().surfaces();
-    [palette.blue, palette.teal, palette.violet, palette.neutral]
+    [
+        palette.blue,
+        palette.teal,
+        palette.violet,
+        theme.ui().text_muted,
+    ]
 }
 
 fn segments(data: [u64; 4], capacity: u64, width: u32, app_groups: usize) -> [u32; 4] {
@@ -539,12 +569,23 @@ pub(super) struct PerfHudView {
     owner: WeakEntity<Workbench>,
     details: HudDetails,
     _poll: Task<()>,
+    gpu_poll: Option<Task<()>>,
+    _owner_observer: Option<gpui::Subscription>,
     #[cfg(test)]
     sampler_lifetime: Option<std::sync::Weak<()>>,
 }
 
 impl PerfHudView {
     pub(super) fn new(owner: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
+        let owner_observer = owner
+            .upgrade()
+            .map(|shell| cx.observe(&shell, |hud, _, cx| hud.sync_gpu(cx)));
+        #[cfg(all(test, feature = "desktop", debug_assertions))]
+        let probe = cx
+            .try_global::<poll_tests::Probe>()
+            .and_then(|p| p.host.clone());
+        #[cfg(all(test, feature = "desktop", debug_assertions))]
+        let clock = cx.background_executor().clone();
         // The worker owns native counters until the foreground poll drops
         // its channel endpoints, including when a sample is in flight.
         let (requests, pending) = async_channel::bounded::<Option<ProcessQuery>>(1);
@@ -557,7 +598,15 @@ impl PerfHudView {
                 }
                 let sample = if let Some(query) = request {
                     let sampler = sampler.get_or_insert_with(ResourceSampler::new);
-                    sampler.sample(query, Instant::now())
+                    let now = Instant::now();
+                    #[cfg(all(test, feature = "desktop", debug_assertions))]
+                    let now = if probe.is_some() { clock.now() } else { now };
+                    let sample = sampler.sample(query, now);
+                    #[cfg(all(test, feature = "desktop", debug_assertions))]
+                    if let Some(probe) = &probe {
+                        probe.pause(query).await;
+                    }
+                    sample
                 } else {
                     sampler = None;
                     ResourceSample::default()
@@ -578,6 +627,7 @@ impl PerfHudView {
 
         let shell = owner.clone();
         let poll = cx.spawn(async move |view, cx| {
+            let clock = cx.background_executor().clone();
             while let Ok(request) = shell.read_with(cx, |s, _| {
                 if s.overlay.hud {
                     ProcessQuery::capture(s)
@@ -585,49 +635,114 @@ impl PerfHudView {
                     None
                 }
             }) {
+                if view.update(cx, |hud, cx| hud.sync_gpu(cx)).is_err() {
+                    break;
+                }
+                let dispatched = clock.now();
                 if requests.send(request).await.is_err() {
                     break;
                 }
                 let Ok(sample) = samples.recv().await else {
                     break;
                 };
-                if view
-                    .update(cx, |hud, cx| {
-                        #[cfg(test)]
-                        {
-                            hud.sampler_lifetime = sample.lifetime;
-                        }
-                        hud.refresh(request, sample.resources, cx)
-                    })
-                    .is_err()
-                {
+                let Ok(retry) = view.update(cx, |hud, cx| {
+                    #[cfg(test)]
+                    {
+                        hud.sampler_lifetime = sample.lifetime;
+                    }
+                    hud.refresh(request, sample.resources, cx)
+                }) else {
                     break;
+                };
+                if !retry {
+                    clock
+                        .timer(REFRESH.saturating_sub(clock.now().duration_since(dispatched)))
+                        .await;
                 }
-                cx.background_executor().timer(REFRESH).await;
             }
         });
         Self {
             owner,
             details: HudDetails::default(),
             _poll: poll,
+            gpu_poll: None,
+            _owner_observer: owner_observer,
             #[cfg(test)]
             sampler_lifetime: None,
+        }
+    }
+
+    fn sync_gpu(&mut self, cx: &mut Context<Self>) {
+        let owner = self.owner.upgrade();
+        let active = owner
+            .as_ref()
+            .map(|owner| owner.read(cx))
+            .filter(|s| cfg!(any(windows, test)) && Self::gpu_enabled(s));
+        match active {
+            Some(s) if self.gpu_poll.is_none() => {
+                let slot = s
+                    .activity
+                    .frames
+                    .read(cx)
+                    .gpu_slot
+                    .get_or_init(Default::default);
+                self.gpu_poll = Some(gpu::poll(slot.clone(), cx));
+            }
+            None if self.gpu_poll.take().is_some() => {
+                self.details.resources.gpu = GpuSample::default();
+            }
+            _ => {}
+        }
+    }
+
+    fn gpu_enabled(s: &Workbench) -> bool {
+        s.overlay.hud && s.settings.hud_details
+    }
+
+    fn refresh_gpu(&mut self, sample: GpuSample, cx: &mut Context<Self>) {
+        if !self
+            .owner
+            .upgrade()
+            .is_some_and(|owner| Self::gpu_enabled(owner.read(cx)))
+        {
+            return;
+        }
+        if self.details.resources.gpu != sample {
+            self.details.resources.gpu = sample;
+            cx.notify();
         }
     }
 
     fn refresh(
         &mut self,
         request: Option<ProcessQuery>,
-        sample: ResourceSample,
+        mut sample: ResourceSample,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(owner) = self.owner.upgrade() else {
-            return;
+            return false;
         };
         let s = owner.read(cx);
-        if !s.overlay.hud || ProcessQuery::capture(s) != request {
-            return;
+        if !s.overlay.hud {
+            return request.is_some();
         }
+        let current = ProcessQuery::capture(s);
+        match (request, current) {
+            (Some(request), Some(current)) if request != current => {
+                sample.processes.retain(|process| match process.kind {
+                    ProcessKind::App => true,
+                    ProcessKind::Tinymist => current.service == Some(process.pid),
+                    ProcessKind::Assistant => {
+                        current.harness == Some(process.pid)
+                            && current.service != Some(process.pid)
+                            && current.generation == request.generation
+                    }
+                });
+            }
+            (_, None) => sample = ResourceSample::default(),
+            _ => {}
+        }
+        sample.gpu = self.details.resources.gpu;
         let changed = self
             .details
             .refresh(Instant::now(), s.activity.frames.read(cx), |p99| {
@@ -638,8 +753,12 @@ impl PerfHudView {
         if changed {
             cx.notify();
         }
+        current != request
     }
 }
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+mod poll_tests;
 
 impl Render for PerfHudView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -880,7 +999,7 @@ impl Workbench {
                                     .h(px(6.))
                                     .w(px(size as f32))
                                     .flex_shrink_0()
-                                    .bg(rgb(colors[i]).opacity(if i == 3 { 0.45 } else { 1. }))
+                                    .bg(rgb(colors[i]))
                             },
                         )),
                 )
@@ -1151,6 +1270,135 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    #[test]
+    fn painted_resource_segments_contrast_with_popup_and_track() {
+        use super::{GpuSample, Process, ProcessKind, ResourceSample};
+        use crate::shell::{
+            Workbench,
+            settings::Settings,
+            surface::floating_card,
+            tests::{Temp, contrast, welcome_window},
+        };
+        use gpui::{
+            Bounds, Context, Entity, Render, Rgba, VisualTestContext, Window, prelude::*, px, rgb,
+            size,
+        };
+        use typeditor_theme::contracts::ThemeProvider;
+
+        struct Monitor {
+            shell: Entity<Workbench>,
+            sample: ResourceSample,
+        }
+
+        impl Render for Monitor {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell = self.shell.read(cx);
+                floating_card(shell.theme)
+                    .debug_selector(|| "resource-test-popup".into())
+                    .size_full()
+                    .child(shell.resource_monitor(360., &self.sample, &"monospace".into()))
+            }
+        }
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let temp = Temp::new();
+            let mut settings = Settings::load_from(temp.0.join("settings.json"));
+            settings.light = mode == ThemeMode::Light;
+            let viewport = size(px(400.), px(240.));
+            let (mut app, _welcome, shell) = welcome_window(settings, viewport);
+            let sample = ResourceSample {
+                processes: [
+                    ProcessKind::App,
+                    ProcessKind::Tinymist,
+                    ProcessKind::Assistant,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| Process {
+                    kind,
+                    pid: i as u32 + 1,
+                    rss: 10,
+                    cpu: Some(10.),
+                })
+                .collect(),
+                memory: Some((70, 100)),
+                cpu: Some(70.),
+                gpu: GpuSample {
+                    usage: Some(40.),
+                    dedicated: Some((20, 60, 100)),
+                },
+            };
+            let window = app.open_window(viewport, |_, _| Monitor { shell, sample });
+            let mut visual = VisualTestContext::from_window(*window, &app);
+            visual.run_until_parked();
+
+            let quads = visual.update(|window, _| window.painted_quads());
+            let mut paint = |selector| {
+                let bounds = visual.debug_bounds(selector).expect(selector);
+                let bounds = visual.update(|window, _| {
+                    let scale = window.scale_factor();
+                    Bounds::from_corners(
+                        window.pixel_snap_point(bounds.origin).scale(scale),
+                        window.pixel_snap_point(bounds.bottom_right()).scale(scale),
+                    )
+                });
+                quads
+                    .iter()
+                    .find_map(|q| {
+                        (q.bounds == bounds)
+                            .then(|| q.background.as_solid())
+                            .flatten()
+                            .filter(|color| color.a > 0.)
+                    })
+                    .expect(selector)
+            };
+            let theme = Theme::new(mode);
+            let popup = paint("resource-test-popup");
+            assert_eq!(popup, rgb(theme.popup_bg()).into());
+            for (bar, selectors) in [
+                (
+                    "resource-bar",
+                    &[
+                        "resource-segment-0",
+                        "resource-segment-1",
+                        "resource-segment-2",
+                        "resource-segment-3",
+                    ][..],
+                ),
+                (
+                    "cpu-bar",
+                    &[
+                        "cpu-bar-segment-0",
+                        "cpu-bar-segment-1",
+                        "cpu-bar-segment-2",
+                        "cpu-bar-segment-3",
+                    ][..],
+                ),
+                ("gpu-bar", &["gpu-bar-segment-0"][..]),
+                (
+                    "vram-bar",
+                    &["vram-bar-segment-0", "vram-bar-segment-3"][..],
+                ),
+            ] {
+                let track = paint(bar);
+                assert_eq!(track, rgb(theme.ui().border_subtle).into());
+                let pack = |rgba: Rgba| u32::from(rgba) >> 8;
+                for &selector in selectors {
+                    let ink = paint(selector);
+                    let visible = pack(Rgba::from(track).blend(ink.into()));
+                    let popup_ratio = contrast(visible, pack(popup.into()));
+                    let track_ratio = contrast(visible, pack(track.into()));
+                    assert!(
+                        popup_ratio >= 4.5 && track_ratio >= 4.5,
+                        "{mode:?} {selector} #{visible:06X}: {popup_ratio:.2} on popup, {track_ratio:.2} on track"
+                    );
+                }
+            }
+            app.quit();
+        }
+    }
+
     #[test]
     fn cpu_waits_for_a_baseline_and_uses_whole_machine_capacity() {
         assert_eq!(cpu_percent(false, Some(24.), 8), None);
@@ -1295,89 +1543,201 @@ fn process_sampling_requires_a_running_child() -> std::io::Result<()> {
         return Ok(());
     }
     let executable = std::env::current_exe()?;
-    let mut child = Command::new(&executable)
-        .args([
-            "--exact",
-            "shell::perf_hud::process_sampling_requires_a_running_child",
-        ])
-        .env(PEER, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
+    let spawn = || {
+        Command::new(&executable)
+            .args([
+                "--exact",
+                "shell::perf_hud::process_sampling_requires_a_running_child",
+            ])
+            .env(PEER, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+    };
+    let mut child = spawn()?;
+    let mut service = spawn()?;
+    let app = std::process::id();
     let mut query = ProcessQuery {
-        service: None,
-        harness: Some(child.id()),
+        service: Some(app),
+        harness: None,
         generation: 0,
     };
-    let mut sampler = ResourceSampler::new();
-    let live = sampler.sample(query, Instant::now()).processes;
-    let repeated = sampler.sample(query, Instant::now()).processes;
-    query.service = Some(child.id());
-    let service = sampler.sample(query, Instant::now()).processes;
-    query.service = None;
-    query.harness = None;
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    let removed = sampler.sample(query, Instant::now());
-    assert!(sampler.children.is_none());
-    assert_eq!(removed.processes.len(), 1);
-    assert!(removed.processes[0].cpu.is_some());
-    assert!(removed.cpu.is_some());
-    query.harness = Some(child.id());
-    let readded = sampler.sample(query, Instant::now()).processes;
-    assert!(
-        readded
-            .iter()
-            .find(|p| p.pid == child.id())
-            .unwrap()
-            .cpu
-            .is_none()
-    );
-    assert!(child.wait()?.success());
-    let exited = sampler.sample(query, Instant::now()).processes;
-    let kinds = |processes: &[Process]| {
-        processes
-            .iter()
-            .filter(|p| p.pid == child.id())
-            .map(|p| p.kind)
-            .collect::<Vec<_>>()
+    let assert_pids = |sampler: &ResourceSampler, sample: &ResourceSample, expected: &[u32]| {
+        let actual: Vec<_> = sample.processes.iter().map(|p| p.pid).collect();
+        assert_eq!(actual, expected);
+        let cache = sampler.host.as_ref().expect("system").processes();
+        assert_eq!(cache.len(), expected.len());
+        assert!(
+            expected
+                .iter()
+                .all(|pid| cache.contains_key(&Pid::from_u32(*pid)))
+        );
+        assert_eq!(sampler.process_cpu.iter().flatten().count(), expected.len());
     };
-    assert!(live.iter().all(|p| p.cpu.is_none()));
-    assert_eq!(kinds(&live), [ProcessKind::Assistant]);
-    assert_eq!(kinds(&repeated), [ProcessKind::Assistant]);
-    assert_eq!(kinds(&service), [ProcessKind::Tinymist]);
-    assert!(kinds(&exited).is_empty());
-    assert_eq!(exited[0].pid, std::process::id());
-    assert!(exited[0].rss > 0);
+    let child_cpu = |sample: &ResourceSample, pid| {
+        sample
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .expect("known process")
+            .cpu
+    };
+    let mut sampler = ResourceSampler::new();
+    let interval = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
+    let start = Instant::now();
+    let cold = sampler.sample(query, start);
+    assert_pids(&sampler, &cold, &[app]);
+    assert_eq!(cold.processes[0].kind, ProcessKind::App);
+    assert_eq!(child_cpu(&cold, app), None);
+
+    query.harness = Some(child.id());
+    let first_at = start + interval;
+    let first = sampler.sample(query, first_at);
+    assert_pids(&sampler, &first, &[app, child.id()]);
+    assert_eq!(first.processes[1].kind, ProcessKind::Assistant);
+    assert_eq!(child_cpu(&first, child.id()), None);
+    assert!(child_cpu(&first, app).is_some());
+
+    query.service = Some(child.id());
+    let duplicate = sampler.sample(query, first_at);
+    assert_pids(&sampler, &duplicate, &[app, child.id()]);
+    assert_eq!(duplicate.processes[1].kind, ProcessKind::Tinymist);
+    assert_eq!(duplicate.cpu, first.cpu);
+    assert_eq!(child_cpu(&duplicate, app), child_cpu(&first, app));
+
+    query.service = Some(service.id());
+    let staggered_at = first_at + interval / 2;
+    let staggered = sampler.sample(query, staggered_at);
+    assert_pids(&sampler, &staggered, &[app, service.id(), child.id()]);
+    assert_eq!(sampler.host_baseline, Some(first_at));
+    assert_eq!(child_cpu(&staggered, service.id()), None);
+    assert_eq!(child_cpu(&staggered, child.id()), None);
+
+    let warmed = sampler.sample(query, first_at + interval);
+    assert!(child_cpu(&warmed, child.id()).is_some());
+    assert_eq!(child_cpu(&warmed, service.id()), None);
+    let warmed_at = staggered_at + interval;
+    let warmed = sampler.sample(query, warmed_at);
+    assert!(child_cpu(&warmed, service.id()).is_some());
+    query.generation += 1;
+    let regenerated = sampler.sample(query, warmed_at);
+    assert_eq!(child_cpu(&regenerated, child.id()), None);
+    assert_eq!(
+        child_cpu(&regenerated, service.id()),
+        child_cpu(&warmed, service.id())
+    );
+
+    query.harness = None;
+    let removed = sampler.sample(query, warmed_at);
+    assert_pids(&sampler, &removed, &[app, service.id()]);
+    assert_eq!(sampler.host_baseline, Some(warmed_at));
+    assert_eq!(removed.cpu, warmed.cpu);
+    assert_eq!(child_cpu(&removed, app), child_cpu(&warmed, app));
+    assert_eq!(
+        child_cpu(&removed, service.id()),
+        child_cpu(&warmed, service.id())
+    );
+
+    for _ in 0..4 {
+        query.harness = Some(child.id());
+        let readded = sampler.sample(query, warmed_at);
+        assert_pids(&sampler, &readded, &[app, service.id(), child.id()]);
+        assert_eq!(child_cpu(&readded, child.id()), None);
+        query.harness = None;
+        let removed = sampler.sample(query, warmed_at);
+        assert_pids(&sampler, &removed, &[app, service.id()]);
+    }
+    query.harness = Some(child.id());
+    let readded = sampler.sample(query, warmed_at);
+    assert_eq!(child_cpu(&readded, child.id()), None);
+    let readded_at = warmed_at + interval;
+    let readded = sampler.sample(query, readded_at);
+    assert!(child_cpu(&readded, child.id()).is_some());
+    assert!(child.wait()?.success());
+    let exited = sampler.sample(query, readded_at);
+    assert_pids(&sampler, &exited, &[app, service.id()]);
+    assert!(service.wait()?.success());
+    let exited = sampler.sample(query, readded_at);
+    assert_pids(&sampler, &exited, &[app]);
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn process_cpu_restarts_on_start_time_change_or_counter_regression() {
+    let previous = ProcessCpu {
+        pid: Pid::from_u32(std::process::id()),
+        start_time: 1,
+        generation: None,
+        measured_at: Instant::now(),
+        total_ms: 200,
+        usage: Some(10.),
+    };
+    let measured_at = previous.measured_at + sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
+    let fresh = ProcessCpu {
+        start_time: previous.start_time + 1,
+        measured_at,
+        total_ms: previous.total_ms + 10,
+        usage: None,
+        ..previous
+    };
+    assert_eq!(fresh.with_previous(previous, 1).usage, None);
+    let regressed = ProcessCpu {
+        total_ms: previous.total_ms - 1,
+        start_time: previous.start_time,
+        ..fresh
+    };
+    assert_eq!(regressed.with_previous(previous, 1).usage, None);
+}
+
+#[cfg(test)]
 #[::core::prelude::v1::test]
 fn live_hud_host_resource_probe() {
+    let opened = Instant::now();
     let mut sampler = ResourceSampler::new();
     let query = ProcessQuery {
         service: None,
         harness: None,
         generation: 0,
     };
-    let first = sampler.sample(query, Instant::now());
+    let started = Instant::now();
+    let warmup = REFRESH.max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let (first, first_ready) = std::thread::scope(|scope| {
+        // Generate app CPU work even while Windows initializes its counters.
+        let _busy_core = scope.spawn(|| {
+            while started.elapsed() < warmup {
+                std::hint::spin_loop();
+            }
+        });
+        let first = sampler.sample(query, started);
+        (first, opened.elapsed())
+    });
     assert_eq!(first.cpu, None);
-    assert_eq!(first.gpu.usage, None);
-    assert!(first.processes.iter().all(|p| p.cpu.is_none()));
+    assert_eq!(first.gpu, GpuSample::default());
+    let app = first.processes.first().expect("live app process");
+    assert_eq!(app.cpu, None);
+    assert_eq!(app.pid, std::process::id());
+    assert!(app.rss > 0);
+    let (used, total) = first.memory.expect("physical RAM counters on first sample");
+    assert!(used > 0 && used <= total);
+    eprintln!(
+        "HUD first sample ready after {first_ready:?}, PID {}, RSS {} B, host RAM {used}/{total} B",
+        app.pid, app.rss,
+    );
 
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     let sample = sampler.sample(query, Instant::now());
+    let cpu_ready = opened.elapsed();
     let (used, total) = sample.memory.expect("physical RAM counters");
     let app = sample.processes.first().expect("live app process");
     let cpu = sample.cpu.expect("host CPU counter after baseline");
     let app_cpu = app.cpu.expect("app CPU counter after baseline");
     assert!((0. ..=100.).contains(&cpu));
-    assert!((0. ..=100.).contains(&app_cpu));
+    assert!(app_cpu > 0. && app_cpu <= 100.);
     assert!(app.rss > 0 && used > 0 && used <= total);
-    assert!(sample.gpu.usage.is_none_or(|n| (0. ..=100.).contains(&n)));
+    assert_eq!(sample.gpu, GpuSample::default());
     eprintln!(
-        "HUD host CPU {cpu:.6}%, app CPU {app_cpu:.6}%, RAM app {} B, host used {used} B, capacity {total} B, GPU {:?}%, VRAM (app/used/total B) {:?}",
-        app.rss, sample.gpu.usage, sample.gpu.dedicated,
+        "HUD CPU sample ready after {cpu_ready:?}, host CPU {cpu:.6}%, app CPU {app_cpu:.6}%, RAM app {} B, host used {used} B, capacity {total} B",
+        app.rss,
     );
 }
 
@@ -1603,10 +1963,15 @@ fn hud_poll_notifies_only_the_popup_and_close_releases_it() {
 
     let _guard = super::tests::WORKFLOW.lock();
     let (_temp, app, mut v, shell) = super::tests::project_window("= Heading");
+    let (gpu, gpu_pause) = poll_tests::Gate::new();
     assert_eq!(UI_BUDGET_MS, 3.5);
     v.executor().advance_clock(Duration::from_secs(2));
     v.run_until_parked();
     v.update(|_, cx| {
+        cx.set_global(poll_tests::Probe {
+            host: None,
+            gpu: gpu_pause,
+        });
         shell.update(cx, |s, cx| {
             assert!(s.activity.hud.is_none());
             s.overlay.hud = true;
@@ -1614,7 +1979,12 @@ fn hud_poll_notifies_only_the_popup_and_close_releases_it() {
         })
     });
     v.run_until_parked();
+    gpu.started.try_recv().expect("GPU poll waiting");
     let notifications = Rc::new(Cell::new(0));
+    let sentinel = GpuSample {
+        usage: Some(-1.),
+        dedicated: None,
+    };
     let (weak, sampler, observers) = v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(!s.activity.pending);
@@ -1626,6 +1996,7 @@ fn hud_poll_notifies_only_the_popup_and_close_releases_it() {
         hud.update(cx, |view, _| {
             assert!(!view.details.resources.processes.is_empty());
             view.details.resources.processes.clear();
+            view.details.resources.gpu = sentinel;
         });
         let count = notifications.clone();
         (
@@ -1649,16 +2020,17 @@ fn hud_poll_notifies_only_the_popup_and_close_releases_it() {
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(!s.activity.pending);
-        assert!(
-            !weak
-                .upgrade()
-                .unwrap()
-                .read(cx)
-                .details
-                .resources
-                .processes
-                .is_empty()
-        );
+        let hud = weak.upgrade().unwrap();
+        assert!(!hud.read(cx).details.resources.processes.is_empty());
+        assert_eq!(hud.read(cx).details.resources.gpu, sentinel);
+    });
+    gpu.resume.try_send(()).unwrap();
+    v.run_until_parked();
+    assert_eq!(notifications.get(), 2);
+    v.update(|_, cx| {
+        let hud = weak.upgrade().unwrap();
+        assert_ne!(hud.read(cx).details.resources.gpu, sentinel);
+        assert!(!hud.read(cx).details.resources.processes.is_empty());
     });
     assert!(sampler.upgrade().is_some());
     drop(observers);
@@ -1691,6 +2063,7 @@ fn hud_poll_notifies_only_the_popup_and_close_releases_it() {
         reopened_sampler.upgrade().is_none(),
         "background sampler retained after HUD close"
     );
+    drop(gpu);
     v.executor().advance_clock(2 * REFRESH);
     v.run_until_parked();
     v.update(|_, cx| assert!(shell.read(cx).activity.hud.is_none()));

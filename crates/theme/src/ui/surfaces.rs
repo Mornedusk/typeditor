@@ -34,7 +34,10 @@ impl BadgeTone {
         let theme = Theme::new(mode);
         let surface = mode.surfaces();
         match self {
-            Self::Neutral => (surface.neutral, theme.ui().bg_elevated),
+            Self::Neutral => (
+                surface.neutral,
+                theme.pair(theme.ui().bg_elevated, theme.ui().bg_window),
+            ),
             Self::Accent => (theme.link(), theme.pair(0x27354D, 0xDEE9FC)),
             Self::Info => BannerTone::Info.colors(mode, host),
             Self::Success => (surface.emerald, theme.pair(0x243A30, 0xE0EFE6)),
@@ -49,6 +52,11 @@ impl BadgeTone {
             ),
             Self::Amber => (surface.amber, theme.pair(0x49391F, 0xFCE5B9)),
         }
+    }
+
+    fn border(self, mode: ThemeMode) -> Option<Rgb> {
+        (self == Self::Outlined || (self == Self::Neutral && mode == ThemeMode::Light))
+            .then(|| Theme::new(mode).ui().border_strong)
     }
 }
 
@@ -116,9 +124,10 @@ impl UiBadge {
             .rounded(px(BUTTON_RADIUS))
             .px(px(4.))
             .bg(rgb(fill))
-            .when(self.tone == BadgeTone::Outlined, |d| {
+            .when_some(self.tone.border(self.mode), |d, border| {
                 d.border_1()
-                    .border_color(rgb(Theme::new(self.mode).ui().border_strong))
+                    .border_color(rgb(border))
+                    .when(self.tone == BadgeTone::Neutral, |d| d.px(px(3.)))
             })
             .text_size(px(size))
             .line_height(px(16.))
@@ -317,6 +326,23 @@ mod tests {
                     assert_aa(tone, mode, host, ink, fill);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn light_neutral_badge_fill_separates_from_bibliography_cards() {
+        let mode = ThemeMode::Light;
+        let theme = Theme::new(mode);
+        let ui = theme.ui();
+        // Bibliography uses the sidebar fill at rest and the selected wash while lifted.
+        let border = BadgeTone::Neutral.border(mode).unwrap();
+        assert_eq!(border, ui.border_strong);
+        assert_eq!(BadgeTone::Neutral.border(ThemeMode::Dark), None);
+        for card in [ui.bg_sidebar, theme.selected_bg()] {
+            let (ink, fill) = BadgeTone::Neutral.colors(mode, card);
+            assert_eq!(fill, ui.bg_window);
+            assert_aa(BadgeTone::Neutral, mode, card, ink, fill);
+            assert!(contrast(border, card) > contrast(fill, card));
         }
     }
 

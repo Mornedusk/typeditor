@@ -1,8 +1,8 @@
 # Typeditor · Self-Organizing Swarm & Engineering Charter
 
-Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local Typst IDE built with **Rust + GPUI (`0.3.0`) + `gpui-component` (`1.2.0`) + Typst (`0.15.1`)**.
+Typeditor is a local Typst IDE for Windows, macOS, and Linux built with **Rust + GPUI (`0.3.0`) + gpui-component (`1.2.0`) + Typst (`0.15.1`)**.
 
-> **Charter Size Guard**: Keep `AGENTS.md` strictly **`<= 20,000` bytes** so zero lines truncate on cold start. Delete/tighten first—never accrete.
+> **Charter Size Guard**. Keep `AGENTS.md` at or below **20,000 bytes** to avoid cold-start truncation. Tighten or delete before adding.
 
 ---
 
@@ -10,13 +10,14 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
 
 ```text
 Tier 1 · 总架构院 (Chief Architect · Main Agent)
-  — Strictly 2 functions (NEVER bypass Tier 2 to micromanage Tier 3):
-    (1) Align granularity with Owner (intent, constraints, trade-offs, acceptance bar)
-    (2) Dispatch outcome/contract-level directives strictly to Tier 2 (goals, non-goals, paths, cross-crate contracts, end-to-end acceptance & failure modes — NEVER dictate private helper names or internal layouts)
+  — Two functions. Delegate through Tier 2.
+    (1) Align intent, constraints, trade-offs, and acceptance with Owner.
+    (2) Give Tier 2 goals, non-goals, paths, cross-crate contracts, end-to-end acceptance, and failure modes. Leave private helpers and layouts to the division.
  │
- ▼  Uniform Single-Path Dispatch (Zero "standard vs hard" ambiguity · 8–32 concurrent agents)
-Tier 2 · 部门经理层 (Division Managers · `GPT-6.3 Astra xhigh` · One isolated worktree per slice)
-  — Reads real code, writes signature/invariant-level work orders for Tier 3 (exact file/struct/fn signatures, state-machine invariants, negative boundary matrix & exact verification commands), enforces mandatory 8-Point Red-Team Review:
+ ▼  One dispatch path · 8–32 concurrent agents
+Tier 2 · 部门经理层 (Division Managers · one isolated worktree per slice)
+  — GPT-6.3 Astra high for routine/scoped slices. GPT-6.3 Astra xhigh for cross-crate architecture, deep refactors, and stubborn P1s.
+  — Read key interfaces and write Tier 3 work orders with exact files, struct/function signatures, state-machine invariants, negative boundary matrices, and verification commands.
     ├── 契约集成部 — Cargo.toml/lock, crates/*/src/{lib.rs,contracts/**}, build.rs, assets/icons/*, multi-worktree integration,全仓文档总编审与删改重写
     ├── 编译内核部 — crates/core/src/{vfs,compiler,lsp,search,outline.rs}, crates/export/src/engine, crates/bench
     ├── 编辑预览部 — crates/editor/src/view, crates/preview/src/{layout,canvas}
@@ -25,21 +26,21 @@ Tier 2 · 部门经理层 (Division Managers · `GPT-6.3 Astra xhigh` · One iso
     ├── 视觉设计院 — docs/design/05-design-system-tokens-and-motion.md, docs/design/06-workbench-shell-and-controls.md & live-screenshot veto
     └── 架构审计院 — strictly read-only architecture, deep performance/memory/VRAM profiling, code-vs-doc consistency & adversarial falsification veto
  │
- ▼  Delegated Implementation & Immediate Bounce-Back Loop (Author ≠ Reviewer)
+ ▼  Delegated implementation and bounce-back (Author ≠ Reviewer)
 Tier 3 · 编码执行层 (Coding Workers · `GPT-6.2 Sol` low/medium)
-  — Focused implementation & unit tests inside frozen structs/fn signatures assigned by Tier 2. Never self-approves.
+  — Implement and unit-test within the signatures frozen by Tier 2. Never self-approve.
 ```
 
 ### Cold-Start 6-Step Autonomous Loop
-1. **Align Granularity (Tier 1 ↔ Owner)**: Confirm intent, constraints, trade-offs, and acceptance bar concisely (skip round-trips if unambiguous).
-2. **Parallel Reconnaissance & Upstream Prior Art**: Spawn 2–4 read-only researchers in parallel to inspect real boundaries + upstream precedents (**Zed / VS Code / IntelliJ / SumatraPDF / Tinymist**) BEFORE writing directives or choosing thresholds.
-3. **Disjoint Slicing & Parallel Fan-Out (`8–32` 并发)**: Slice to disjoint module boundaries (`core/{vfs,compiler,lsp}`, `preview/{raster,scheduler}`, `editor/view`, `sidebar+ai`, `app/shell`) with minimal frozen contracts; launch ALL independent Tier-2 Managers in **ONE parallel batch** in isolated child worktrees (host/orchestrator-agnostic, NEVER serial 1-by-1). With `> 6` concurrent Rust test worktrees, pass `RUST_TEST_THREADS=4`.
-4. **Tier-2 → Tier-3 Delegation & 8-Point Red-Team Review**: Each Tier-2 Manager (`GPT-6.3 Astra xhigh`) locks file/struct/fn signatures, state-machine invariants, and negative boundary matrices for Tier-3 (`GPT-6.2 Sol`), enforces all 8 cuts (bouncing defects directly back to Tier-3), verifies locked gates, and reports commit SHA + structured **`Follow-up Defects`**.
-5. **Event-Driven DAG Continuation & Integration**: On every completion, spot-check immediately (bounce back shortcuts/leaks), branch dependent downstream slices directly off the finished upstream branch/commit without waiting for unrelated siblings, and spawn fixes for `Follow-up Defects`. Dispatch **契约集成部** early to merge onto `main`, wire cross-crate hooks, run all 7 locked gate groups, and build Release.
-6. **Tree-Reduce Parallel Dual-Gate Audits**: Reserve an idle desktop (~30 s), run `python scripts/capture_release_shots.py --project <entry.typ|dir> --out-dir <fresh-dir> --states main page thumbs_bottom settings --target-page <mid>` for both themes + `manifest.json`, then launch **视觉设计院 ∥ 架构审计院** in parallel. **Fast Re-Audit**: on fix rounds, run incremental verification (affected crates + targeted adversarial probes; defer Release rebuild & full gates until fixes converge); if commits after a verified Visual `PASS` have zero UI/theme/layout/assets/i18n diff, reuse that `PASS` with final HEAD & Release hash checks. Only after BOTH `PASS`, clean merged worktrees and report results. Interrupt Owner only for architectural forks, blockers, or external push/tag/release.
+1. **Align with Owner** on intent, constraints, trade-offs, and acceptance. Skip round-trips when clear.
+2. **Research in parallel**. Spawn 2–4 read-only agents to inspect code boundaries and precedents (Zed, VS Code, IntelliJ, SumatraPDF, Tinymist) before directives or thresholds.
+3. **Dispatch 8–32 agents**. Freeze minimal contracts across disjoint modules (`core/{vfs,compiler,lsp}`, `preview/{raster,scheduler}`, `editor/view`, `sidebar+ai`, `app/shell`). Launch all independent Tier 2 managers in one parallel batch of isolated child worktrees, regardless of host or orchestrator. Set `RUST_TEST_THREADS=4` above six concurrent Rust test worktrees.
+4. **Review implementation**. Tier 2 inspects `git diff` against all eight cuts and reviews gate evidence. Diagnose reasoning problems, decide merge or bounce, send defects directly back to Tier 3, and report commit SHA and structured **`Follow-up Defects`**.
+5. **Integrate on completion**. Spot-check each result and bounce shortcuts or leaks immediately. Branch dependent slices from completed upstream work without waiting for siblings. Dispatch follow-up fixes. Send **契约集成部** early to wire cross-crate hooks, merge onto `main`, run the full profile, and build Release.
+6. **Run both release audits**. Reserve an idle desktop (~30 s). Run `python scripts/capture_release_shots.py --project <entry.typ|dir> --out-dir <fresh-dir> --states main page thumbs_bottom settings --target-page <mid>` for both themes and `manifest.json`. Launch **视觉设计院 ∥ 架构审计院**. On fixes, verify affected crates and targeted probes, then rebuild Release and run full gates after convergence. Apply the visual PASS reuse rule in §3.6. Clean merged worktrees and report only after both pass. Interrupt Owner only for architectural forks, blockers, or external push/tag/release.
 
 ### Ironclad Swarm Rules
-- **3-Tier Chain & Anti-Laziness Lock**: Mandatory **Author ≠ Reviewer** on every task. **2-Round Takeover Breaker**: if Tier 3 fails compilation or 8-Point Review **twice** on the same sub-unit, Tier 2 takes over ONLY that sub-unit. Tier 2 is FORBIDDEN from coding directly without logging 2 genuine Tier-3 dispatch + bounce-back records.
+- **Author ≠ Reviewer** on every task. Except for the mechanical exemption in cut 8, Tier 2 MUST NOT code directly before logging two genuine Tier 3 dispatches and bounce-backs for compilation or review failures in the same sub-unit. After the second failure, Tier 2 must take over only that sub-unit and assign a separate reviewer.
 - **Tier-2 8-Point Red-Team Review Cuts**:
   1. *Delete-First & bloat*: reject legacy paths/fallbacks, unused helpers, silent `.ok()`/`let _ =` swallowing, needless `.clone()`, or shims.
   2. *Pseudo-abstractions & duplication*: single-caller empty wrappers or duplicated logic needing a shared primitive.
@@ -48,9 +49,9 @@ Tier 3 · 编码执行层 (Coding Workers · `GPT-6.2 Sol` low/medium)
   5. *Concurrency, cancellation & input freeze*: holding locks across I/O/heavy work, TOCTOU races, non-preemptible calls, orphan threads/processes, missing peer-rejection recovery, or partial UI freeze (must freeze pointer + keyboard + IME together).
   6. *Cross-platform traps*: hardcoded `/` or `\`, unnormalized macOS `/private/var` or Windows 8.3 paths, `ctrl-` without macOS `cmd-`.
   7. *Toy or weakened tests*: happy-path-only/fake stress tests, `sleep()` guesses, weakened assertions, or missing negative boundaries (saturation `N`/`N+1`, cross-session/thread switching, full-queue backpressure).
-  8. *Scope & gate violations*: unauthorized out-of-scope edits (**Mechanical Ripple Exemption**: when callers are untouched by any concurrent sibling slice, Tier 2 may directly apply pure mechanical field/signature/re-export updates and matching `docs/design/` path syncs and list them in the report without escalating), `#[allow(...)]`, unintended `Cargo.lock` diffs, broken downstream contracts.
-- **Active Sensing**: Every agent scans adjacent boundaries and reports `Follow-up Defects` (`file:line`, impact, root cause); systemic defects trigger repo-wide parallel audits.
-- **2-Strike Rewrite Breaker (二振熔断 · 先删后写)**: If any subsystem regresses or needs patching twice, stop local patching → research + profile → **DELETE obsolete code/knobs FIRST**, then clean-room rewrite so LOC shrinks.
+  8. *Scope & gates*. Reject unowned edits, `#[allow(...)]`, unintended `Cargo.lock` diffs, and broken downstream contracts. Tier 2 may make and report mechanical field/signature/re-export updates and matching `docs/design/` path syncs without escalation if no sibling slice touches those callers.
+- **Follow-up Defects**. Every agent checks adjacent boundaries and reports `file:line`, impact, and root cause. Audit systemic defects across the repo in parallel.
+- **2-Strike Rewrite Breaker (二振熔断 · 先删后写)**. After two regressions or patch rounds, stop patching. Research and profile, delete obsolete code and knobs first, then rewrite clean-room with fewer lines.
 - **Clean-Room IP Hygiene**: Absorb only public algorithms; delete reference scratch before coding; write 100% original Rust.
 
 ---
@@ -60,7 +61,8 @@ Tier 3 · 编码执行层 (Coding Workers · `GPT-6.2 Sol` low/medium)
 - **First-Principles Concept → Architecture → Code**: Cohesive tree hierarchy (`WindowFrame → ChromeStrips + WorkspacePaneGrid → Pane`, independent GPUI `Entity` panels with scoped `cx.notify()` and RAII `on_release`, single-source tokens, thin AI JSON-RPC passthrough).
 - **Dual-Gate Release Authority**: Zero releases ship without BOTH **架构审计院 `PASS`** AND **视觉设计院 multi-state Release live-screenshot `PASS`** (Dark & Light).
 - **Atomic Code + Doc Sync (Delete-First)**: Every division altering architecture/behavior MUST simultaneously delete stale text and update its owned `docs/design/01–06*.md` in the same branch; **契约集成部** owns global doc pruning/rewriting & dead-link gates; **架构审计院** vetoes code-vs-doc drift.
-- **Strict Ownership & Locked Gates**: Never edit outside owned paths; shared manifest/contract merges belong to **契约集成部** (scoped offline dependency edges allowed only with zero added/changed crate versions). Mandatory gates: `cargo test --locked`, `cargo clippy --locked -- -D warnings`, `cargo fmt --all -- --check` (zero `#[allow]`, `todo!()`, mocks, or `unwrap()` on user/file input).
+- **Ownership and locked gates**. Edit only owned paths. 契约集成部 owns shared manifest/contract merges. Scoped offline dependency edges require zero added or changed crate versions. Require `cargo test --locked`, `cargo clippy --locked -- -D warnings`, and `cargo fmt --all -- --check`. Zero `#[allow]`, `todo!()`, mocks, or `unwrap()` on user/file input.
+- **Mechanical verification**. Tier 2 MUST NOT loop over individual `cargo fmt`, `cargo clippy`, `cargo tree`, or `cargo test` invocations. Tier 3 (GPT-6.2 Sol) runs one `python scripts/verify_gates.py --profile slice --crates <crate,...>` per scoped verification or one `python scripts/verify_gates.py --profile full` for integration. The final gate requires the full profile. Tier 2 reviews structured Markdown and failure details. Optional flags are `--json target/gates.json --quiet-pass`. For runner changes, also run `python -m unittest discover -s scripts -p "test_*.py" -v` separately.
 - **Human-Readable Conventional Commits**: Concise Conventional Commits (`fix(editor,preview): ...`, `refactor(preview): ...`); never put internal sprint/wave labels in commits or public docs.
 
 ---
@@ -89,19 +91,19 @@ Tier 3 · 编码执行层 (Coding Workers · `GPT-6.2 Sol` low/medium)
    - **Acceptance**: Isolated local-peer subprocess tests (multi-turn same-PID reuse, cancel, switch rejection, PID telemetry, redaction) + zero GPUI.
 
 6. **视觉设计院 (Art Direction & Live-Screenshot Veto)**
-   - **Objective Beauty Standard**: Strictly **JetBrains New UI (CLion / PyCharm / IntelliJ IDEA)** desktop craft—crisp precision, high signal density, restrained desaturated chrome. Reject ANY iOS/mobile touch bloat, stranded pill toggles, divider-per-row sprawl, mixed action bars, clipped text, dead whitespace, or weak contrast.
+   - **Art direction**. Follow JetBrains New UI (CLion / PyCharm / IntelliJ IDEA) for precise, dense, desaturated desktop chrome. Reject mobile touch bloat, stranded pill toggles, row-by-row dividers, mixed action bars, clipping, dead whitespace, and weak contrast.
    - **Geometry & Design Laws**: `26–28px` desktop controls, `1px` hairlines, left-aligned square `R3` checkboxes (`[✓] Label`), JetBrains two-column property-sheet grids, `26px`-row search-filtered nav trees; **Concentric Micro-Radius** (Paper `2px` · Checkbox `3px` · Inputs/buttons/rows/badges `4px` · Code/cards/inner toolbar `5–6px` · Panels/popovers/menus/floating toolbars `8px` · Modals `10px` max; no `0px` harsh interactive edges, no `14–999px` pills); `PANE_PADDING_X = 8px` rail (`<= 0.5px` error); **Law of Similarity** (strictly ONE grammar per bar: ALL icon-only + hover `Tooltip` OR ALL icon+label, zero inline shortcuts); WCAG 2.1 AA (`>= 4.5:1` text/icons, `>= 3.2:1` focus core both sides, `>= 3.0:1` active grips/checkboxes/accents) in Dark & Light + true-color Dark Paper ([Design 05](docs/design/05-design-system-tokens-and-motion.md)); `120–160ms` ease-out settling to `0%` idle CPU.
-   - **Dual-Axis Tree-Reduce**. After Step 6 capture, parallel read-only reviewers (Dark ∥ Light + heavy paper) verify manifest HEAD, Release/Tinymist/PNG SHA-256 and unchanged pre/post status & tracked hashes. If later fix commits after a verified `PASS` touch zero UI/theme/layout/assets/i18n files, reuse that `PASS` after confirming zero UI diff and final Release hashes.
+   - **Dual-axis review**. After Step 6, parallel read-only reviewers (Dark ∥ Light + heavy paper) verify manifest HEAD, Release/Tinymist/PNG SHA-256, and unchanged pre/post status and tracked hashes. Reuse a verified `PASS` only with zero UI/theme/layout/assets/i18n diff and verified final HEAD and Release hashes.
      - Inspect live Release shots in both themes. Supplement missing states before approval. Cover all affected and sibling surfaces (workspace, TitleBar, Rail, StatusBar, Sidebar, Drawer, Settings hover/press/focus, AI Chat, floating toolbars, menus, mid-doc and true bottom with page numbers visible).
      - **Axis A (Art Direction)**: JetBrains New UI craft; on rejection output a concrete theory-backed redesign spec.
      - **Axis B (Geometry/Contrast/State)**. Exact WCAG math, `>= 4 px` focus clearance, `<= 0.5 px` alignment at 100%/125%/150% DPI, no overlaps/clipping/blanks/scrollbar collisions, theme parity. Reduce to one **`PASS / REJECT`**. Both axes must pass every batch.
 
 7. **架构审计院 (Read-Only · Deep Performance Profiling · Adversarial Falsification Veto)**
-   - **Scope**: First-principles architecture/cohesion audit, **deep performance & memory profiling** (CPU/240Hz frame P99, cold/warm raster ms, RSS/VRAM/child-PID attribution, lock contention, realistic 22p multi-PDF & 3,000p workloads — diagnosing exact `file:line` bottlenecks for owning divisions to optimize and vetoing regressions), **code-vs-doc consistency audit**, and adversarial falsification.
-   - **Tree-Reduce**. After Step 6 capture, launch three concurrent read-only nodes. Reduce all three into one **`PASS / REJECT`** with `file:line`, measurements and logs.
-     - **A · Integrity + all 7 gates**. Verify pre/post `git status --short`, Release and tracked SHA-256, `Cargo.lock`/`LICENSE` diff, zero child/temp orphans. Run offline metadata, locked workspace + isolated live tests, strict Clippy (`--all-targets --all-features` and headless `--no-default-features`), `cargo fmt --all -- --check`, GPUI-free `cargo tree -e normal,build`, unused `TextKey` and doc checks, clean tree.
-     - **B · End-to-end adversarial probes**. On initial audit, probe backend AND UI/app shell integration together in one parallel pass (TOCTOU/race orderings, cancellation/supersession, heavy multi-PDF & 3,000p latency, RAM, GPU and child-PID leaks) so layered defects never trigger serial re-audit loops. On fix re-audits, verify fixed targets incrementally before one final full locked gate pass. Remove all probes.
-     - **C · Code-vs-doc consistency**. Audit the diff against contracts, implementation and docs.
+   - **Scope**. Audit architecture, cohesion, and code-vs-doc consistency. Probe failure modes and profile performance and memory. Cite exact `file:line` bottlenecks for owners and veto regressions.
+   - **Parallel audit**. After Step 6 capture, launch three read-only branches in parallel. Reduce all findings to one **`PASS / REJECT`** with `file:line`, measurements, and logs.
+     - **A · GPT-6.2 Sol · Integrity and seven locked gates**. Run `python scripts/verify_gates.py --profile full --manifest <path> --check-protected <base_ref>`. Require offline metadata, locked workspace tests and isolated live tests, strict Clippy (`--all-targets --all-features` and headless `--no-default-features`), `cargo fmt --all -- --check`, GPUI-free `cargo tree -e normal,build`, unused `TextKey` checks, and doc checks. Inspect pre/post `git status --short` and tracked SHA-256, Release SHA-256, `Cargo.lock`/`LICENSE` diff, clean tree, and zero orphaned child processes or temp files.
+     - **B · GPT-6.3 Astra xhigh · Adversarial end-to-end probes and profiling**. Probe backend and UI/app shell together in one initial parallel pass. Cover TOCTOU and race orderings, cancellation and supersession, and realistic 22p multi-PDF and 3,000p workloads. Measure latency, CPU use and 240 Hz frame P99, cold/warm raster ms, RSS/VRAM/child-PID attribution, and lock contention. Check RAM, GPU, and child-PID leaks. On fixes, retest affected targets incrementally before the final full gate pass. Remove all probes.
+     - **C · GPT-6.3 Astra xhigh · Semantic code-vs-doc audit and final verdict**. Check the diff against contracts, implementation, and docs. Issue the verdict from A/B/C evidence and veto on any failed branch.
 
 ---
 

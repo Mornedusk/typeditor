@@ -22,7 +22,7 @@ struct EarlyFrame {
     id: Option<RpcId>,
     bytes: usize,
     terminal: bool,
-    approval: bool,
+    approval_turn: Option<Box<str>>,
 }
 
 #[derive(Default)]
@@ -43,7 +43,12 @@ impl EarlyFrames {
             Some(RpcId::Num(_)) => size_of::<i64>(),
             None => 0,
         };
-        let bytes = payload.len() + id_bytes;
+        let approval_turn = if id.is_some() && is_approval(method) {
+            params["turnId"].as_str()
+        } else {
+            None
+        };
+        let bytes = payload.len() + id_bytes + approval_turn.map_or(0, str::len);
         if bytes > MAX_FRAME_BYTES - self.bytes {
             return Err(overflow);
         }
@@ -53,7 +58,56 @@ impl EarlyFrames {
             id: id.cloned(),
             bytes,
             terminal: id.is_none() && is_terminal(method, params),
-            approval: id.is_some() && is_approval(method),
+            approval_turn: approval_turn.map(Into::into),
+        });
+        Ok(())
+    }
+
+    fn push_compaction(&mut self, method: &str, params: &Value) -> Result<()> {
+        let terminal = method == "thread/compacted" || is_terminal(method, params);
+        if !terminal && self.frames.len() == MAX_PENDING_REQUESTS {
+            return Ok(());
+        }
+        let payload = serde_json::to_vec(&(method, params)).map_err(|_| INVALID)?;
+        let bytes = payload.len();
+        if bytes > MAX_FRAME_BYTES
+            || (method == "turn/started"
+                && self
+                    .frames
+                    .last()
+                    .is_some_and(|frame| *frame.payload == payload[..]))
+        {
+            return Ok(());
+        }
+        if terminal
+            && bytes > MAX_FRAME_BYTES - self.bytes
+            && self
+                .frames
+                .iter()
+                .filter(|frame| frame.terminal)
+                .map(|frame| frame.bytes)
+                .sum::<usize>()
+                > MAX_FRAME_BYTES - bytes
+        {
+            return Ok(());
+        }
+        while self.frames.len() == MAX_PENDING_REQUESTS || bytes > MAX_FRAME_BYTES - self.bytes {
+            if !terminal {
+                return Ok(());
+            }
+            // Keep earlier evidence and terminal events in their original wire order.
+            let Some(index) = self.frames.iter().rposition(|frame| !frame.terminal) else {
+                return Ok(());
+            };
+            self.bytes -= self.frames.remove(index).bytes;
+        }
+        self.bytes += bytes;
+        self.frames.push(EarlyFrame {
+            payload: payload.into_boxed_slice(),
+            id: None,
+            bytes,
+            terminal,
+            approval_turn: None,
         });
         Ok(())
     }
@@ -71,9 +125,22 @@ impl EarlyFrames {
         Ok(())
     }
 
+    fn reject_approvals(&mut self, r: &Wire, turn_id: &str) -> Result<()> {
+        for frame in self
+            .frames
+            .extract_if(.., |frame| frame.approval_turn.as_deref() == Some(turn_id))
+        {
+            self.bytes -= frame.bytes;
+            if let Some(id) = frame.id {
+                r.reject(&id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn resolve(&mut self, id: &RpcId) {
         self.frames.retain(|frame| {
-            if frame.approval && frame.id.as_ref() == Some(id) {
+            if frame.approval_turn.is_some() && frame.id.as_ref() == Some(id) {
                 self.bytes -= frame.bytes;
                 false
             } else {
@@ -157,35 +224,64 @@ enum CodexTurn {
     Active {
         id: String,
         cancelling: bool,
-        binding: TurnBinding,
+    },
+    Compacting {
+        state: CompactionState,
+        cancelling: bool,
+        summary: super::CompactionSummary,
     },
 }
 
-#[derive(Clone, Copy)]
-enum TurnBinding {
-    Tentative,
-    Confirmed,
+enum CompactionState {
+    AwaitingAck(EarlyFrames),
+    UnboundAfterEmptyAck,
+    Bound(CompactionTarget),
+}
+
+struct CompactionTarget {
+    id: String,
+    provisional: bool,
+}
+
+fn compaction_item_update(method: &str, params: &Value) -> bool {
+    matches!(method, "item/started" | "item/completed")
+        && params["item"]["type"] == "contextCompaction"
+}
+
+fn notification_turn_id(params: &Value) -> Option<&str> {
+    params["turnId"].as_str().or(params["turn"]["id"].as_str())
 }
 
 impl CodexTurn {
-    fn steer_id(&self) -> Option<&str> {
+    fn target(&self) -> Option<(&str, bool)> {
         match self {
-            Self::Active {
-                id,
-                cancelling: false,
+            Self::Active { id, cancelling }
+            | Self::Compacting {
+                state: CompactionState::Bound(CompactionTarget { id, .. }),
+                cancelling,
                 ..
-            } => Some(id),
+            } => Some((id, *cancelling)),
             _ => None,
         }
     }
 
-    fn cancel(&mut self) -> bool {
+    fn steer_id(&self) -> Option<&str> {
+        self.target()
+            .and_then(|(id, cancelling)| (!cancelling).then_some(id))
+    }
+
+    fn cancelling(&mut self) -> Option<&mut bool> {
         match self {
-            Self::Starting { cancelling, .. } | Self::Active { cancelling, .. } => {
-                !std::mem::replace(cancelling, true)
-            }
-            Self::Idle => false,
+            Self::Starting { cancelling, .. }
+            | Self::Active { cancelling, .. }
+            | Self::Compacting { cancelling, .. } => Some(cancelling),
+            Self::Idle => None,
         }
+    }
+
+    fn cancel(&mut self) -> bool {
+        self.cancelling()
+            .is_some_and(|cancelling| !std::mem::replace(cancelling, true))
     }
 }
 
@@ -193,14 +289,6 @@ impl CodexTurn {
 struct FinishedTurns {
     ids: VecDeque<String>,
     bytes: usize,
-}
-
-#[derive(Default)]
-struct ManualCompaction {
-    summary: super::CompactionSummary,
-    acknowledged: bool,
-    // Ordinary early frames replay on a provisional start. Unmatched completions wait for proof.
-    early_completions: EarlyFrames,
 }
 
 impl FinishedTurns {
@@ -344,7 +432,6 @@ pub(super) struct Codex {
     file_changes: FileChanges,
     thinking: Thinking,
     compactions: HashMap<String, bool>,
-    manual_compaction: Option<ManualCompaction>,
 }
 
 impl Codex {
@@ -622,7 +709,7 @@ impl Codex {
         Ok(())
     }
     fn compact(&mut self, r: &mut Wire) -> Result<()> {
-        // Reserve an interrupt slot before a notification can bind this compaction.
+        // Leave room for an interrupt once the peer acknowledges the compaction.
         if r.pending_count() >= MAX_PENDING_REQUESTS - 1 {
             return r.ui.command_error(None, AiError::TooManyRequests);
         }
@@ -632,107 +719,137 @@ impl Codex {
             Pending::Compact,
         )?;
         self.turn_generation += 1;
-        self.turn = CodexTurn::Starting {
+        self.turn = CodexTurn::Compacting {
+            state: CompactionState::AwaitingAck(EarlyFrames::default()),
             cancelling: false,
-            early: EarlyFrames::default(),
+            summary: super::CompactionSummary::default(),
         };
-        self.manual_compaction = Some(ManualCompaction::default());
         r.ui.emit(Event::TurnStarted { turn_id: None })?;
         r.ui.emit(compaction(true, []))
     }
 
-    fn compact_started(
-        &mut self,
-        r: &mut Wire,
-        id: &str,
-        binding: TurnBinding,
-        terminal: bool,
-    ) -> Result<bool> {
-        if self.finished_turns.contains(id) {
-            return Ok(false);
-        }
-        let send_interrupt = match &mut self.turn {
-            CodexTurn::Starting { cancelling, early } => {
-                let (cancelling, early) = (*cancelling, std::mem::take(early));
-                self.turn = CodexTurn::Active {
-                    id: id.into(),
-                    cancelling,
-                    binding,
-                };
-                self.replay_early(r, early)?;
-                cancelling
-            }
-            CodexTurn::Active {
-                id: active,
-                cancelling,
-                binding: current @ TurnBinding::Tentative,
-            } if matches!(binding, TurnBinding::Confirmed) => {
-                *current = binding;
-                if active != id {
-                    self.finished_turns
-                        .remember(std::mem::replace(active, id.into()));
-                    r.discard_pending(|pending| matches!(pending, Pending::Interrupt(_)));
-                    *cancelling
-                } else {
-                    false
-                }
-            }
-            CodexTurn::Active { id: active, .. } if active == id => false,
-            _ => return Ok(false),
-        };
-        if !terminal {
-            if matches!(binding, TurnBinding::Confirmed) {
-                self.replay_compaction_completions(r)?;
-            }
-            if send_interrupt && self.turn_active() {
-                self.interrupt(r)?;
-            }
-        }
-        Ok(self.turn_active())
-    }
-
     fn compact_response(&mut self, r: &mut Wire, result: &Value) -> Result<()> {
+        let CodexTurn::Compacting { state, .. } = &mut self.turn else {
+            return Ok(());
+        };
+        let CompactionState::AwaitingAck(early) = state else {
+            return Ok(());
+        };
         let turn = result
             .get("turn")
             .filter(|turn| turn.is_object())
             .unwrap_or(result);
         let top_id = result["turnId"].as_str().filter(|id| !id.is_empty());
         let nested_id = turn["id"].as_str().filter(|id| !id.is_empty());
-        let terminal = terminal_turn(turn);
+        let id = nested_id.or(top_id);
         if matches!((top_id, nested_id), (Some(top), Some(nested)) if top != nested)
             || [result, turn]
                 .iter()
                 .any(|v| v["threadId"].as_str().is_some_and(|id| id != self.sid))
+            || id.is_some_and(|id| self.finished_turns.contains(id))
         {
-            return Ok(());
+            return self.response(r, Pending::Compact, None);
         }
-        if let Some(id) = nested_id.or(top_id)
-            && !self.compact_started(r, id, TurnBinding::Confirmed, terminal)?
-        {
-            return Ok(());
+
+        let early = std::mem::take(early);
+        *state = id.map_or(CompactionState::UnboundAfterEmptyAck, |id| {
+            CompactionState::Bound(CompactionTarget {
+                id: id.into(),
+                provisional: false,
+            })
+        });
+        for frame in early.frames {
+            if !self.turn_active() {
+                break;
+            }
+            let (method, params): (String, Value) =
+                serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
+            self.compaction_update(r, &method, &params, notification_turn_id(&params))?;
         }
-        if terminal && self.manual_compaction.is_some() {
+        if self.turn_active() && terminal_turn(turn) {
             self.compaction_summary(turn);
-            self.turn_completed(r, turn)?;
-        } else if let Some(compaction) = &mut self.manual_compaction {
-            compaction.acknowledged = true;
-            self.replay_compaction_completions(r)?;
+            return self.turn_completed(r, turn);
+        }
+        if self.turn.target().is_some_and(|(_, cancelling)| cancelling) {
+            self.interrupt(r)?;
         }
         Ok(())
     }
 
-    fn replay_compaction_completions(&mut self, r: &mut Wire) -> Result<()> {
-        if let Some(compaction) = &mut self.manual_compaction {
-            let early = std::mem::take(&mut compaction.early_completions);
-            self.replay_early(r, early)?;
+    // Reports a new running target. ACK replay defers its interrupt until the batch ends.
+    fn compaction_update(
+        &mut self,
+        r: &mut Wire,
+        method: &str,
+        params: &Value,
+        id: Option<&str>,
+    ) -> Result<bool> {
+        let CodexTurn::Compacting {
+            state, cancelling, ..
+        } = &mut self.turn
+        else {
+            return Ok(false);
+        };
+        let retry = method == "error" && !is_terminal(method, params);
+        if retry && (*cancelling || !matches!(state, CompactionState::Bound(_))) {
+            return Ok(false);
         }
-        Ok(())
+        let definitive = method == "thread/compacted" || compaction_item_update(method, params);
+        let mut bound = false;
+        if let Some(id) = id {
+            match state {
+                CompactionState::AwaitingAck(_) => return Ok(false),
+                CompactionState::UnboundAfterEmptyAck => {
+                    *state = CompactionState::Bound(CompactionTarget {
+                        id: id.into(),
+                        provisional: method == "turn/started",
+                    });
+                    bound = true;
+                }
+                CompactionState::Bound(target) if target.id == id => {
+                    if definitive {
+                        target.provisional = false;
+                    }
+                }
+                CompactionState::Bound(target) if target.provisional && definitive => {
+                    self.finished_turns
+                        .remember(std::mem::replace(&mut target.id, id.into()));
+                    target.provisional = false;
+                    r.discard_pending(|pending| matches!(pending, Pending::Interrupt(_)));
+                    bound = true;
+                }
+                CompactionState::Bound(_) => return Ok(false),
+            }
+        }
+        match method {
+            "item/completed" => self.compaction_summary(&params["item"]),
+            "thread/compacted" => {
+                self.compaction_summary(params);
+                self.close_compaction(r, true)?;
+                self.finish_turn(r);
+                r.ui.emit(Event::TurnCompleted {
+                    session_id: Some(self.sid.clone()),
+                })?;
+                return Ok(false);
+            }
+            "turn/completed" => {
+                self.compaction_summary(&params["turn"]);
+                self.turn_completed(r, &params["turn"])?;
+                return Ok(false);
+            }
+            "error" => {
+                self.turn_error(r, params)?;
+                return Ok(false);
+            }
+            _ => {}
+        }
+        Ok(bound)
     }
 
     fn close_compaction(&mut self, r: &mut Wire, success: bool) -> Result<()> {
-        if let Some(compaction) = self.manual_compaction.take() {
+        if let CodexTurn::Compacting { summary, .. } = &self.turn {
             r.ui.emit(if success {
-                compaction.summary.event(false)
+                summary.event(false)
             } else {
                 Event::CompactionInterrupted
             })?;
@@ -743,11 +860,11 @@ impl Codex {
     }
 
     fn compaction_summary(&mut self, value: &Value) {
-        if let Some(compaction) = &mut self.manual_compaction
+        if let CodexTurn::Compacting { summary, .. } = &mut self.turn
             && let Some(text) = value["summary"].as_str()
         {
-            compaction.summary = super::CompactionSummary::default();
-            compaction.summary.extend([text]);
+            *summary = super::CompactionSummary::default();
+            summary.extend([text]);
         }
     }
 
@@ -813,10 +930,10 @@ impl Codex {
         quotes: Vec<QuoteAnchor>,
         images: Vec<ImageAttachment>,
     ) -> Result<()> {
-        let Some(id) = self
-            .turn
-            .steer_id()
-            .filter(|_| self.manual_compaction.is_none())
+        let CodexTurn::Active {
+            id,
+            cancelling: false,
+        } = &self.turn
         else {
             return r.ui.emit(Event::SteerRejected(AiError::TurnNotActive));
         };
@@ -864,7 +981,6 @@ impl Codex {
         self.turn = CodexTurn::Active {
             id: id.clone(),
             cancelling,
-            binding: TurnBinding::Confirmed,
         };
         r.ui.emit(Event::TurnStarted { turn_id: Some(id) })?;
         if cancelling {
@@ -889,7 +1005,7 @@ impl Codex {
         Ok(())
     }
     fn interrupt(&self, r: &mut Wire) -> Result<()> {
-        if let CodexTurn::Active { id, .. } = &self.turn {
+        if let Some((id, _)) = self.turn.target() {
             r.call(
                 "turn/interrupt",
                 json!({"threadId":self.sid,"turnId":id}),
@@ -901,7 +1017,6 @@ impl Codex {
     fn reset_turn(&mut self) {
         self.auto_approve = false;
         self.compactions.clear();
-        self.manual_compaction = None;
         self.turn = CodexTurn::Idle;
         self.approvals.clear();
         self.questions.clear();
@@ -916,8 +1031,13 @@ impl Codex {
                 Pending::Steer(_) | Pending::Interrupt(_) | Pending::Compact
             )
         });
-        if let CodexTurn::Active { id, .. } = std::mem::take(&mut self.turn) {
-            self.finished_turns.remember(id);
+        match std::mem::take(&mut self.turn) {
+            CodexTurn::Active { id, .. }
+            | CodexTurn::Compacting {
+                state: CompactionState::Bound(CompactionTarget { id, .. }),
+                ..
+            } => self.finished_turns.remember(id),
+            _ => {}
         }
         self.reset_turn();
     }
@@ -929,7 +1049,7 @@ impl Codex {
             self.approvals.clear();
             self.questions.clear();
             None
-        } else if let CodexTurn::Active { cancelling, .. } = &mut self.turn {
+        } else if let Some(cancelling) = self.turn.cancelling() {
             *cancelling = false;
             Some(AiError::RequestFailed)
         } else {
@@ -938,13 +1058,7 @@ impl Codex {
     }
     fn interrupt_is_current(&self, generation: u64) -> bool {
         generation == self.turn_generation
-            && matches!(
-                self.turn,
-                CodexTurn::Active {
-                    cancelling: true,
-                    ..
-                }
-            )
+            && self.turn.target().is_some_and(|(_, cancelling)| cancelling)
     }
     fn approval(&mut self, r: &mut Wire, id: &RpcId, p: &Value, kind: ApprovalKind) -> Result<()> {
         if self.approvals.values().any(|pending| &pending.id == id) || self.approvals.len() >= 64 {
@@ -1384,7 +1498,7 @@ impl Client for Codex {
         let thread_id = p["threadId"].as_str();
         let top_id = p["turnId"].as_str();
         let nested_id = p["turn"]["id"].as_str();
-        let turn_id = top_id.or(nested_id);
+        let turn_id = notification_turn_id(p);
         let thread_matches = !self.sid.is_empty() && thread_id == Some(self.sid.as_str());
         if method == "thread/name/updated" && id.is_none() && thread_matches {
             return publish_title(r, p);
@@ -1392,7 +1506,7 @@ impl Client for Codex {
         let foreign = thread_id.is_some_and(|id| id != self.sid)
             || matches!((top_id, nested_id), (Some(top), Some(nested)) if top != nested);
         if foreign
-            || (self.manual_compaction.is_some()
+            || (matches!(self.turn, CodexTurn::Compacting { .. })
                 && turn_id.is_some_and(|id| self.finished_turns.contains(id)))
         {
             return id.map_or(Ok(()), |id| r.reject(id));
@@ -1402,71 +1516,59 @@ impl Client for Codex {
             && thread_matches
             && p["turnId"].is_null()
             && nested_id.is_none();
-        if let Some(compaction) = &mut self.manual_compaction
+        if let CodexTurn::Compacting { state, .. } = &mut self.turn
+            && id.is_none()
+            && (matches!(
+                method,
+                "turn/started" | "thread/compacted" | "turn/completed" | "error"
+            ) || compaction_item_update(method, p))
+        {
+            let valid_scope = match method {
+                "turn/started" | "turn/completed" => nested_id.is_some_and(|id| !id.is_empty()),
+                "thread/compacted" | "error" => {
+                    turn_id.is_some_and(|id| !id.is_empty())
+                        || (p["turnId"].is_null() && nested_id.is_none())
+                }
+                _ => {
+                    top_id.is_some_and(|id| !id.is_empty())
+                        || (p["turnId"].is_null() && p["turn"]["id"].is_null())
+                }
+            };
+            if !thread_matches
+                || !valid_scope
+                || p["turn"]["threadId"]
+                    .as_str()
+                    .is_some_and(|id| id != self.sid)
+            {
+                return Ok(());
+            }
+            if let CompactionState::AwaitingAck(early) = state {
+                return early.push_compaction(method, p);
+            }
+            if self.compaction_update(r, method, p, turn_id)?
+                && self.turn.target().is_some_and(|(_, cancelling)| cancelling)
+            {
+                self.interrupt(r)?;
+            }
+            return Ok(());
+        }
+        if method == "error"
             && id.is_none()
             && thread_matches
+            && is_terminal(method, p)
+            && let CodexTurn::Starting { early, .. } = &mut self.turn
+            && let Some(turn_id) = turn_id.filter(|id| !id.is_empty())
         {
-            let starting = matches!(self.turn, CodexTurn::Starting { .. });
-            match method {
-                "turn/started" => {
-                    if let Some(turn) = nested_id.filter(|id| !id.is_empty()) {
-                        self.compact_started(r, turn, TurnBinding::Tentative, false)?;
-                    }
-                    return Ok(());
-                }
-                "thread/compacted" => {
-                    let matching = if let Some(turn) = turn_id.filter(|id| !id.is_empty()) {
-                        self.compact_started(r, turn, TurnBinding::Confirmed, true)?
-                    } else {
-                        thread_compaction
-                    };
-                    if matching {
-                        self.compaction_summary(p);
-                        if starting || turn_id.is_some() {
-                            self.close_compaction(r, true)?;
-                            self.finish_turn(r);
-                            return r.ui.emit(Event::TurnCompleted {
-                                session_id: Some(self.sid.clone()),
-                            });
-                        }
-                    }
-                    return Ok(());
-                }
-                "turn/completed" if is_terminal(method, p) => {
-                    if starting {
-                        if !compaction.acknowledged {
-                            return compaction.early_completions.push(method, p, None);
-                        }
-                        if let Some(turn) = nested_id
-                            && self.compact_started(r, turn, TurnBinding::Confirmed, true)?
-                        {
-                            self.compaction_summary(&p["turn"]);
-                            return self.turn_completed(r, &p["turn"]);
-                        }
-                        return Ok(());
-                    }
-                    if !compaction.acknowledged
-                        && matches!(&self.turn, CodexTurn::Active {
-                            id, binding: TurnBinding::Tentative, ..
-                        } if Some(id.as_str()) != nested_id)
-                    {
-                        return compaction.early_completions.push(method, p, None);
-                    }
-                }
-                "item/started" | "item/completed" if p["item"]["type"] == "contextCompaction" => {
-                    if let Some(turn) = top_id.filter(|id| !id.is_empty())
-                        && self.compact_started(r, turn, TurnBinding::Confirmed, false)?
-                        && method == "item/completed"
-                    {
-                        self.compaction_summary(&p["item"]);
-                    }
-                    return Ok(());
-                }
-                "error" if starting && p["turnId"].is_null() && nested_id.is_none() => {
-                    return self.turn_error(r, p);
-                }
-                _ => {}
+            if self.finished_turns.contains(turn_id)
+                || p["turn"]["threadId"]
+                    .as_str()
+                    .is_some_and(|id| id != self.sid)
+            {
+                return Ok(());
             }
+            // A peer may wait for us to resolve these approvals before replying to turn/start.
+            early.reject_approvals(r, turn_id)?;
+            return early.push(method, p, None);
         }
         if method == "serverRequest/resolved" && id.is_none() && thread_matches && turn_id.is_none()
         {
@@ -1495,12 +1597,7 @@ impl Client for Codex {
                 if thread_compaction || turn_id.is_some_and(|id| !id.is_empty()) =>
             {
                 // Cancellation keeps only lifecycle events that can end the turn.
-                let defer = if self.manual_compaction.is_some() {
-                    thread_matches
-                        && id.is_none()
-                        && method == "error"
-                        && (!*cancelling || is_terminal(method, p))
-                } else if *cancelling {
+                let defer = if *cancelling {
                     id.is_none() && is_terminal(method, p)
                 } else {
                     method != "turn/started" || id.is_some()
@@ -1514,19 +1611,20 @@ impl Client for Codex {
                 turn_id.is_none()
                     && matches!(method, "skills/changed" | "thread/tokenUsage/updated")
             }
+            CodexTurn::Compacting { state, .. } => match state {
+                CompactionState::Bound(target) => turn_id.is_none_or(|id| id == target.id),
+                _ => {
+                    turn_id.is_none()
+                        && matches!(method, "skills/changed" | "thread/tokenUsage/updated")
+                }
+            },
             CodexTurn::Active { id, .. } => turn_id.is_none_or(|incoming| incoming == id),
             CodexTurn::Idle => true,
         };
         if !allowed {
             return id.map_or(Ok(()), |id| r.reject(id));
         }
-        let streaming = matches!(
-            self.turn,
-            CodexTurn::Active {
-                cancelling: false,
-                ..
-            }
-        );
+        let streaming = self.turn.steer_id().is_some();
         if let Some(id) = id {
             if !streaming {
                 return r.reject(id);
@@ -1555,7 +1653,6 @@ impl Client for Codex {
             }
             "skills/changed" => self.skills(r, true),
             "turn/completed" if thread_matches && self.turn_active() && is_terminal(method, p) => {
-                self.compaction_summary(&p["turn"]);
                 self.turn_completed(r, &p["turn"])
             }
             "item/agentMessage/delta"
@@ -2143,7 +2240,6 @@ mod tests {
         turn = CodexTurn::Active {
             id: "turn".into(),
             cancelling: false,
-            binding: TurnBinding::Confirmed,
         };
         assert_eq!(turn.steer_id(), Some("turn"));
         assert!(turn.cancel());
@@ -2156,7 +2252,6 @@ mod tests {
             turn: CodexTurn::Active {
                 id: "reused".into(),
                 cancelling: false,
-                binding: TurnBinding::Confirmed,
             },
             turn_generation: 2,
             ..Default::default()
@@ -2292,24 +2387,27 @@ mod tests {
     }
 
     #[test]
-    fn pre_acknowledgement_interrupt_is_current_until_rejected_or_finished() {
+    fn compaction_interrupt_is_current_only_after_binding_and_until_rejected_or_finished() {
         let mut codex = Codex {
-            turn: CodexTurn::Active {
-                id: "run".into(),
-                cancelling: true,
-                binding: TurnBinding::Tentative,
+            turn: CodexTurn::Compacting {
+                state: CompactionState::AwaitingAck(EarlyFrames::default()),
+                cancelling: false,
+                summary: Default::default(),
             },
             turn_generation: 2,
-            manual_compaction: Some(ManualCompaction::default()),
             ..Default::default()
         };
-        assert!(
-            !codex
-                .manual_compaction
-                .as_ref()
-                .expect("compaction")
-                .acknowledged
-        );
+        assert!(codex.turn.cancel());
+        assert!(!codex.turn.cancel());
+        assert!(!codex.interrupt_is_current(2));
+        assert!(codex.turn_active());
+        let CodexTurn::Compacting { state, .. } = &mut codex.turn else {
+            panic!("expected compaction");
+        };
+        *state = CompactionState::Bound(CompactionTarget {
+            id: "run".into(),
+            provisional: true,
+        });
         assert!(!codex.interrupt_is_current(1));
         assert!(codex.interrupt_is_current(2));
         assert_eq!(
@@ -2332,7 +2430,6 @@ mod tests {
             turn: CodexTurn::Active {
                 id: "second".into(),
                 cancelling: false,
-                binding: TurnBinding::Confirmed,
             },
             turn_generation: 2,
             approvals: HashMap::from([(
@@ -2445,6 +2542,88 @@ mod tests {
             Err(Fault::Local(AiError::TooManyEarlyUpdates))
         ));
         assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_buffer_coalesces_starts_and_retains_terminal_frames_at_capacity() -> Result<()> {
+        let mut early = EarlyFrames::default();
+        let stale = json!({"threadId":"thread","turn":{"id":"stale"}});
+        for _ in 0..=MAX_PENDING_REQUESTS {
+            early.push_compaction("turn/started", &stale)?;
+        }
+        assert_eq!(early.frames.len(), 1);
+
+        for index in 1..MAX_PENDING_REQUESTS {
+            early.push_compaction("turn/started", &json!({"turn":{"id":index.to_string()}}))?;
+        }
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        let bytes_before_overflow = early.bytes;
+        early.push_compaction("turn/started", &json!({"turn":{"id":"extra"}}))?;
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(early.bytes, bytes_before_overflow);
+
+        let completed = json!({"turn":{"id":"correct","status":"completed"}});
+        let compacted = json!({"turnId":"correct","summary":"Retained"});
+        early.push_compaction("turn/completed", &completed)?;
+        early.push_compaction("thread/compacted", &compacted)?;
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(
+            early.bytes,
+            early.frames.iter().map(|frame| frame.bytes).sum::<usize>()
+        );
+        assert!(early.bytes <= MAX_FRAME_BYTES);
+        for (frame, expected) in early.frames[MAX_PENDING_REQUESTS - 2..].iter().zip([
+            ("turn/completed", completed),
+            ("thread/compacted", compacted),
+        ]) {
+            let (method, params): (String, Value) =
+                serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
+            assert_eq!((method.as_str(), params), expected);
+            assert!(frame.terminal);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_buffer_keeps_existing_frames_when_terminal_cannot_fit() -> Result<()> {
+        let mut early = EarlyFrames::default();
+        let method = "thread/compacted";
+        early.push_compaction(
+            method,
+            &json!({"turnId":"first","summary":"x".repeat(MAX_FRAME_BYTES / 2)}),
+        )?;
+        let terminal_bytes = early.bytes;
+        early.push_compaction("turn/started", &json!({"turn":{"id":"next"}}))?;
+        let original_bytes = early.bytes;
+
+        let mut incoming = json!({"turnId":"next","summary":""});
+        let overhead = serde_json::to_vec(&(method, &incoming))
+            .map_err(|_| INVALID)?
+            .len();
+        let remaining_summary_bytes = MAX_FRAME_BYTES - terminal_bytes - overhead;
+        incoming["summary"] = Value::String("x".repeat(remaining_summary_bytes + 1));
+        early.push_compaction(method, &incoming)?;
+
+        assert_eq!(early.bytes, original_bytes);
+        assert!(
+            early
+                .frames
+                .iter()
+                .map(|frame| frame.terminal)
+                .eq([true, false])
+        );
+
+        incoming["summary"] = Value::String("x".repeat(remaining_summary_bytes));
+        early.push_compaction(method, &incoming)?;
+        assert_eq!(early.bytes, MAX_FRAME_BYTES);
+        assert!(
+            early
+                .frames
+                .iter()
+                .map(|frame| frame.terminal)
+                .eq([true, true])
+        );
         Ok(())
     }
 

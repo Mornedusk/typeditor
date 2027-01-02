@@ -3,6 +3,7 @@
 use super::*;
 use gpui_component::text::{InlineElement, InlineRenderContext};
 use lru::LruCache;
+#[cfg(test)]
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashSet, num::NonZeroUsize};
@@ -63,6 +64,7 @@ impl AppendTail {
 pub(super) struct MarkdownPart {
     pub(super) offset: usize,
     pub(super) source: SharedString,
+    plain: bool,
     lineage: Option<u64>,
     stable: usize,
 }
@@ -94,6 +96,7 @@ impl MarkdownPart {
         Self {
             offset: 0,
             source,
+            plain: false,
             lineage: None,
             stable: 0,
         }
@@ -110,29 +113,87 @@ pub(super) struct StreamingMarkdown {
     offset: usize,
     stable: usize,
     seam: MarkdownSeam,
+    inline: StreamingInline,
+    last_scan_trigger: Option<usize>,
+    last_dollars: [Option<usize>; 2],
     prefix: Option<Arc<Vec<MarkdownPart>>>,
     display: SharedString,
+    #[cfg(test)]
+    promoted_snapshot_time: Duration,
+    #[cfg(test)]
+    update_scan_time: Duration,
+    #[cfg(test)]
+    update_snapshot_time: Duration,
 }
 
 impl StreamingMarkdown {
     pub(super) fn update(&mut self, raw: &AppendTail) -> MarkdownParts {
+        if self.lineage != raw.identity || self.len != raw.len() {
+            #[cfg(test)]
+            let started = Instant::now();
+            let snapshot = self.advance(raw);
+            #[cfg(test)]
+            let scanned = Instant::now();
+            let display = snapshot.into_shared();
+            #[cfg(test)]
+            {
+                self.update_snapshot_time = scanned.elapsed() + self.promoted_snapshot_time;
+                self.update_scan_time = scanned - started - self.promoted_snapshot_time;
+            }
+            self.display = display;
+        }
+        MarkdownParts {
+            prefix: self.prefix.clone(),
+            tail: MarkdownPart {
+                offset: self.offset,
+                source: self.display.clone(),
+                plain: self.plain(),
+                lineage: Some(raw.identity),
+                stable: self.stable - self.offset,
+            },
+        }
+    }
+
+    fn advance<'a>(&mut self, raw: &'a AppendTail) -> DisplayText<'a, '_> {
         if self.lineage != raw.identity {
             *self = Self {
                 lineage: raw.identity,
                 ..Self::default()
             };
         }
+        #[cfg(test)]
+        {
+            self.promoted_snapshot_time = Duration::ZERO;
+        }
         if self.len != raw.len() {
+            let mut tracked_to = self.len;
+            self.seam.lone_cr |= raw.as_bytes()[self.len.saturating_sub(1)..]
+                .windows(2)
+                .any(|pair| pair[0] == b'\r' && pair[1] != b'\n');
             for (relative, _) in raw[self.len..].match_indices('\n') {
                 let end = self.len + relative + 1;
                 let start = self.seam.line_start;
-                if self.seam.advance(raw, end) {
+                if self.seam.advance(raw, end, &mut self.inline) {
                     self.stable = start;
                     if start - self.offset >= CHUNK_BYTES {
+                        if tracked_to < start {
+                            self.track_scan_triggers(raw, tracked_to, start);
+                            tracked_to = start;
+                        }
+                        let source = &raw[self.offset..start];
+                        #[cfg(test)]
+                        let snapshot_started = Instant::now();
+                        let snapshot = source.into();
+                        #[cfg(test)]
+                        {
+                            self.promoted_snapshot_time += snapshot_started.elapsed();
+                        }
+                        let plain = self.plain();
                         Arc::make_mut(self.prefix.get_or_insert_with(Arc::default)).push(
                             MarkdownPart {
                                 offset: self.offset,
-                                source: raw[self.offset..start].into(),
+                                source: snapshot,
+                                plain,
                                 lineage: Some(raw.identity),
                                 stable: start - self.offset,
                             },
@@ -141,33 +202,68 @@ impl StreamingMarkdown {
                     }
                 }
             }
+            self.seam.scan_partial(raw, &mut self.inline);
+            self.track_scan_triggers(raw, tracked_to, raw.len());
             self.len = raw.len();
-            self.display = match stabilize_streaming_markdown(&raw[self.stable..]) {
-                Cow::Borrowed(_) => raw[self.offset..].into(),
-                Cow::Owned(tail) if self.stable == self.offset => tail.into(),
-                Cow::Owned(tail) => format!("{}{tail}", &raw[self.offset..self.stable]).into(),
-            };
         }
-        MarkdownParts {
-            prefix: self.prefix.clone(),
-            tail: MarkdownPart {
-                offset: self.offset,
-                source: self.display.clone(),
-                lineage: Some(raw.identity),
-                stable: self.stable - self.offset,
-            },
+        if self.seam.partial_literal(raw) {
+            DisplayText::Raw(&raw[self.offset..])
+        } else {
+            self.inline.stabilize(raw, self.offset)
         }
+    }
+
+    fn plain(&self) -> bool {
+        let absent = |pos: Option<usize>| pos.is_none_or(|pos| pos < self.offset);
+        let [last, previous] = self.last_dollars;
+        absent(self.last_scan_trigger)
+            && absent(self.seam.last_indent)
+            && absent(self.seam.last_container)
+            && (absent(last) || (last == self.inline.last_price && absent(previous)))
+    }
+
+    fn track_scan_triggers(&mut self, raw: &str, start: usize, end: usize) {
+        let delta = &raw[start..end];
+        if let Some(relative) = delta
+            .bytes()
+            .rposition(|byte| matches!(byte, b'`' | b'~' | b'\\'))
+        {
+            self.last_scan_trigger = Some(start + relative);
+        }
+        let mut dollars = delta.rmatch_indices('$').map(|(i, _)| start + i);
+        if let Some(last) = dollars.next() {
+            self.last_dollars = [Some(last), dollars.next().or(self.last_dollars[0])];
+        }
+    }
+}
+
+fn container_scan_trigger(head: &[u8]) -> bool {
+    // Quotes can contain indented code at any depth. For a list, five or
+    // more columns after its marker can start an indented code block.
+    head.starts_with(b">") || {
+        let list = list_marker(head);
+        list != 0
+            && (head[list..].starts_with(b"     ")
+                || head[list..].iter().take(5).any(|&byte| byte == b'\t'))
     }
 }
 
 #[derive(Default)]
 struct MarkdownSeam {
     line_start: usize,
+    head: usize,
     blank: bool,
-    fence: Option<(u8, usize, usize, usize)>,
-    display: Option<&'static [u8]>,
+    closed: bool,
+    display_at_line_start: bool,
+    display_top_level: bool,
+    fence: Option<(u8, usize, usize, usize, bool)>,
     html: Option<HtmlEnd>,
-    paragraph_start: Option<usize>,
+    html_line: HtmlLine,
+    paragraph: bool,
+    list: bool,
+    prepared_list: Option<usize>,
+    last_indent: Option<usize>,
+    last_container: Option<usize>,
     lone_cr: bool,
 }
 
@@ -177,99 +273,244 @@ enum HtmlEnd {
     Marker(&'static [u8]),
 }
 
-impl HtmlEnd {
-    fn reached(self, line: &str, blank: bool) -> bool {
-        match self {
-            Self::Blank => blank,
-            Self::Marker(marker) => line
-                .as_bytes()
+#[derive(Default)]
+struct HtmlLine {
+    next: usize,
+    closed: bool,
+}
+
+impl HtmlLine {
+    fn scan(&mut self, end: HtmlEnd, line: &str, blank: bool) -> bool {
+        let HtmlEnd::Marker(marker) = end else {
+            return blank;
+        };
+        if !self.closed {
+            // Check each complete window once, including markers split across deltas.
+            self.closed = line.as_bytes()[self.next.min(line.len())..]
                 .windows(marker.len())
-                .any(|bytes| bytes.eq_ignore_ascii_case(marker)),
+                .any(|bytes| bytes.eq_ignore_ascii_case(marker));
+            self.next = line.len().saturating_sub(marker.len() - 1);
         }
+        self.closed
     }
 }
 
 impl MarkdownSeam {
-    fn advance(&mut self, source: &str, end: usize) -> bool {
-        let start = std::mem::replace(&mut self.line_start, end);
-        let line = &source[start..end];
-        let line = line.trim_end_matches(['\r', '\n']);
-        let blank = line.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
-        let after_blank = std::mem::replace(&mut self.blank, blank);
-        // A lone CR is a CommonMark line ending. These offsets use LF, so
-        // keep the rest together after seeing a different line convention.
-        self.lone_cr |= line.contains('\r');
-        if self.lone_cr {
-            return false;
+    fn read_head(&mut self, source: &str, end: usize) {
+        if self.head < end {
+            self.head += source.as_bytes()[self.head..end]
+                .iter()
+                .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+                .count();
         }
-        if blank && let Some(paragraph) = self.paragraph_start.take() {
-            self.display = display_after(&source[paragraph..start], self.display);
+        if self.head - self.line_start >= 4 || source[self.line_start..self.head].contains('\t') {
+            self.last_indent = Some(self.line_start);
         }
+        if container_scan_trigger(&source.as_bytes()[self.head.min(end)..end]) {
+            self.last_container = Some(self.line_start);
+        }
+    }
+
+    fn partial_literal(&self, source: &str) -> bool {
+        let body = &source.as_bytes()[self.head..];
+        let indented = self.last_indent == Some(self.line_start);
+        let fence =
+            (!indented || self.list) && (body.starts_with(b"```") || body.starts_with(b"~~~"));
+        self.fence.is_some()
+            || self.html.is_some()
+            || (!self.paragraph && indented)
+            || fence
+            || body.starts_with(b"<!--")
+    }
+
+    fn scan_partial(&mut self, source: &str, inline: &mut StreamingInline) {
+        self.read_head(source, source.len());
         if let Some(html) = self.html {
-            if html.reached(line, blank) {
+            self.html_line.scan(html, &source[self.line_start..], false);
+        } else if source[self.head..].starts_with("<!--") {
+            self.html_line
+                .scan(HtmlEnd::Marker(b"-->"), &source[self.head..], false);
+        }
+        if !self.partial_literal(source) || inline.display_open() {
+            let body = &source.as_bytes()[self.head..];
+            let list = list_marker(body);
+            if !self.display_at_line_start && list > 0 && list < body.len() {
+                self.prepare_list(inline, self.line_start, self.head + list);
+            }
+            inline.advance(source, source.len());
+        }
+    }
+
+    fn prepare_list(&mut self, inline: &mut StreamingInline, line: usize, start: usize) {
+        if self.prepared_list != Some(line) {
+            self.prepared_list = Some(line);
+            inline.clear(start);
+        }
+    }
+
+    fn advance(&mut self, source: &str, end: usize, inline: &mut StreamingInline) -> bool {
+        let seam = self.advance_line(source, end, inline);
+        self.display_at_line_start = inline.display_open();
+        seam
+    }
+
+    fn advance_line(&mut self, source: &str, end: usize, inline: &mut StreamingInline) -> bool {
+        let start = self.line_start;
+        let content_end = end - 1;
+        let content_end = content_end - usize::from(source[..content_end].ends_with('\r'));
+        self.read_head(source, content_end);
+        let blank = self.head == content_end;
+        let head = self.head.min(content_end);
+        self.head = end;
+        self.line_start = end;
+        let line = &source[start..content_end];
+        let mut html_line = std::mem::take(&mut self.html_line);
+        let was_blank = std::mem::replace(&mut self.blank, blank);
+        if let Some(html) = self.html {
+            if html_line.scan(html, line, blank) {
                 self.html = None;
             }
+            self.paragraph = false;
+            inline.clear(end);
             return false;
         }
-        let mut content = line;
+
+        let mut content = &source[head..content_end];
+        let mut indent = head - start;
         let mut quotes = 0;
-        while let Some(quoted) = content.trim_start_matches(' ').strip_prefix('>') {
+        while indent <= 3
+            && let Some(quoted) = content.strip_prefix('>')
+        {
             quotes += 1;
             content = quoted.strip_prefix(' ').unwrap_or(quoted);
+            let trimmed = content.trim_start_matches(' ');
+            indent = content.len() - trimmed.len();
+            content = trimmed;
         }
-        let trimmed = content.trim_start_matches(' ');
-        let indent = content.len() - trimmed.len();
-        if let Some((marker, width, depth, min_indent)) = self.fence {
-            self.paragraph_start = None;
+        if let Some((marker, width, depth, min_indent, top_level)) = self.fence {
             if !blank && (quotes < depth || (quotes == depth && indent < min_indent)) {
                 self.fence = None;
             } else {
-                let run = trimmed.bytes().take_while(|&b| b == marker).count();
+                let run = content.bytes().take_while(|&byte| byte == marker).count();
                 if quotes == depth
                     && indent <= min_indent + 3
+                    && !source[start..head].contains('\t')
                     && run >= width
-                    && trimmed[run..].trim().is_empty()
+                    && content[run..]
+                        .bytes()
+                        .all(|byte| matches!(byte, b' ' | b'\t'))
                 {
                     self.fence = None;
+                    self.closed = top_level;
                 }
+                inline.clear(end);
                 return false;
             }
         }
-        let list = list_marker(trimmed.as_bytes());
-        // An unindented non-list block after a blank line cannot be lazy
-        // continuation text or another item in the preceding list.
-        let seam = after_blank
+
+        let list = list_marker(content.as_bytes());
+        let in_display = self.display_at_line_start;
+        let nested_list = self.list && indent > 0;
+        let top_level = quotes == 0 && list == 0 && !nested_list;
+        if !blank && !in_display {
+            self.list = list > 0 || (self.list && (indent > 0 || !was_blank));
+        }
+        let seam = !self.lone_cr
             && !blank
-            && !line.starts_with([' ', '\t'])
-            && list == 0
-            && self.display.is_none();
-        let body = trimmed[list..].trim_start_matches(' ');
-        if let Some((marker, width)) = code_fence(body) {
+            && !in_display
+            && (self.closed || (was_blank && start == head && list == 0));
+        if !blank {
+            self.closed = false;
+        }
+        if blank && !in_display {
+            inline.clear(end);
+            self.paragraph = false;
+            return false;
+        }
+        if in_display {
+            inline.advance(source, end);
+            self.closed = self.display_top_level
+                && top_level
+                && indent <= 3
+                && matches!(source.get(head..inline.block_end), Some("$$" | "\\]"))
+                && !inline.display_open();
+            if self.closed {
+                inline.clear(end);
+                self.paragraph = false;
+            }
+            return false;
+        }
+
+        let body = content[list..].trim_start_matches(' ');
+        let indented = self.last_indent == Some(start);
+        if let Some((marker, width)) = ((!indented && indent <= 3) || nested_list)
+            .then(|| code_fence(body))
+            .flatten()
+        {
             let min_indent = if list == 0 {
                 indent.saturating_sub(3)
             } else {
-                content.len() - body.len()
+                indent + content.len() - body.len()
             };
-            if let Some(paragraph) = self.paragraph_start.take() {
-                self.display = display_after(&source[paragraph..start], self.display);
-            }
-            self.fence = Some((marker, width, quotes, min_indent));
+            self.fence = Some((marker, width, quotes, min_indent, top_level));
+            self.paragraph = false;
+            inline.clear(end);
             return seam;
         }
-        if let Some(html) = html_end(trimmed) {
-            if let Some(paragraph) = self.paragraph_start.take() {
-                self.display = display_after(&source[paragraph..start], self.display);
-            }
-            self.html = (!html.reached(trimmed, blank)).then_some(html);
-        } else if !blank {
-            self.paragraph_start.get_or_insert(start);
+        if indent <= 3
+            && let Some(html) = html_end(content)
+        {
+            self.html = (!html_line.scan(html, content, blank)).then_some(html);
+            self.paragraph = false;
+            inline.clear(end);
+            return seam;
+        }
+        if !self.paragraph && indented {
+            inline.clear(end);
+            return seam;
+        }
+
+        let heading = top_level && indent <= 3 && is_atx_heading(content);
+        if list > 0 {
+            self.prepare_list(inline, start, content_end - content.len() + list);
+        }
+        inline.advance(source, end);
+        let display = &source[head.min(inline.block_end)..inline.block_end];
+        let display_opener = display.starts_with("\\[")
+            || (display.starts_with("$$") && !display.starts_with("$$$"));
+        self.display_top_level = top_level && indent <= 3 && display_opener;
+        self.closed = heading
+            || (self.display_top_level
+                && display.len() > 4
+                && ((display.starts_with("$$")
+                    && display.ends_with("$$")
+                    && !display.starts_with("$$$")
+                    && !display.ends_with("$$$"))
+                    || (display.starts_with("\\[") && display.ends_with("\\]")))
+                && !inline.display_open());
+        self.paragraph = !self.closed;
+        if self.closed {
+            inline.clear(end);
         }
         seam
     }
 }
 
+fn is_atx_heading(content: &str) -> bool {
+    let width = content
+        .bytes()
+        .take(7)
+        .take_while(|&byte| byte == b'#')
+        .count();
+    (1..=6).contains(&width) && matches!(content.as_bytes().get(width), None | Some(b' ' | b'\t'))
+}
+
 fn list_marker(line: &[u8]) -> usize {
-    let digits = line.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let digits = line
+        .iter()
+        .take(10)
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
     match line {
         [b'-' | b'+' | b'*', rest @ ..] if rest.first().is_none_or(u8::is_ascii_whitespace) => 1,
         _ if (1..=9).contains(&digits)
@@ -282,85 +523,18 @@ fn list_marker(line: &[u8]) -> usize {
     }
 }
 
-fn display_after(paragraph: &str, mut display: Option<&'static [u8]>) -> Option<&'static [u8]> {
-    if !paragraph.contains("$$") && !paragraph.contains("\\[") && !paragraph.contains("\\]") {
-        return display;
-    }
-    fn literals(node: &Node, ranges: &mut Vec<Range<usize>>) {
-        if matches!(
-            node,
-            Node::Code(_)
-                | Node::InlineCode(_)
-                | Node::Link(_)
-                | Node::Image(_)
-                | Node::LinkReference(_)
-                | Node::ImageReference(_)
-                | Node::Definition(_)
-        ) {
-            if let Some(pos) = node.position() {
-                ranges.push(pos.start.offset..pos.end.offset);
-            }
-        } else if let Some(children) = node.children() {
-            for child in children {
-                literals(child, ranges);
-            }
-        }
-    }
-    let mut ranges = Vec::new();
-    if paragraph.contains(['`', '[', '<', '>', ':'])
-        && let Ok(tree) = markdown::to_mdast(paragraph, &markdown::ParseOptions::gfm())
-    {
-        literals(&tree, &mut ranges);
-    }
-    let mut cursor = 0;
-    for range in ranges
-        .into_iter()
-        .chain(std::iter::once(paragraph.len()..paragraph.len()))
-    {
-        let mut rest = &paragraph.as_bytes()[cursor..range.start];
-        while let Some((&first, suffix)) = rest.split_first() {
-            if first == b'$' {
-                let run = rest.iter().take_while(|&&byte| byte == b'$').count();
-                if run == 2 {
-                    if display == Some(b"$$".as_slice())
-                        && !rest.get(2).is_some_and(u8::is_ascii_digit)
-                    {
-                        display = None;
-                    } else if display.is_none() {
-                        display = Some(b"$$");
-                    }
-                }
-                rest = &rest[run..];
-            } else if first == b'\\' && !suffix.is_empty() {
-                match (display, suffix[0]) {
-                    (None, b'[') => display = Some(b"\\]"),
-                    (Some(b"\\]"), b']') => display = None,
-                    _ => {}
-                }
-                rest = &suffix[1..];
-            } else {
-                rest = suffix;
-            }
-        }
-        cursor = range.end;
-    }
-    display
-}
-
 fn html_end(line: &str) -> Option<HtmlEnd> {
     let tag = line.strip_prefix('<')?;
+    if tag.starts_with("!--") {
+        return Some(HtmlEnd::Marker(b"-->"));
+    }
     // An autolink's scheme or email address is outside HTML tag grammar.
     if tag.split_once('>').is_some_and(|(target, _)| {
         target.contains([':', '@']) && !target.contains(char::is_whitespace)
     }) {
         return None;
     }
-    let markers: [(&str, &[u8]); 4] = [
-        ("!--", b"-->"),
-        ("?", b"?>"),
-        ("![CDATA[", b"]]>"),
-        ("!", b">"),
-    ];
+    let markers: [(&str, &[u8]); 3] = [("?", b"?>"), ("![CDATA[", b"]]>"), ("!", b">")];
     for (open, close) in markers {
         if tag.starts_with(open) {
             return Some(HtmlEnd::Marker(close));
@@ -392,8 +566,49 @@ fn code_fence(body: &str) -> Option<(u8, usize)> {
 fn dollar_can_open(after: &str, width: usize) -> bool {
     match after.chars().next() {
         Some('$') | None => false,
+        Some('0'..='9') if width == 1 => numeric_dollar_can_open(after.as_bytes()),
         Some(next) => width == 2 || !next.is_whitespace(),
     }
+}
+
+fn numeric_dollar_can_open(mut after: &[u8]) -> bool {
+    loop {
+        let digits = after
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        after = &after[digits..];
+        match after {
+            [b'.' | b',', digit, ..] if digit.is_ascii_digit() => after = &after[1..],
+            _ => break,
+        }
+    }
+    let closers = after.iter().take_while(|&&byte| byte == b')').count();
+    numeric_dollar_suffix(&after[closers..], closers != 0)
+}
+
+fn numeric_dollar_suffix(after: &[u8], close_paren: bool) -> bool {
+    const OPERATORS: &[u8] = b"+-*/^=<>\\|";
+    if close_paren {
+        // A closing parenthesis in prose only counts as math before an
+        // operator or a dollar that can end the expression.
+        if let [b'$', following @ ..] = after {
+            return following
+                .first()
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'$');
+        }
+        return after
+            .strip_prefix(b" ")
+            .unwrap_or(after)
+            .first()
+            .is_some_and(|next| OPERATORS.contains(next));
+    }
+    if let [b' ', next, ..] = after {
+        return OPERATORS.contains(next);
+    }
+    after.first().is_some_and(|next| {
+        next.is_ascii_alphabetic() || OPERATORS.contains(next) || b"_([]{}%$".contains(next)
+    })
 }
 
 fn dollar_close(
@@ -443,307 +658,594 @@ fn dollar_close(
     None
 }
 
-fn trailing_inline_start(source: &str) -> Option<usize> {
-    let mut start = None;
-    let mut offset = 0;
-    let mut fence: Option<(u8, usize, usize, usize)> = None;
-    for line in source.split_inclusive('\n') {
-        let line_body = line.trim_end_matches(['\r', '\n']);
-        let mut content = line_body;
-        let mut quotes = 0;
-        while let Some(quoted) = content.trim_start_matches(' ').strip_prefix('>') {
-            quotes += 1;
-            content = quoted.strip_prefix(' ').unwrap_or(quoted);
-        }
-        let trimmed = content.trim_start_matches(' ');
-        let indent = content.len() - trimmed.len();
-        if let Some((byte, width, depth, list_indent)) = fence {
-            if quotes < depth || (indent < list_indent && !trimmed.is_empty()) {
-                fence = None;
-            } else {
-                let run = trimmed.bytes().take_while(|b| *b == byte).count();
-                if indent <= list_indent + 3 && run >= width && trimmed[run..].trim().is_empty() {
-                    fence = None;
-                }
-                offset += line.len();
-                continue;
-            }
-        }
-        let list = match trimmed.as_bytes() {
-            [b'-' | b'+' | b'*', b' ', ..] => 2,
-            bytes => {
-                let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-                if (1..=9).contains(&digits)
-                    && matches!(bytes.get(digits..), Some([b'.' | b')', b' ', ..]))
-                {
-                    digits + 2
-                } else {
-                    0
-                }
-            }
-        };
-        let body = trimmed[list..].trim_start_matches(' ');
-        let list_indent = if list == 0 {
-            0
-        } else {
-            content.len() - body.len()
-        };
-        let indented = indent >= 4 || trimmed.starts_with('\t');
-        if let Some((byte, run)) = code_fence(body)
-            && (!indented || start.is_some())
-        {
-            fence = Some((byte, run, quotes, list_indent));
-            start = None;
-        } else if trimmed.trim().is_empty() {
-            start = None;
-        } else if !indented {
-            if list != 0 {
-                start = Some(offset + line_body.len() - body.len());
-            } else {
-                start.get_or_insert(offset);
-            }
-        }
-        offset += line.len();
-    }
-    start
+#[derive(Clone, Copy)]
+struct Label {
+    start: usize,
+    marks: usize,
+    image: bool,
 }
 
-pub(super) fn stabilize_streaming_markdown(src: &str) -> Cow<'_, str> {
-    let end = src.trim_end().len();
-    let Some(start) = trailing_inline_start(&src[..end]) else {
-        return Cow::Borrowed(src);
-    };
-    let bytes = src.as_bytes();
-    let mut last_tick_run = HashMap::new();
-    let mut runs = start;
-    while let Some(offset) = bytes[runs..end].iter().position(|&b| b == b'`') {
-        let run = runs + offset;
-        runs = run + bytes[run..end].iter().take_while(|&&b| b == b'`').count();
-        last_tick_run.insert(runs - run, run);
-    }
-    let mut brackets = Vec::new();
-    let mut marks = Vec::new();
-    let mut unclosed_tick = None;
-    let mut bang = None;
-    let mut math: Option<(usize, &str)> = None;
-    let mut no_dollar_close_before = [0; 2];
-    let mut i = start;
-    while i < end {
-        if let Some((_, close)) = math {
-            if bytes[i..end].starts_with(close.as_bytes()) {
-                math = None;
-                i += close.len();
-                continue;
+#[derive(Default)]
+struct Destination {
+    start: usize,
+    depth: usize,
+    quote: Option<u8>,
+    newline: Option<usize>,
+    continued: bool,
+    has_text: bool,
+    invalid: bool,
+}
+
+impl Destination {
+    fn push(&mut self, bytes: &[u8], cursor: &mut usize, end: usize) -> bool {
+        let i = *cursor;
+        let byte = bytes[i];
+        if byte == b'\\' && i + 1 == end {
+            return false;
+        }
+        *cursor += 1;
+        match byte {
+            b'\\' => {
+                self.has_text = true;
+                *cursor += 1;
+                return false;
             }
-            if matches!(bytes[i], b'\r' | b'\n') && close == "\\)" {
-                math = None;
-            } else {
-                i += if bytes[i] == b'\\' && i + 1 < end {
-                    2
-                } else {
-                    1
-                };
-                continue;
+            b'\r' | b'\n' => {
+                self.newline.get_or_insert(i);
+                self.invalid |= self.depth > 0 || self.quote == Some(b'>');
+                self.continued = self.quote.is_none();
+                return false;
+            }
+            byte if self.continued && byte.is_ascii_whitespace() => return false,
+            byte if self.continued => {
+                self.continued = false;
+                if self.has_text && !matches!(byte, b')' | b'(' | b'\'' | b'"') {
+                    self.invalid = true;
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.has_text |= !byte.is_ascii_whitespace();
+        if let Some(close) = self.quote {
+            if close == byte {
+                self.quote = None;
+            }
+        } else {
+            let after_space = i > self.start && bytes[i - 1].is_ascii_whitespace();
+            match byte {
+                b'<' if i == self.start || after_space => self.quote = Some(b'>'),
+                b'\'' | b'"' if self.depth == 0 && after_space => self.quote = Some(byte),
+                b'(' => self.depth += 1,
+                b')' if self.depth == 0 => return true,
+                b')' => self.depth -= 1,
+                _ => {}
             }
         }
-        let start = i;
-        let byte = bytes[i];
-        i += 1;
-        match byte {
-            b'\\' if i < end => {
-                if let Some(close) = match bytes[i] {
-                    b'(' => Some("\\)"),
-                    b'[' => Some("\\]"),
-                    _ => None,
-                } {
-                    math = Some((start, close));
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MathDelimiter {
+    Dollar {
+        start: usize,
+        width: usize,
+        numeric: bool,
+    },
+    Slash {
+        close: u8,
+    },
+}
+
+impl MathDelimiter {
+    fn is_display(self) -> bool {
+        matches!(
+            self,
+            Self::Dollar { width: 2, .. } | Self::Slash { close: b']' }
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineRun {
+    start: usize,
+    byte: u8,
+}
+
+struct NumericDollar {
+    start: usize,
+    close_paren: bool,
+}
+
+impl NumericDollar {
+    fn resolve(&mut self, source: &str, cursor: &mut usize, end: usize) -> Option<bool> {
+        let bytes = source.as_bytes();
+        while *cursor < end {
+            let byte = bytes[*cursor];
+            if !self.close_paren {
+                if byte.is_ascii_digit() {
+                    *cursor += 1;
+                    continue;
                 }
-                i += 1;
+                if matches!(byte, b'.' | b',') {
+                    if *cursor + 1 == end {
+                        return None;
+                    }
+                    if bytes[*cursor + 1].is_ascii_digit() {
+                        *cursor += 1;
+                        continue;
+                    }
+                }
             }
-            b'$' => {
-                let close = if bytes.get(i) == Some(&b'$') {
-                    i += 1;
-                    "$$"
-                } else {
-                    "$"
+            if byte == b')' {
+                self.close_paren = true;
+                *cursor += 1;
+                continue;
+            }
+            if (byte == b' ' || (self.close_paren && byte == b'$')) && *cursor + 1 == end {
+                return None;
+            }
+            return Some(numeric_dollar_suffix(
+                &bytes[*cursor..end],
+                self.close_paren,
+            ));
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct StreamingInline {
+    cursor: usize,
+    run: Option<InlineRun>,
+    tick: Option<(usize, usize, usize)>,
+    math: Option<MathDelimiter>,
+    numeric: Option<NumericDollar>,
+    last_price: Option<usize>,
+    marks: Vec<u8>,
+    labels: Vec<Label>,
+    bang: Option<usize>,
+    label_end: Option<(Label, usize)>,
+    destination: Option<(Label, Destination)>,
+    angle: Option<usize>,
+    block_end: usize,
+    trimmed: usize,
+}
+
+enum DisplayText<'a, 'm> {
+    Raw(&'a str),
+    Patched(DisplayPatch<'a, 'm>),
+}
+
+impl DisplayText<'_, '_> {
+    fn into_shared(self) -> SharedString {
+        match self {
+            Self::Raw(text) => text.into(),
+            Self::Patched(patch) => patch.materialize().into(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DisplayPatch<'a, 'm> {
+    prefix: &'a str,
+    body: &'a str,
+    closing: [&'a str; 3],
+    marks: &'m [u8],
+    trailing: &'a str,
+}
+
+impl DisplayPatch<'_, '_> {
+    fn materialize(self) -> String {
+        let capacity = self.prefix.len()
+            + self.body.len()
+            + self.closing.iter().map(|piece| piece.len()).sum::<usize>()
+            + 2 * self.marks.len()
+            + self.trailing.len();
+        let mut display = String::with_capacity(capacity);
+        display.push_str(self.prefix);
+        display.push_str(self.body);
+        for piece in self.closing {
+            display.push_str(piece);
+        }
+        for &mark in self.marks.iter().rev() {
+            display.push(char::from(mark));
+            display.push(char::from(mark));
+        }
+        display.push_str(self.trailing);
+        display
+    }
+}
+
+impl StreamingInline {
+    fn clear(&mut self, cursor: usize) {
+        self.cursor = cursor;
+        self.run = None;
+        self.tick = None;
+        self.math = None;
+        self.numeric = None;
+        self.marks.clear();
+        self.labels.clear();
+        self.bang = None;
+        self.label_end = None;
+        self.destination = None;
+        self.angle = None;
+        self.block_end = cursor;
+        self.trimmed = cursor;
+    }
+
+    fn display_open(&self) -> bool {
+        self.math.is_some_and(MathDelimiter::is_display)
+    }
+
+    fn advance(&mut self, source: &str, end: usize) {
+        let bytes = source.as_bytes();
+        let newest = self.trimmed.max(self.cursor.min(end));
+        // Block markers allow only Markdown spaces and tabs before the line
+        // ending. Track that boundary separately from Unicode inline padding.
+        let content = source[newest..end].trim_end_matches([' ', '\t', '\r', '\n']);
+        if !content.is_empty() {
+            self.block_end = newest + content.len();
+        }
+        let visible = content.trim_end();
+        if !visible.is_empty() {
+            self.trimmed = newest + visible.len();
+        }
+        while self.cursor < end {
+            if let Some(numeric) = &mut self.numeric {
+                let Some(is_math) = numeric.resolve(source, &mut self.cursor, end) else {
+                    break;
                 };
-                let width = close.len();
-                if !dollar_can_open(&src[i..end], width) {
-                    while i < end && bytes[i] == b'$' {
-                        i += 1;
-                    }
-                } else if let Some(close_at) =
-                    dollar_close(src, i, end, width, &mut no_dollar_close_before)
-                {
-                    i = close_at + width;
-                } else if width == 2 || !bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                    i = no_dollar_close_before[width - 1];
-                    if i == end {
-                        math = Some((start, close));
-                    }
+                if is_math {
+                    self.math = Some(MathDelimiter::Dollar {
+                        start: numeric.start,
+                        width: 1,
+                        numeric: true,
+                    });
+                } else {
+                    self.last_price = Some(numeric.start);
                 }
+                self.numeric = None;
             }
-            b'!' => bang = Some(start),
-            b'<' if ["https://", "http://", "file://", "mailto:"]
-                .iter()
-                .any(|scheme| bytes[i..end].starts_with(scheme.as_bytes())) =>
-            {
-                let len = bytes[i..end]
+            if let Some(run) = self.run {
+                self.cursor += bytes[self.cursor..end]
                     .iter()
-                    .take_while(|&&b| !matches!(b, b'<' | b'>') && !b.is_ascii_whitespace())
+                    .take_while(|&&byte| byte == run.byte)
                     .count();
-                if bytes.get(i + len) == Some(&b'>') {
-                    i += len + 1;
+                if self.cursor == end {
+                    break;
+                }
+                self.run = None;
+                self.delimiter(source, run, self.cursor, end);
+                if self.numeric.is_some() {
+                    continue;
                 }
             }
-            b'[' => brackets.push((start, marks.len(), bang.is_some_and(|pos| pos + 1 == start))),
-            b']' => {
-                if let Some((label, mark_depth, image)) = brackets.pop()
-                    && bytes.get(i) == Some(&b'(')
-                    && label + 1 < start
-                {
-                    match link_destination_end(bytes, i + 1, end) {
-                        Ok(close) => {
-                            marks.truncate(mark_depth);
-                            unclosed_tick = None;
-                            i = close;
+            let i = self.cursor;
+            let byte = bytes[i];
+            if let Some((label, destination)) = &mut self.destination {
+                if destination.invalid {
+                    self.cursor = end;
+                } else if destination.push(bytes, &mut self.cursor, end) {
+                    self.marks.truncate(label.marks);
+                    self.tick = None;
+                    self.destination = None;
+                } else if self.cursor == i {
+                    break;
+                }
+                continue;
+            }
+            if let Some((label, close)) = self.label_end.take()
+                && byte == b'('
+                && label.start + 1 < close
+            {
+                self.destination = Some((
+                    label,
+                    Destination {
+                        start: i + 1,
+                        ..Destination::default()
+                    },
+                ));
+                self.cursor += 1;
+                continue;
+            }
+            if let Some(start) = self.angle {
+                let target = &bytes[start + 1..end];
+                let schemes: [&[u8]; 4] = [b"https://", b"http://", b"file://", b"mailto:"];
+                if schemes.iter().any(|scheme| scheme.starts_with(target)) {
+                    break;
+                }
+                if schemes.iter().any(|scheme| target.starts_with(scheme)) {
+                    match byte {
+                        b'>' => {
+                            self.angle = None;
+                            self.cursor += 1;
+                            continue;
                         }
-                        Err(_) if unclosed_tick.is_some_and(|(pos, _, _)| pos < label) => break,
-                        Err(suffix) if !image => {
-                            return Cow::Owned(format!(
-                                "{}({STREAMING_LINK}){}",
-                                &src[..i],
-                                &src[suffix..]
-                            ));
+                        byte if !byte.is_ascii_whitespace() && byte != b'<' => {
+                            self.cursor += 1;
+                            continue;
                         }
-                        Err(_) => return Cow::Borrowed(src),
+                        _ => {}
                     }
                 }
+                self.angle = None;
             }
-            b'*' | b'~' | b'`' => {
-                while i < end && bytes[i] == byte {
-                    i += 1;
+            self.cursor += 1;
+            if matches!(byte, b'\n' | b'\r') {
+                if self.math.is_some_and(|math| !math.is_display()) {
+                    self.math = None;
                 }
-                let mark = &src[start..i];
+                continue;
+            }
+            if self.tick.is_some() {
                 if byte == b'`' {
-                    if last_tick_run.get(&mark.len()).is_some_and(|&pos| pos >= i) {
-                        // A matching run is guaranteed. Advance past the code
-                        // once, including any unmatched runs within it.
-                        while i < end {
-                            if bytes[i] != b'`' {
-                                i += 1;
-                                continue;
-                            }
-                            let run = i;
-                            while i < end && bytes[i] == b'`' {
-                                i += 1;
-                            }
-                            if i - run == mark.len() {
-                                break;
-                            }
-                        }
-                    } else if i < end {
-                        unclosed_tick.get_or_insert((start, mark, marks.len()));
+                    self.run = Some(InlineRun { start: i, byte });
+                } else if byte == b']' {
+                    self.label_end = self.labels.pop().map(|label| (label, i));
+                }
+                continue;
+            }
+            if byte == b'\\' {
+                if self.cursor == end {
+                    self.cursor = i;
+                    break;
+                }
+                let next = bytes[self.cursor];
+                match self.math {
+                    Some(MathDelimiter::Slash { close }) if close == next => self.math = None,
+                    None if matches!(next, b'(' | b'[') => {
+                        self.math = Some(MathDelimiter::Slash {
+                            close: if next == b'(' { b')' } else { b']' },
+                        });
                     }
-                } else if matches!(mark, "**" | "~~") {
-                    let before = src[..start].chars().next_back();
-                    let after = src[i..end].chars().next();
-                    let space_before = before.is_none_or(char::is_whitespace);
-                    let space_after = after.is_none_or(char::is_whitespace);
-                    let punct_before = before.is_some_and(|c| c.is_ascii_punctuation());
-                    let punct_after = after.is_some_and(|c| c.is_ascii_punctuation());
-                    let can_close = !space_before && (!punct_before || space_after || punct_after);
-                    let can_open = !space_after && (!punct_after || space_before || punct_before);
-                    let mark_depth = brackets.last().map_or(0, |&(_, depth, _)| depth);
-                    if can_close && marks.len() > mark_depth && marks.last() == Some(&mark) {
-                        marks.pop();
-                    } else if can_open {
-                        marks.push(mark);
+                    _ => {}
+                }
+                if next.is_ascii() {
+                    self.cursor += 1;
+                }
+                continue;
+            }
+            if matches!(self.math, Some(MathDelimiter::Slash { .. })) {
+                continue;
+            }
+            if matches!(self.math, Some(MathDelimiter::Dollar { numeric: true, .. }))
+                && byte == b'`'
+            {
+                self.math = None;
+            }
+            if self.math.is_some() && byte != b'$' {
+                continue;
+            }
+            match byte {
+                b'`' | b'*' | b'~' | b'$' => self.run = Some(InlineRun { start: i, byte }),
+                b'<' => self.angle = Some(i),
+                b'!' => self.bang = Some(i),
+                b'[' => self.labels.push(Label {
+                    start: i,
+                    marks: self.marks.len(),
+                    image: self.bang.is_some_and(|bang| bang + 1 == i),
+                }),
+                b']' => self.label_end = self.labels.pop().map(|label| (label, i)),
+                _ => {}
+            }
+        }
+    }
+
+    fn delimiter(&mut self, source: &str, run: InlineRun, cursor: usize, end: usize) {
+        let width = cursor - run.start;
+        let after = &source[cursor..end];
+        match run.byte {
+            b'`' => match self.tick {
+                Some((_, open, _)) if open == width => self.tick = None,
+                None => self.tick = Some((run.start, width, self.marks.len())),
+                _ => {}
+            },
+            b'$' if self.labels.is_empty() => {
+                if let Some(MathDelimiter::Dollar {
+                    start,
+                    width: open,
+                    numeric,
+                }) = self.math
+                {
+                    if width == open
+                        && run.start > start + open
+                        && (open == 2 || !source[..run.start].ends_with(char::is_whitespace))
+                        && !after.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    {
+                        self.math = None;
+                        return;
                     }
+                    if !numeric || width > 2 {
+                        return;
+                    }
+                    if !after.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && !dollar_can_open(after, width)
+                    {
+                        return;
+                    }
+                    self.math = None;
+                }
+                if width == 1 && after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    self.numeric = Some(NumericDollar {
+                        start: run.start,
+                        close_paren: false,
+                    });
+                } else if width <= 2 && (width == 2 || dollar_can_open(after, width)) {
+                    self.math = Some(MathDelimiter::Dollar {
+                        start: run.start,
+                        width,
+                        numeric: false,
+                    });
+                }
+            }
+            byte if width == 2 => {
+                let (can_open, can_close) = Self::flanking(source, run.start, after);
+                if can_close && self.can_close_mark(byte) {
+                    self.marks.pop();
+                } else if can_open {
+                    self.marks.push(byte);
                 }
             }
             _ => {}
         }
     }
-    if let Some((_, mark, mark_depth)) = unclosed_tick {
-        let pad = if bytes[end - 1] == b'`' { " " } else { "" };
-        let mut display = format!("{}{pad}{mark}", &src[..end]);
-        marks.truncate(mark_depth);
-        display.extend(marks.into_iter().rev());
-        display.push_str(&src[end..]);
-        return Cow::Owned(display);
-    }
-    if let Some((start, close)) = math
-        && close.starts_with('$')
-    {
-        let mut display = src[..start].to_owned();
-        display.push_str(&src[start + close.len()..end]);
-        display.extend(marks.into_iter().rev());
-        display.push_str(&src[end..]);
-        return Cow::Owned(display);
-    }
-    if let Some(&(label, _, false)) = brackets.last()
-        && !src[label + 1..end].trim().is_empty()
-    {
-        return Cow::Owned(format!("{}]({STREAMING_LINK}){}", &src[..end], &src[end..]));
-    }
-    if marks.is_empty() {
-        return Cow::Borrowed(src);
-    }
-    let mut display = src[..end].to_owned();
-    display.extend(marks.into_iter().rev());
-    display.push_str(&src[end..]);
-    Cow::Owned(display)
-}
 
-fn link_destination_end(bytes: &[u8], start: usize, end: usize) -> Result<usize, usize> {
-    let mut depth = 0;
-    let mut quote = None;
-    let mut i = start;
-    let mut first_newline = None;
-    let mut has_destination = false;
-    while i < end {
-        let byte = bytes[i];
-        if byte == b'\\' {
-            has_destination = true;
-            i += 2;
-            continue;
-        }
-        if matches!(byte, b'\r' | b'\n') {
-            let first = *first_newline.get_or_insert(i);
-            if depth > 0 || quote == Some(b'>') {
-                return Err(first);
-            }
-            if quote.is_none() {
-                while i < end && bytes[i].is_ascii_whitespace() {
-                    i += 1;
+    fn flanking(source: &str, start: usize, after: &str) -> (bool, bool) {
+        let before = source[..start].chars().next_back();
+        let after = after.chars().next();
+        let space_before = before.is_none_or(char::is_whitespace);
+        let space_after = after.is_none_or(char::is_whitespace);
+        let punct_before = before.is_some_and(|c| c.is_ascii_punctuation());
+        let punct_after = after.is_some_and(|c| c.is_ascii_punctuation());
+        (
+            !space_after && (!punct_after || space_before || punct_before),
+            !space_before && (!punct_before || space_after || punct_after),
+        )
+    }
+
+    fn can_close_mark(&self, byte: u8) -> bool {
+        self.marks.len() > self.labels.last().map_or(0, |label| label.marks)
+            && self.marks.last() == Some(&byte)
+    }
+
+    fn stabilize<'a>(&self, source: &'a str, offset: usize) -> DisplayText<'a, '_> {
+        let end = self.trimmed;
+        let terminal = self.run.filter(|run| self.cursor == end && run.start < end);
+        let mut mark_depth = self.marks.len();
+        let mut tick = self.tick;
+        let mut math = self.math;
+        if let Some(run) = terminal {
+            let width = end - run.start;
+            match run.byte {
+                b'`' if tick.is_some_and(|(_, open, _)| width == open) => tick = None,
+                b'$' if matches!(math, Some(MathDelimiter::Dollar { start, width: open, .. })
+                    if open == width && run.start > start + open
+                        && (open == 2 || !source[..run.start].ends_with(char::is_whitespace))) =>
+                {
+                    math = None;
                 }
-                if has_destination && !matches!(bytes.get(i), Some(b')' | b'(' | b'\'' | b'"')) {
-                    return Err(first);
+                byte if width == 2
+                    && Self::flanking(source, run.start, "").1
+                    && self.can_close_mark(byte) =>
+                {
+                    mark_depth -= 1;
                 }
-                continue;
-            }
-        }
-        has_destination |= !byte.is_ascii_whitespace();
-        if let Some(close) = quote {
-            if close == byte {
-                quote = None;
-            }
-        } else {
-            match byte {
-                b'<' if i == start || bytes[i - 1].is_ascii_whitespace() => quote = Some(b'>'),
-                b'\'' | b'"' if depth == 0 && i > start && bytes[i - 1].is_ascii_whitespace() => {
-                    quote = Some(byte);
-                }
-                b'(' => depth += 1,
-                b')' if depth == 0 => return Ok(i + 1),
-                b')' => depth -= 1,
                 _ => {}
             }
         }
-        i += 1;
+        if let Some((label, destination)) = &self.destination {
+            if !label.image && tick.is_none_or(|(start, _, _)| start >= label.start) {
+                let suffix = destination
+                    .newline
+                    .filter(|&i| i < end)
+                    .unwrap_or(source.len());
+                return DisplayText::Patched(DisplayPatch {
+                    prefix: &source[offset..destination.start - 1],
+                    closing: ["(", STREAMING_LINK, ")"],
+                    trailing: &source[suffix..],
+                    ..DisplayPatch::default()
+                });
+            }
+            if tick.is_none() {
+                return DisplayText::Raw(&source[offset..]);
+            }
+        }
+        let trailing = &source[end..];
+        let mut patch = if let Some((start, width, depth)) = tick
+            && start + width < end
+        {
+            mark_depth = depth;
+            let body = &source[offset..end];
+            let pad = if body.ends_with('`') { " " } else { "" };
+            DisplayPatch {
+                body,
+                closing: [pad, &source[start..start + width], ""],
+                ..DisplayPatch::default()
+            }
+        } else if let Some(MathDelimiter::Dollar {
+            start,
+            width,
+            numeric: false,
+        }) = math
+            && start + width < end
+        {
+            DisplayPatch {
+                prefix: &source[offset..start],
+                body: &source[start + width..end],
+                ..DisplayPatch::default()
+            }
+        } else if self
+            .labels
+            .last()
+            .is_some_and(|label| !label.image && label.start + 1 < end)
+        {
+            return DisplayText::Patched(DisplayPatch {
+                body: &source[offset..end],
+                closing: ["](", STREAMING_LINK, ")"],
+                trailing,
+                ..DisplayPatch::default()
+            });
+        } else if mark_depth != 0 {
+            DisplayPatch {
+                body: &source[offset..end],
+                ..DisplayPatch::default()
+            }
+        } else {
+            return DisplayText::Raw(&source[offset..]);
+        };
+        patch.marks = &self.marks[..mark_depth];
+        patch.trailing = trailing;
+        DisplayText::Patched(patch)
     }
-    Err(first_newline.unwrap_or(bytes.len()))
+}
+
+#[cfg(test)]
+fn stabilize_streaming_markdown(src: &str) -> Cow<'_, str> {
+    let mut seam = MarkdownSeam::default();
+    let mut inline = StreamingInline::default();
+    for (newline, _) in src.match_indices('\n') {
+        seam.advance(src, newline + 1, &mut inline);
+    }
+    seam.scan_partial(src, &mut inline);
+    if seam.partial_literal(src) {
+        Cow::Borrowed(src)
+    } else {
+        match inline.stabilize(src, 0) {
+            DisplayText::Raw(text) => Cow::Borrowed(text),
+            DisplayText::Patched(patch) => Cow::Owned(patch.materialize()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_repair_borrows_long_prefix_and_resolves_a_price() {
+    let text = "x".repeat(CHUNK_BYTES);
+    let mut raw = AppendTail::from(text.clone());
+    let mut stream = StreamingMarkdown::default();
+    assert!(matches!(stream.advance(&raw), DisplayText::Raw(value)
+        if value.as_ptr() == raw.as_ptr()));
+    raw.push_str(" $x + 1 ");
+    let DisplayText::Patched(patch) = stream.advance(&raw) else {
+        panic!("expected an unfinished math repair");
+    };
+    assert_eq!(patch.prefix.as_ptr(), raw.as_ptr());
+    assert_eq!(patch.body, "x + 1");
+    assert_eq!(patch.trailing, " ");
+    assert_eq!(patch.materialize(), format!("{text} x + 1 "));
+
+    let mut raw = AppendTail::from(text);
+    let mut stream = StreamingMarkdown::default();
+    raw.push_str(" $20");
+    assert!(!stream.update(&raw).tail.plain);
+    raw.push_str(".");
+    assert!(!stream.update(&raw).tail.plain);
+    raw.push_str(" This is prose.");
+    assert!(stream.update(&raw).tail.plain);
+    raw.push_str(" $2+2$");
+    assert!(!stream.update(&raw).tail.plain);
 }
 
 #[cfg(test)]
@@ -835,6 +1337,118 @@ fn streaming_markdown_stabilizes_only_incomplete_inline_content() {
 
 #[cfg(test)]
 #[::core::prelude::v1::test]
+fn streaming_and_clean_scans_handle_numeric_dollars() {
+    let theme = Theme::new(ThemeMode::Dark);
+    let style = (theme.ui().text_primary, 1f32.to_bits());
+    for (raw, expected_markup, formula) in [
+        (
+            "费用$20！公式$x+1$。",
+            "费用$20！公式[@](snippet:0)。",
+            "x+1",
+        ),
+        (
+            "费用$20？公式$x+1$。",
+            "费用$20？公式[@](snippet:0)。",
+            "x+1",
+        ),
+        (
+            "费用$20，公式$x+1$。",
+            "费用$20，公式[@](snippet:0)。",
+            "x+1",
+        ),
+        (
+            "价格$100、$200与$a+b$",
+            "价格$100、$200与[@](snippet:0)",
+            "a+b",
+        ),
+        ("价格$20元和$x+1$", "价格$20元和[@](snippet:0)", "x+1"),
+        (
+            "Price $20 and $x+1$ end",
+            "Price $20 and [@](snippet:0) end",
+            "x+1",
+        ),
+        ("($20) or $x$", "($20) or [@](snippet:0)", "x"),
+        ("($20)$x$", "($20)[@](snippet:0)", "x"),
+        ("$20) and $x$", "$20) and [@](snippet:0)", "x"),
+        ("$20 + x$", "[@](snippet:0)", "20 + x"),
+        ("$1/2$", "[@](snippet:0)", "1/2"),
+        ("$2^n$", "[@](snippet:0)", "2^n"),
+        ("$2^n$。", "[@](snippet:0)。", "2^n"),
+        ("$3.14r^2$", "[@](snippet:0)", "3.14r^2"),
+        ("$1,000.25+x$", "[@](snippet:0)", "1,000.25+x"),
+        ("$0$", "[@](snippet:0)", "0"),
+        ("$20)+x$", "[@](snippet:0)", "20)+x"),
+    ] {
+        let mut tail = AppendTail::default();
+        let mut streaming = StreamingMarkdown::default();
+        let mut old = None;
+        for (start, ch) in raw.char_indices() {
+            tail.push_str(&raw[start..start + ch.len_utf8()]);
+            let part = streaming.update(&tail).tail;
+            let mut plan = scan_part(&part, style, theme, old.as_ref());
+            plan.lineage = part.lineage;
+            old = Some(plan);
+        }
+        let streamed = old.expect("nonempty fixture");
+        let clean = scan(raw.into(), style, theme, Default::default());
+        for plan in [streamed, clean] {
+            assert_eq!(plan.markup, expected_markup, "{raw:?}");
+            assert_eq!(plan.formulas.len(), 1, "{raw:?}");
+            assert_eq!(plan.formulas[0].0.source, formula, "{raw:?}");
+            assert!(!plan.formulas[0].0.display, "{raw:?}");
+        }
+    }
+    let raw = "费用$20！公式$x+1";
+    let mut streaming = StreamingMarkdown::default();
+    let part = streaming.update(&raw.to_owned().into()).tail;
+    assert_eq!(part.source, "费用$20！公式x+1");
+    assert!(scan_part(&part, style, theme, None).formulas.is_empty());
+    assert!(
+        scan(raw.into(), style, theme, Default::default())
+            .formulas
+            .is_empty()
+    );
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn currency_survives_english_and_cjk_punctuation() {
+    let theme = Theme::new(ThemeMode::Dark);
+    let style = (theme.ui().text_primary, 1f32.to_bits());
+    for suffix in [
+        "", ".", ",", ":", ";", "!", "?", ")", "—", "。", "，", "、", "：", "；", "！", "？", "元",
+        "  + x", " and",
+    ] {
+        let price = format!("$20{suffix}");
+        assert!(!dollar_can_open(&price[1..], 1), "{price:?}");
+        for (raw, expected_markup) in [
+            (price.clone(), String::new()),
+            (format!("{price} $x+1$"), format!("{price} [@](snippet:0)")),
+        ] {
+            let mut tail = AppendTail::default();
+            let mut streaming = StreamingMarkdown::default();
+            for (start, ch) in raw.char_indices() {
+                tail.push_str(&raw[start..start + ch.len_utf8()]);
+                streaming.update(&tail);
+            }
+            let part = streaming.update(&tail).tail;
+            assert_eq!(part.source.as_str(), raw.as_str());
+            let streamed = scan_part(&part, style, theme, None);
+            let clean = scan(raw.clone().into(), style, theme, Default::default());
+            for plan in [streamed, clean] {
+                assert_eq!(plan.markup.as_str(), expected_markup.as_str(), "{raw:?}");
+                assert_eq!(
+                    plan.formulas.len(),
+                    usize::from(!expected_markup.is_empty()),
+                    "{raw:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
 fn scan_distinguishes_prices_from_dollar_math() {
     let theme = Theme::new(ThemeMode::Dark);
     for (raw, markup, formulas) in [
@@ -913,6 +1527,142 @@ const MIXED_MARKDOWN: &str = concat!(
     "| One | Two |\n| --- | --- |\n| a | b |\n\n",
     "~~~python\ndef greet():\n    return '世界'\n\nStill fenced.\n~~~\n\n",
 );
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_ignores_indented_fence_after_prose() {
+    let through_fence = format!(
+        "prose\n    ~~~\n{}\n~~~\ninside\n~~~\n",
+        "x".repeat(CHUNK_BYTES)
+    );
+    let mut raw = AppendTail::default();
+    let mut stream = StreamingMarkdown::default();
+    for line in through_fence.split_inclusive('\n') {
+        raw.push_str(line);
+        assert_eq!(stream.update(&raw).iter().count(), 1);
+    }
+    raw.push_str("after\n");
+    let parts = stream.update(&raw);
+    assert_eq!(parts.iter().count(), 2);
+    assert_eq!(parts.tail.offset, through_fence.len());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_tracks_worker_triggers_across_promotion() {
+    for (lead, plain) in [
+        ("  —", true),
+        ("$20！ ", true),
+        ("$x$ ", false),
+        ("    ", false),
+    ] {
+        let bytes = 4 * 1024 * 1024;
+        let text = format!("{lead}{}", "x".repeat(bytes - lead.len()));
+        let mut raw = AppendTail::from(text);
+        let mut stream = StreamingMarkdown::default();
+        assert_eq!(stream.update(&raw).iter().count(), 1);
+        raw.push_str("\n\nnext\n");
+        let parts = stream.update(&raw);
+        let archived = parts.iter().next().expect("promoted paragraph");
+        assert_eq!(archived.source.as_str(), &raw[..bytes + 2]);
+        assert_eq!(archived.plain, plain, "{lead:?}");
+        assert_eq!(parts.tail.source.as_str(), "next\n");
+        assert!(parts.tail.plain);
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_keeps_line_end_across_appended_padding() {
+    let mut stream = StreamingMarkdown::default();
+    let mut raw = AppendTail::from("prose".to_owned());
+    let padding = " ".repeat(4 * 1024 * 1024);
+    for delta in [padding.as_str(), "\t", "\r", "\n"] {
+        raw.push_str(delta);
+        assert!(
+            matches!(stream.advance(&raw), DisplayText::Raw(text) if text.as_ptr() == raw.as_ptr())
+        );
+        assert_eq!(stream.inline.block_end, "prose".len());
+        assert_eq!(stream.inline.cursor, raw.len());
+    }
+    for (ending, expected) in [(" \t\r\n", 2), ("\u{a0}\n", 1)] {
+        let mut raw = AppendTail::from(format!("$$\n{}\n$$", "x".repeat(CHUNK_BYTES)));
+        let mut stream = StreamingMarkdown::default();
+        stream.advance(&raw);
+        raw.push_str(ending);
+        raw.push_str("next\n");
+        let count = stream.update(&raw).iter().count();
+        assert_eq!(count, expected);
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_advances_html_marker_windows_across_deltas() {
+    let text = "x".repeat(4 * 1024 * 1024);
+    for start in ["<!--", "<!--\n"] {
+        let mut raw = AppendTail::from(start.to_owned());
+        let mut stream = StreamingMarkdown::default();
+        stream.advance(&raw);
+        raw.push_str(&text);
+        stream.advance(&raw);
+        assert_eq!(
+            stream.seam.html_line.next + 2,
+            raw.len() - stream.seam.line_start
+        );
+        for delta in ["\n", "\n", "still inside\n-", "-", ">", "\r", "\n"] {
+            raw.push_str(delta);
+            stream.advance(&raw);
+            assert_eq!(stream.offset, 0);
+        }
+        assert!(stream.seam.html.is_none());
+        raw.push_str("\nafter\n");
+        assert_eq!(stream.update(&raw).tail.source.as_str(), "after\n");
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_keeps_nested_and_nonclosing_lines_inside_their_blocks() {
+    let padding = "x".repeat(CHUNK_BYTES);
+    for source in [
+        format!("- {padding}\n  ## Heading\n  continuation\n"),
+        format!("{padding}\n##\x0cstill prose\ncontinuation\n"),
+        format!("$$${padding}$$$\ncontinuation\n"),
+        format!("~~~text\n{padding}\n~~~\u{a0}\ncontinuation\n"),
+    ] {
+        let raw = AppendTail::from(source);
+        let parts = StreamingMarkdown::default().update(&raw);
+        assert_eq!(parts.iter().count(), 1);
+        assert_eq!(parts.tail.source.as_str(), &*raw);
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_retains_split_display_closers_and_list_boundaries() {
+    let source = format!("\\[\n{}\n\\]", "x".repeat(CHUNK_BYTES));
+    let mut raw = AppendTail::default();
+    let mut stream = StreamingMarkdown::default();
+    for delta in [&source[..source.len() - 1], "]", "\n", "next\n"] {
+        raw.push_str(delta);
+        stream.update(&raw);
+    }
+    assert_eq!(stream.offset, source.len() + 1);
+
+    for source in ["* *", "* **bold", "$2[x$", "$2<y$"] {
+        let mut raw = AppendTail::default();
+        let mut stream = StreamingMarkdown::default();
+        for ch in source.chars() {
+            raw.push_str(ch.encode_utf8(&mut [0; 4]));
+            stream.update(&raw);
+        }
+        assert_eq!(
+            stream.update(&raw).tail.source.as_str(),
+            stabilize_streaming_markdown(source)
+        );
+    }
+}
 
 #[cfg(test)]
 #[::core::prelude::v1::test]
@@ -1081,65 +1831,186 @@ fn streaming_markdown_worker_prefix_matches_clean_scan() {
 #[::core::prelude::v1::test]
 #[ignore = "run optimized with --ignored --nocapture"]
 fn streaming_markdown_mixed_append_benchmark() {
-    // Each run seeds the prefix and builds all initial worker plans untimed.
-    // A sample appends raw bytes, updates cuts and repaired display, and runs
-    // the production Markdown/math/highlight worker with its previous plans.
-    // It includes chunk promotion and excludes GUI layout and image compilation.
     let theme = Theme::new(ThemeMode::Dark);
     let style = (theme.ui().text_primary, 1f32.to_bits());
-    let deltas: Vec<_> = MIXED_MARKDOWN.split_inclusive('\n').collect();
-    let repetitions = CHUNK_BYTES / MIXED_MARKDOWN.len() + 2;
-    let iterations = repetitions * deltas.len();
-    for mib in [2, 4] {
-        let bytes = mib * 1024 * 1024;
-        let mut seed = MIXED_MARKDOWN.repeat(bytes / MIXED_MARKDOWN.len());
-        seed.push_str(&" ".repeat(bytes - seed.len()));
-        // Reserve just the timed incoming bytes to isolate cache/source work
-        // from the occasional amortized growth of the retained raw String.
-        seed.reserve(repetitions * MIXED_MARKDOWN.len());
-        let mut block = Block {
-            tail: seed.into(),
-            ..Block::default()
-        };
-        let initial = block.markdown_parts();
-        let chunks = initial.prefix.as_ref().unwrap().len();
-        let mut previous = Arc::new(TurnPlan::scan(
-            vec![(0, false, initial)],
-            style,
-            theme,
-            None,
-        ));
-        let mut times = Vec::with_capacity(iterations);
-        let mut prep = Vec::with_capacity(iterations);
-        for index in 0..iterations {
-            let start = Instant::now();
-            block.tail.push_str(deltas[index % deltas.len()]);
-            let sources = vec![(0, false, block.markdown_parts())];
-            let unchanged = previous.matches(&sources, style);
-            prep.push(start.elapsed());
-            if !unchanged {
-                previous = Arc::new(TurnPlan::scan(sources, style, theme, Some(previous)));
+    let plain = "More ordinary words flow through the same paragraph as text arrives. ";
+    for (label, leading, unit) in [
+        ("mixed Markdown", "", MIXED_MARKDOWN),
+        (
+            "consecutive fences",
+            "",
+            "~~~python\nprint('Streaming')\n~~~\n",
+        ),
+        (
+            "consecutive ATX headings",
+            "",
+            "## Heading with ordinary text\n",
+        ),
+        ("plain paragraph", "", plain),
+        ("plain paragraph with leading spaces", "  ", plain),
+        ("plain paragraph with leading em dash", "—", plain),
+    ] {
+        let deltas: Vec<_> = unit.split_inclusive('\n').collect();
+        let repetitions = (3 * CHUNK_BYTES).div_ceil(unit.len());
+        let iterations = repetitions * deltas.len();
+        let incoming = repetitions * unit.len();
+        for mib in [2, 4] {
+            // Build the initial plans and reserve raw append space before timing.
+            let bytes = mib * 1024 * 1024 - leading.len();
+            let mut seed = String::with_capacity(bytes + leading.len() + incoming);
+            seed.push_str(leading);
+            for _ in 0..bytes / unit.len() {
+                seed.push_str(unit);
             }
-            std::hint::black_box(&previous);
-            times.push(start.elapsed());
-        }
-        assert!(block.markdown_parts().prefix.as_ref().unwrap().len() > chunks);
-        eprintln!(
-            "{mib} MiB, {chunks} initial chunks, {iterations} deltas ({} bytes)",
-            repetitions * MIXED_MARKDOWN.len(),
-        );
-        for (label, samples) in [
-            ("UI preparation", &mut prep),
-            ("including worker", &mut times),
-        ] {
-            samples.sort_unstable();
-            let mean = samples.iter().sum::<Duration>() / iterations as u32;
+            let remainder = bytes % unit.len();
+            if let Some(newline) = unit.find('\n') {
+                // Pad the first line so the seed ends at a complete block.
+                seed.insert_str(newline, &" ".repeat(remainder));
+            } else {
+                seed.push_str(&unit[..remainder]);
+            }
+            let mut block = Block {
+                tail: seed.into(),
+                ..Block::default()
+            };
+            let initial = block.markdown_parts();
+            let archived = initial.iter().count() - 1;
+            let mut previous = Arc::new(TurnPlan::scan(
+                vec![(0, false, initial)],
+                style,
+                theme,
+                None,
+            ));
+            let mut ui = Vec::with_capacity(iterations);
+            let mut scan = Vec::with_capacity(iterations);
+            let mut snapshot = Vec::with_capacity(iterations);
+            let mut worker = Vec::with_capacity(iterations);
+            let mut total = Vec::with_capacity(iterations);
+            for delta in deltas.iter().cycle().take(iterations) {
+                let start = Instant::now();
+                block.tail.push_str(delta);
+                let sources = vec![(0, false, block.markdown_parts())];
+                let unchanged = previous.matches(&sources, style);
+                let prepared = Instant::now();
+                if !unchanged {
+                    previous = Arc::new(TurnPlan::scan(sources, style, theme, Some(previous)));
+                }
+                let finished = Instant::now();
+                std::hint::black_box(&previous);
+                let markdown = block.markdown.borrow();
+                scan.push(markdown.update_scan_time);
+                snapshot.push(markdown.update_snapshot_time);
+                ui.push(prepared - start);
+                if !unchanged {
+                    worker.push(finished - prepared);
+                }
+                total.push(finished - start);
+            }
+            let final_archived = block.markdown_parts().iter().count() - 1;
+            if unit.contains('\n') {
+                assert!(final_archived >= archived + 2, "{label}");
+            } else {
+                assert_eq!(final_archived, 0, "{label}");
+            }
             eprintln!(
-                "{label}: mean {mean:?}, median {:?}, p95 {:?}, max {:?}",
-                samples[iterations / 2],
-                samples[iterations * 95 / 100],
-                samples[iterations - 1],
+                "{label}, {mib} MiB, {archived} → {final_archived} archived parts + 1 active, \
+                 {iterations} deltas ({incoming} bytes)"
             );
+            for (stage, samples) in [
+                ("scanner/stabilization", &mut scan),
+                ("SharedString snapshots", &mut snapshot),
+                ("UI preparation", &mut ui),
+                ("worker", &mut worker),
+                ("including worker", &mut total),
+            ] {
+                samples.sort_unstable();
+                let count = samples.len();
+                let micros = |time: Duration| time.as_secs_f64() * 1_000_000.0;
+                let mean = micros(samples.iter().sum()) / count as f64;
+                let median = (micros(samples[(count - 1) / 2]) + micros(samples[count / 2])) / 2.0;
+                let p95 = micros(samples[(count * 95).div_ceil(100) - 1]);
+                let max = micros(samples[count - 1]);
+                eprintln!(
+                    "{stage} ({count}): mean {mean:.2}, median {median:.2}, \
+                     p95 {p95:.2}, max {max:.2} µs"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_keeps_long_plain_paragraph_as_one_part() {
+    for leading in ["", "  ", "—"] {
+        let source = format!("{leading}{}", "a".repeat(4103 - leading.len()));
+        let mut block = Block::default();
+        for delta in source.as_bytes().chunks(1024) {
+            block.tail.push_str(std::str::from_utf8(delta).unwrap());
+            let parts = block.markdown_parts();
+            assert_eq!(parts.iter().count(), 1, "{leading:?}");
+            assert_eq!(parts.tail.source.as_str(), &*block.tail);
+        }
+        block.finish();
+        let parts = block.markdown_parts();
+        assert_eq!(parts.iter().count(), 1, "{leading:?}");
+        assert_eq!(parts.tail.source.as_str(), source);
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_promotes_adjacent_closed_blocks() {
+    let padding = "x".repeat(CHUNK_BYTES);
+    let fence = format!("~~~text\n{padding}\n\nStill code.\n~~~\n");
+    let display = format!("$$\n{padding}\n\n+ 1\n$$\n");
+    for section in ["## Heading\n", &fence, &display] {
+        let content = section.repeat((2 * CHUNK_BYTES).div_ceil(section.len()) + 2);
+        let mut block = Block::default();
+        for delta in content.split_inclusive('\n') {
+            block.tail.push_str(delta);
+            let parts = block.markdown_parts();
+            for part in parts.prefix.iter().flat_map(|prefix| prefix.iter()) {
+                let end = part.offset + part.source.len();
+                assert_eq!(part.offset % section.len(), 0);
+                assert_eq!(end % section.len(), 0);
+                assert_eq!(part.source.as_str(), &block.tail[part.offset..end]);
+            }
+            assert_eq!(parts.tail.offset % section.len(), 0);
+        }
+        assert!(block.markdown_parts().iter().count() >= 3);
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_repairs_split_inline_delimiters_in_long_paragraph() {
+    for (open, close, repaired) in [
+        ("$x + 1", "$", "x + 1"),
+        (
+            "[label](https://example.org",
+            ")",
+            "[label](#streaming-pending)",
+        ),
+        ("**bold", "**", "**bold**"),
+        ("``literal `code", "``", "``literal `code``"),
+    ] {
+        let base = format!("  —{} ", "a".repeat(CHUNK_BYTES));
+        let mut block = Block::default();
+        block.tail.push_str(&base);
+        for part in [open, close] {
+            for byte in part.as_bytes() {
+                block
+                    .tail
+                    .push_str(std::str::from_utf8(std::slice::from_ref(byte)).unwrap());
+                assert_eq!(block.markdown_parts().iter().count(), 1, "{part:?}");
+            }
+            let expected = if part == open {
+                format!("{base}{repaired}")
+            } else {
+                format!("{base}{open}{close}")
+            };
+            assert_eq!(block.markdown_parts().tail.source.as_str(), expected);
         }
     }
 }
@@ -1271,6 +2142,18 @@ fn scan(
 }
 
 fn scan_part(part: &MarkdownPart, style: (u32, u32), theme: Theme, old: Option<&Plan>) -> Plan {
+    if part.plain {
+        return Plan {
+            fences: Default::default(),
+            highlighter: None,
+            source: part.source.clone(),
+            lineage: part.lineage,
+            markup: SharedString::default(),
+            stable_prefix: None,
+            parsed_prefix: None,
+            formulas: Arc::default(),
+        };
+    }
     let previous = old.map(|plan| plan.fences.clone()).unwrap_or_default();
     let old_prefix = old
         .filter(|plan| plan.lineage == part.lineage)
@@ -1575,6 +2458,9 @@ impl MathCache {
         self.plan(i, segment)?.highlighter.clone()
     }
     fn part_plan(&self, i: usize, segment: usize, part: &MarkdownPart) -> Option<&Plan> {
+        if part.plain {
+            return None;
+        }
         let turn = self.plans.peek(&i)?;
         if self.style != Some(turn.style) {
             return None;
@@ -2003,6 +2889,7 @@ fn streaming_markdown_keeps_the_link_row_and_rejects_stale_math_markup() {
                         source: source.clone().into(),
                         lineage,
                         stable: 0,
+                        plain: false,
                     },
                     cx.weak_entity(),
                     MarkdownExtensions::default(),

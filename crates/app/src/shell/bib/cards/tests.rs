@@ -1,7 +1,7 @@
-use super::{Theme, ThemeMode, card::Badge};
+use super::{Theme, ThemeMode};
 use crate::shell::tests::contrast;
 use std::prelude::v1::test;
-use typeditor_theme::contracts::ThemeProvider;
+use typeditor_theme::{contracts::ThemeProvider, ui::BadgeTone};
 
 #[test]
 fn card_badges_and_doi_meet_wcag_aa_in_both_card_states() {
@@ -13,17 +13,17 @@ fn card_badges_and_doi_meet_wcag_aa_in_both_card_states() {
             assert!(ratio >= 4.5, "{mode:?} {label} contrast: {ratio:.2}:1");
         };
         for (label, badge) in [
-            ("Key", Badge::Key),
-            ("Article", Badge::Article),
-            ("Conference", Badge::Conference),
-            ("Book", Badge::Book),
-            ("Misc / online", Badge::Other),
-            ("Cited", Badge::Cited),
-            ("Uncited / tag", Badge::Neutral),
-            ("Duplicate key", Badge::Duplicate),
+            ("Key", BadgeTone::Accent),
+            ("Article", BadgeTone::Teal),
+            ("Conference", BadgeTone::Violet),
+            ("Book", BadgeTone::Warning),
+            ("Misc / online", BadgeTone::Slate),
+            ("Cited", BadgeTone::Success),
+            ("Uncited / tag", BadgeTone::Neutral),
+            ("Duplicate key", BadgeTone::Amber),
         ] {
             // The badge fill is opaque and stays the same on the lifted card.
-            let (ink, fill) = badge.colors(theme);
+            let (ink, fill) = badge.colors(mode, theme.ui().bg_sidebar);
             check(label, ink, fill);
         }
         check("DOI", theme.link(), theme.ui().bg_sidebar);

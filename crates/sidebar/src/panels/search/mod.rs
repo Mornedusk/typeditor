@@ -9,7 +9,6 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Sizable,
     input::{Input, InputState},
-    tooltip::Tooltip,
 };
 use std::{path::PathBuf, sync::Arc};
 use typeditor_core::search::{FileSearchResult, ReplaceSpec, SearchMatch, SearchQuery};
@@ -84,6 +83,13 @@ macro_rules! search_icons {
         impl Glyph {
             pub const SVG_PATHS: &'static [&'static str] = &[$(concat!("icons/", $name, ".svg"),)+];
 
+            const fn name(self) -> Option<&'static str> {
+                match self {
+                    Self::Text(_) => None,
+                    $(Self::$icon => Some($name),)+
+                }
+            }
+
             fn render(self, icon_color: u32) -> AnyElement {
                 let path = match self {
                     Self::Text(text) => return text_glyph(text, icon_color),
@@ -135,31 +141,6 @@ fn text_glyph(text: &'static str, color: u32) -> AnyElement {
         .when(text == "ab", |d| d.underline())
         .child(text)
         .into_any_element()
-}
-
-pub fn button(
-    id: &'static str,
-    icon: Glyph,
-    hint: String,
-    active: bool,
-    mode: ThemeMode,
-) -> Stateful<Div> {
-    let theme = Theme::new(mode);
-    let ui = *theme.ui();
-    let button = strip()
-        .id(id)
-        .role(Role::Button)
-        .tab_index(0)
-        .aria_label(hint.clone())
-        .debug_selector(move || id.into())
-        .size(px(22.))
-        .justify_center()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-        .rounded(px(BUTTON_RADIUS))
-        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-        .child(icon.render(ui.text_secondary));
-    typeditor_theme::tokens::toggle_frame(button, mode, ui.bg_sidebar, active)
 }
 
 #[cfg(test)]

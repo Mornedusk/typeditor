@@ -1,11 +1,10 @@
 use super::*;
 use std::{collections::BTreeMap, path::Component};
 use typeditor_export::contracts::{LatexExportOptions, LatexExportRequest};
-use typeditor_theme::contracts::CHECKBOX_RADIUS;
+use typeditor_theme::ui::{UiCheckbox, UiToggle};
 
 const DOCUMENT_CLASSES: [&str; 5] = ["article", "report", "book", "IEEEtran", "acmart"];
 pub(super) const LABEL_WIDTH: f32 = 112.;
-const CONTROL_HEIGHT: f32 = 26.;
 
 type CheckboxField = fn(&mut LatexExportOptions) -> &mut bool;
 
@@ -41,6 +40,8 @@ impl Workbench {
             return col();
         };
         let label = self.t(K::LatexClass);
+        let mode = self.theme.mode();
+        let host = self.theme.dialog_bg();
         let classes = row()
             .id("latex-classes")
             .role(Role::RadioGroup)
@@ -50,27 +51,31 @@ impl Workbench {
             .gap_1()
             .children(DOCUMENT_CLASSES.map(|class| {
                 let active = options.document_class == class;
-                self.action(
+                UiToggle::new(
                     (ElementId::from("latex-class"), class),
+                    mode,
+                    host,
                     class,
                     active,
-                    cx,
-                    move |s, _, cx| {
-                        let e = &mut s.session.export;
-                        if !e.busy()
-                            && let Some(options) = &mut e.latex
-                            && options.document_class != class
-                        {
-                            options.document_class = class.to_owned();
-                            e.invalidate();
-                            cx.notify();
-                        }
-                    },
                 )
+                .build()
                 .role(Role::RadioButton)
-                .aria_toggled(active.into())
-                .tab_index(0)
-                .h(px(CONTROL_HEIGHT))
+                .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    cx.stop_propagation();
+                    let e = &mut s.session.export;
+                    if !e.busy()
+                        && let Some(options) = &mut e.latex
+                        && options.document_class != class
+                    {
+                        options.document_class = class.to_owned();
+                        e.invalidate();
+                        cx.notify();
+                    }
+                }))
                 .debug_selector(move || format!("latex-class-{class}"))
             }));
         let checks: [(K, CheckboxField, bool, bool); 4] = [
@@ -99,9 +104,6 @@ impl Workbench {
                 true,
             ),
         ];
-        let mode = self.theme.mode();
-        let colors = mode.surfaces();
-        let ui = self.ui();
         col()
             .gap_1()
             .child(
@@ -111,68 +113,36 @@ impl Workbench {
             )
             .child(col().pl(px(LABEL_WIDTH)).children(checks.map(
                 |(key, field, checked, enabled)| {
-                    let label = self.t(key);
-                    let selected = checked && enabled;
-                    let square = row()
-                        .flex_shrink_0()
-                        .justify_center()
-                        .size(px(14.))
-                        .rounded(px(CHECKBOX_RADIUS))
-                        .border_1()
-                        .border_color(rgb(if selected {
-                            colors.primary_border.unwrap_or(colors.primary)
-                        } else {
-                            colors.checkbox_border
-                        }))
-                        .bg(rgb(if selected {
-                            colors.primary
-                        } else {
-                            colors.input_bg
-                        }))
-                        .when(checked, |d| {
-                            d.child(chrome::icon(
-                                "check",
-                                12.,
-                                if enabled {
-                                    colors.primary_button_fg
-                                } else {
-                                    ui.text_muted
-                                },
-                            ))
-                        });
-                    row()
-                        .id(("latex-check", key as usize))
+                    let checkbox = UiCheckbox::new(
+                        ("latex-check", key as usize),
+                        mode,
+                        host,
+                        self.t(key),
+                        checked,
+                    );
+                    let checkbox = if enabled {
+                        checkbox
+                    } else {
+                        checkbox.disabled(self.t(K::DisabledOption))
+                    };
+                    checkbox
+                        .build()
                         .debug_selector(move || format!("latex-check-{key:?}"))
-                        .role(Role::CheckBox)
-                        .aria_label(label.clone())
-                        .aria_toggled(checked.into())
-                        .min_h(px(CONTROL_HEIGHT))
                         .gap(px(7.))
-                        .rounded(px(ROW_RADIUS))
-                        .map(|d| keyboard_focus(d, mode))
                         .when(enabled, |d| {
-                            d.tab_index(0)
-                                .cursor_pointer()
-                                .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    let e = &mut s.session.export;
-                                    if !e.busy()
-                                        && let Some(options) = &mut e.latex
-                                        && (key != K::LatexStripPrivate || options.bundle_slim_bib)
-                                    {
-                                        let value = field(options);
-                                        *value = !*value;
-                                        e.invalidate();
-                                        cx.notify();
-                                    }
-                                }))
+                            d.on_click(cx.listener(move |s, _, _, cx| {
+                                let e = &mut s.session.export;
+                                if !e.busy()
+                                    && let Some(options) = &mut e.latex
+                                    && (key != K::LatexStripPrivate || options.bundle_slim_bib)
+                                {
+                                    let value = field(options);
+                                    *value = !*value;
+                                    e.invalidate();
+                                    cx.notify();
+                                }
+                            }))
                         })
-                        .when(!enabled, |d| {
-                            d.text_color(rgb(ui.text_muted))
-                                .aria_description(self.t(K::DisabledOption))
-                        })
-                        .child(square)
-                        .child(label)
                 },
             )))
     }

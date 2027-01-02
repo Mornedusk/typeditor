@@ -1,6 +1,9 @@
 use super::super::*;
 use super::Signal;
-use typeditor_theme::tokens::{PILL, icon_svg as icon};
+use typeditor_theme::{
+    tokens::{PILL, icon_svg as icon},
+    ui::{ButtonVariant, ControlSize, TextSize, ToggleVariant, UiButton, UiToggle},
+};
 
 /// A command names the main entry without identifying a document in the tree.
 pub(in crate::shell) fn command_icon(id: &'static str, size: f32, color: u32) -> Div {
@@ -19,41 +22,18 @@ pub(in crate::shell) fn command_icon(id: &'static str, size: f32, color: u32) ->
         })
 }
 
-fn icon_caption(
-    button: Stateful<Div>,
-    glyph: &'static str,
-    label: SharedString,
-    color: u32,
-) -> Stateful<Div> {
-    button
-        .gap(px(6.))
-        .child(icon(glyph, 16., color).flex_shrink_0())
-        .when(!label.is_empty(), |d| {
-            d.child(div().min_w_0().truncate().child(label))
-        })
-}
-
 impl Workbench {
     pub(super) fn more_trigger(
         &self,
         id: &'static str,
         edge: f32,
     ) -> gpui_component::button::Button {
-        use gpui_component::{
-            FocusableExt,
-            button::{Button, ButtonVariants},
-        };
-        let label = self.t(K::More);
-        Button::new(id)
+        UiButton::new(id, self.theme.mode(), self.ui().bg_window, self.t(K::More))
+            .size(ControlSize::Lg)
+            .icon_only("more-horizontal")
+            .trigger()
             .debug_selector(|| id.into())
-            .ghost()
-            .focus_ring(false)
-            .map(|button| keyboard_focus(button, self.theme.mode()))
-            .compact()
             .size(px(edge))
-            .accessibility_label(label.clone())
-            .tooltip(label)
-            .child(icon("more-horizontal", 16., self.ui().text_secondary))
     }
 
     pub(in crate::shell) fn more_tools<T: Copy + 'static>(
@@ -139,56 +119,6 @@ impl Workbench {
         });
         self.badge(button, "assistant", signal, active, 2.)
     }
-    fn action_frame(
-        &self,
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        active: bool,
-        hover: Option<u32>,
-        cx: &mut Cx,
-        callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
-    ) -> Stateful<Div> {
-        let ui = self.ui();
-        row()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label.into())
-            .flex_shrink_0()
-            .justify_center()
-            .h(px(28.))
-            .px(px(7.))
-            .map(|d| keyboard_focus(d, self.theme.mode()))
-            .rounded(px(BUTTON_RADIUS))
-            .whitespace_nowrap()
-            .text_color(rgb(ui.text_secondary))
-            .when(active, |d| {
-                d.bg(rgb(self.theme.selected_bg()))
-                    .text_color(rgb(ui.text_primary))
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .map(|button| {
-                let Some(callback) = callback else {
-                    return button
-                        .cursor_default()
-                        .text_color(rgb(ui.text_muted))
-                        .aria_description(self.t(K::Disabled));
-                };
-                button
-                    .when_some(hover.filter(|_| !active), |d, hover| {
-                        d.hover(move |d| d.bg(rgb(hover)))
-                    })
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
-                        w.prevent_default();
-                        cx.stop_propagation()
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        cx.stop_propagation();
-                        callback(s, w, cx)
-                    }))
-            })
-    }
-
     pub(in crate::shell) fn action(
         &self,
         id: impl Into<ElementId>,
@@ -198,15 +128,18 @@ impl Workbench {
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let label = label.into();
-        self.action_frame(
-            id,
-            label.clone(),
-            active,
-            Some(self.theme.toolbar_hover_bg()),
-            cx,
-            Some(callback),
-        )
-        .when(!label.is_empty(), |d| d.child(label))
+        let mode = self.theme.mode();
+        let host = self.ui().bg_window;
+        let button = if active {
+            UiToggle::new(id, mode, host, label.clone(), active)
+                .size(ControlSize::Lg)
+                .frame()
+        } else {
+            UiButton::new(id, mode, host, label.clone())
+                .size(ControlSize::Lg)
+                .frame()
+        };
+        Self::bind_action(button, cx, callback).when(!label.is_empty(), |d| d.child(label))
     }
 
     pub(in crate::shell) fn outlined_action(
@@ -217,12 +150,12 @@ impl Workbench {
         cx: &mut Cx,
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        let label = label.into();
-        let button = self.outlined_frame(id, label.clone(), cx, Some(callback));
-        match glyph {
-            Some(glyph) => icon_caption(button, glyph, label, self.ui().text_secondary),
-            None => button.child(label),
-        }
+        let button = self.command_control(id, label, ButtonVariant::Outlined, true);
+        let button = match glyph {
+            Some(glyph) => button.icon(glyph),
+            None => button,
+        };
+        Self::bind_action(button.build(), cx, callback)
     }
 
     pub(in crate::shell) fn outlined_frame(
@@ -232,10 +165,10 @@ impl Workbench {
         cx: &mut Cx,
         callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
-        let enabled = callback.is_some();
-        self.action_frame(id, label, false, None, cx, callback)
-            .border_color(rgb(self.theme.control_border()))
-            .when(enabled, |d| control_hover(d, self.theme.mode()))
+        let button = self.command_control(id, label, ButtonVariant::Outlined, callback.is_some());
+        button
+            .frame()
+            .when_some(callback, |button, run| Self::bind_action(button, cx, run))
     }
 
     pub(in crate::shell) fn icon_button(
@@ -243,17 +176,15 @@ impl Workbench {
         id: impl Into<ElementId>,
         glyph: &'static str,
         label: impl Into<SharedString>,
-        active: bool,
+        _active: bool,
         cx: &mut Cx,
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        self.action(id, "", active, cx, callback)
-            .icon_hint(label)
-            .tab_index(0)
-            .size(px(24.))
-            .p_0()
-            .rounded(px(4.))
-            .child(icon(glyph, 14., self.ui().text_secondary))
+        let button = UiButton::new(id, self.theme.mode(), self.ui().bg_window, label)
+            .size(ControlSize::Sm)
+            .icon_only(glyph)
+            .build();
+        Self::bind_action(button, cx, callback)
     }
 
     pub(in crate::shell) fn icon_action(
@@ -261,20 +192,15 @@ impl Workbench {
         id: impl Into<ElementId>,
         glyph: &'static str,
         label: impl Into<SharedString>,
-        active: bool,
+        _active: bool,
         cx: &mut Cx,
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        let label = label.into();
-        let button = self.action_frame(
-            id,
-            label.clone(),
-            active,
-            Some(self.theme.toolbar_hover_bg()),
-            cx,
-            Some(callback),
-        );
-        icon_caption(button, glyph, label, self.ui().text_secondary)
+        let button = UiButton::new(id, self.theme.mode(), self.ui().bg_window, label)
+            .size(ControlSize::Lg)
+            .icon(glyph)
+            .build();
+        Self::bind_action(button, cx, callback)
     }
 
     pub(in crate::shell) fn primary_action(
@@ -295,32 +221,10 @@ impl Workbench {
         cx: &mut Cx,
         callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
-        let mode = self.theme.mode();
-        let s = mode.surfaces();
-        let enabled = callback.is_some();
-        self.action_frame(id, label, false, Some(s.primary_hover), cx, callback)
-            .when(enabled, |d| {
-                d.text_color(rgb(s.primary_button_fg))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(s.primary))
-                    .active(move |d| d.bg(rgb(s.primary_pressed)))
-                    .when_some(s.primary_border, |d, border| {
-                        let edge = BoxShadow::new(px(0.), px(0.), rgb(border).into())
-                            .spread_radius(px(1.))
-                            .inset();
-                        // GPUI replaces the entire shadow list on focus.
-                        d.shadow(vec![edge.clone()]).focus_visible(move |d| {
-                            d.border_color(rgb(s.focus)).shadow(vec![
-                                typeditor_theme::tokens::focus_ring_shadow(mode),
-                                edge,
-                            ])
-                        })
-                    })
-            })
-            .when(!enabled, |d| {
-                d.border_color(rgb(s.control_border))
-                    .bg(rgb(self.ui().bg_canvas))
-            })
+        let button = self.command_control(id, label, ButtonVariant::Primary, callback.is_some());
+        button
+            .frame()
+            .when_some(callback, |button, run| Self::bind_action(button, cx, run))
     }
 
     pub(in crate::shell) fn primary_action_if(
@@ -331,15 +235,31 @@ impl Workbench {
         cx: &mut Cx,
         callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
-        let label = label.into();
-        let ink = if callback.is_some() {
-            self.theme.mode().surfaces().primary_button_fg
-        } else {
-            self.ui().text_muted
-        };
-        let button = self.primary_frame(id, label.clone(), cx, callback);
-        icon_caption(button, glyph, label, ink)
+        let button = self.command_control(id, label, ButtonVariant::Primary, callback.is_some());
+        button
+            .icon(glyph)
+            .build()
+            .when_some(callback, |button, run| Self::bind_action(button, cx, run))
     }
+
+    fn command_control(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        variant: ButtonVariant,
+        enabled: bool,
+    ) -> UiButton {
+        let button = UiButton::new(id, self.theme.mode(), self.ui().bg_window, label)
+            .size(ControlSize::Lg)
+            .text_size(TextSize::Sm)
+            .variant(variant);
+        if enabled {
+            button
+        } else {
+            button.disabled(self.t(K::Disabled))
+        }
+    }
+
     pub(in crate::shell) fn button(
         &self,
         k: K,
@@ -350,6 +270,12 @@ impl Workbench {
         let id = ("action", k as usize);
         let command = move |s: &mut Self, w: &mut Window, cx: &mut Cx| s.command(k, w, cx);
         let glyph = match k {
+            K::ThemeDark | K::ThemeLight | K::LanguageZhCn | K::LanguageEnUs => {
+                let toggle =
+                    UiToggle::new(id, self.theme.mode(), self.ui().bg_window, label, active)
+                        .size(ControlSize::Lg);
+                return Self::bind_action(toggle.build(), cx, command);
+            }
             K::OpenFolder => "folder",
             K::OpenFile => "document",
             K::QuickOpen => "search",
@@ -359,7 +285,11 @@ impl Workbench {
                     .action(id, label, active, cx, command)
                     .rounded(px(ROW_RADIUS));
             }
-            _ => return self.action(id, label, active, cx, command),
+            _ if active => {
+                let button = self.command_control(id, label, ButtonVariant::Primary, true);
+                return Self::bind_action(button.build(), cx, command);
+            }
+            _ => return self.action(id, label, false, cx, command),
         };
         if active {
             return self.primary_action(id, label, glyph, cx, command);
@@ -376,40 +306,11 @@ impl Workbench {
             .bg(rgb(self.ui().bg_window))
     }
     pub(in crate::shell) fn pill(&self, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
-        let ui = self.ui();
-        let style = self.theme.pill(active, false);
-        let hover = self.theme.pill(active, true);
-        row()
-            .id(id)
-            .role(Role::Tab)
-            .map(|d| keyboard_focus(d, self.theme.mode()))
-            .aria_selected(active)
-            .cursor_pointer()
-            .flex_shrink_0()
-            .h(px(PILL.slot_height - 2. * PILL.padding_y))
+        UiToggle::new(id, self.theme.mode(), self.ui().bg_window, "", active)
+            .size(ControlSize::Lg)
+            .variant(ToggleVariant::Segmented)
+            .frame()
             .gap(px(PILL.gap))
-            .px(px(PILL.padding_x))
-            .py(px(PILL.padding_y))
-            .rounded(px(PILL.radius))
-            .whitespace_nowrap()
-            .text_color(rgb(style.foreground))
-            .font_weight(FontWeight(style.weight as f32))
-            .when_some(style.background, |d, c| d.bg(rgb(c)))
-            .border_1()
-            .border_color(
-                style
-                    .border
-                    .map(rgb)
-                    .map(Hsla::from)
-                    .unwrap_or_else(transparent_black),
-            )
-            .when(active, |tab| control_hover(tab, self.theme.mode()))
-            .when(!active, |tab| {
-                tab.hover(move |d| {
-                    d.text_color(rgb(hover.foreground))
-                        .bg(rgb(hover.background.unwrap_or(ui.bg_elevated)))
-                })
-            })
             .on_mouse_down(MouseButton::Left, |_, w, cx| {
                 w.prevent_default();
                 cx.stop_propagation()
@@ -435,20 +336,36 @@ impl Workbench {
         cx: &mut Cx,
         run: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
-        let enabled = run.is_some();
         let id = id.into();
-        let assistant = matches!(&id,ElementId::Name(name) if name.as_ref()=="assistant");
-        let button = self.action_frame(id, "", false, None, cx, run);
-        if enabled {
-            typeditor_theme::tokens::toggle_frame(
-                button.tab_index(0),
-                self.theme.mode(),
-                host,
-                active,
-            )
-            .when(assistant, |b| self.assistant_badge(b, active))
+        let assistant = matches!(&id, ElementId::Name(name) if name.as_ref() == "assistant");
+        let enabled = run.is_some();
+        let toggle = UiToggle::new(id, self.theme.mode(), host, "", active).size(ControlSize::Lg);
+        let toggle = if enabled {
+            toggle
         } else {
-            button
-        }
+            toggle.disabled(self.t(K::Disabled))
+        };
+        toggle
+            .frame()
+            .when_some(run, |button, run| Self::bind_action(button, cx, run))
+            .when(assistant && enabled, |button| {
+                self.assistant_badge(button, active)
+            })
+    }
+
+    pub(in crate::shell) fn bind_action(
+        button: Stateful<Div>,
+        cx: &mut Cx,
+        run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        button
+            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                w.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                run(s, w, cx);
+            }))
     }
 }

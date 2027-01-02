@@ -3,6 +3,7 @@ use crate::shell::*;
 use build_log::EventTime;
 use drawer::Page;
 use std::{fs, io};
+use typeditor_theme::ui::UiButton;
 
 // Retain protocol metadata only. Server logMessage, stderr and error strings
 // are free-form, potentially containing document text or environment values.
@@ -370,19 +371,28 @@ impl Workbench {
         if !compact {
             bar = bar.children(details.take())
         }
+        let button = UiButton::new(
+            "restart-lsp",
+            self.theme.mode(),
+            self.ui().bg_sidebar,
+            restart.clone(),
+        );
+        let button = if enabled {
+            button
+        } else {
+            button.disabled(self.t(K::Disabled))
+        };
         bar = bar.child(
-            self.tool_toggle(
-                "restart-lsp",
-                false,
-                self.ui().bg_sidebar,
-                cx,
-                enabled.then_some(|s: &mut Self, _: &mut Window, cx: &mut Cx| s.restart_lsp(cx)),
-            )
-            .debug_selector(|| "restart-lsp".into())
-            .size(px(26.))
-            .p_0()
-            .icon_hint(restart)
-            .child(chrome::icon("retry", 14., self.ui().text_secondary)),
+            button
+                .frame()
+                .debug_selector(|| "restart-lsp".into())
+                .size(px(26.))
+                .p_0()
+                .icon_hint(restart)
+                .child(chrome::icon("retry", 14., self.ui().text_secondary))
+                .when(enabled, |button| {
+                    Self::bind_action(button, cx, |s, _, cx| s.restart_lsp(cx))
+                }),
         );
         col()
             .debug_selector(|| "lsp-summary".into())

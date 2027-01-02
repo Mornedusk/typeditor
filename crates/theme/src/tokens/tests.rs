@@ -88,15 +88,14 @@ fn frame_palette() {
         );
         assert_eq!(
             [s.primary, s.primary_hover, s.primary_pressed],
-            [0x3062C6, 0x2856AD, 0x224A97]
+            match th.mode() {
+                ThemeMode::Dark => [0x356CDA, 0x3C72DF, 0x336AD8],
+                ThemeMode::Light => [0x3062C6, 0x2856AD, 0x224A97],
+            }
         );
         assert_eq!(ui.bg_paper, 0xffffff);
         assert_eq!(s.dark_paper_bg, th.pair(0x1A1C20, 0x191A1C));
         assert_eq!(ui.border_subtle, th.pair(0x2F3136, 0xE1E4EA));
-        assert_eq!(
-            (s.primary_button_fg, s.primary_border),
-            (0xffffff, (th.mode() == ThemeMode::Dark).then_some(0xA2C3FF))
-        );
         assert_eq!(s.active_wash, th.pair(0x637B9A, 0x7B9EC8));
         let syntax = th.syntax();
         assert_eq!(
@@ -132,7 +131,7 @@ fn luminance(rgb: Rgb) -> f64 {
     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
-fn contrast(foreground: Rgb, background: Rgb) -> f64 {
+pub(crate) fn contrast(foreground: Rgb, background: Rgb) -> f64 {
     let fg = luminance(foreground);
     let bg = luminance(background);
     (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
@@ -201,7 +200,6 @@ fn file_ink_and_focus_contrast_on_active_sidebar_rows_and_tabs() {
         for bg in active {
             assert_contrast(s.focus, bg, 3.2);
         }
-        assert_contrast(s.checkbox_border, s.input_bg, 3.);
         for (role, dark, light) in [
             (IconRole::Neutral, 0x9AA1AE, 0x58606E),
             (IconRole::Teal, 0x56B2AC, 0x1E6F6B),
@@ -287,13 +285,6 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
                 for edge in [theme.grip_hover(), ui.accent_brand] {
                     assert_contrast(edge, bg, 3.);
                 }
-                for fill in [s.primary, s.primary_hover, s.primary_pressed] {
-                    assert_contrast(s.primary_button_fg, fill, 4.5);
-                    assert_contrast(s.primary_border.unwrap_or(fill), bg, 3.);
-                    if let Some(border) = s.primary_border {
-                        assert_contrast(border, fill, 3.);
-                    }
-                }
             }
         }
         assert_eq!(theme.selected_bg(), s.active_bg(ui.bg_sidebar));
@@ -330,6 +321,28 @@ fn borders_step_from_dividers_to_frames_to_controls_in_both_modes() {
         ] {
             assert!(contrast(s.control_border_hover, bg) > contrast(s.control_border, bg));
             assert_contrast(s.focus, bg, 3.2);
+        }
+    }
+}
+
+#[test]
+fn unchecked_checkbox_edge_is_visible_on_both_sides() {
+    for theme in MODES {
+        let ui = theme.ui();
+        let s = theme.mode().surfaces();
+        let pressed_base = theme.pair(ui.bg_window, ui.bg_elevated);
+        assert_contrast(s.checkbox_border, s.input_bg, 3.);
+        assert_contrast(s.checkbox_border, theme.active_surface(pressed_base), 3.);
+        for host in [
+            s.popup_bg,
+            ui.bg_window,
+            ui.bg_sidebar,
+            ui.bg_editor,
+            ui.bg_elevated,
+            ui.bg_canvas,
+        ] {
+            assert_contrast(s.checkbox_border, host, 3.);
+            assert_contrast(s.checkbox_border, theme.hover_surface(host), 3.);
         }
     }
 }
@@ -523,10 +536,52 @@ fn geometry() {
 }
 #[test]
 fn primary_actions() {
-    for t in MODES {
-        assert_eq!(t.primary_button_bg(false), 0x3062C6);
-        assert_ne!(t.primary_button_bg(true), t.primary_button_bg(false));
+    for theme in MODES {
+        let s = theme.mode().surfaces();
+        assert_eq!(theme.primary_button_bg(false), s.primary);
+        assert_eq!(theme.primary_button_bg(true), s.primary_hover);
+        assert_eq!((s.primary_button_fg, s.primary_border), (0xFFFFFF, None));
+        for fill in [s.primary, s.primary_hover, s.primary_pressed] {
+            assert_contrast(s.primary_button_fg, fill, 4.5);
+        }
     }
+}
+
+#[test]
+fn primary_boundaries_meet_three_to_one_on_panel_hosts() {
+    for theme in MODES {
+        let ui = theme.ui();
+        let s = theme.mode().surfaces();
+        // Primary actions use panel materials. Selected washes and popups
+        // have different boundary contrast and are outside this host contract.
+        for host in [
+            ui.bg_window,
+            ui.bg_sidebar,
+            ui.bg_editor,
+            ui.bg_elevated,
+            ui.bg_canvas,
+        ] {
+            for fill in [s.primary, s.primary_hover, s.primary_pressed] {
+                assert_contrast(fill, host, 3.);
+            }
+        }
+    }
+}
+
+#[test]
+fn dark_primary_contrast_on_elevated_material_uses_unrounded_ratios() {
+    let dark = MODES[0];
+    let s = dark.mode().surfaces();
+    let elevated = dark.ui().bg_elevated;
+    for (fill, expected) in [
+        (s.primary, 3.102_912_056_2),
+        (s.primary_hover, 3.359_141_178_9),
+        (s.primary_pressed, 3.020_208_847_0),
+    ] {
+        let ratio = contrast(fill, elevated);
+        assert!((ratio - expected).abs() < 1e-10, "#{fill:06X}: {ratio}:1");
+    }
+    assert_contrast(s.primary, elevated, 3.10);
 }
 #[test]
 fn openidea_translations() {

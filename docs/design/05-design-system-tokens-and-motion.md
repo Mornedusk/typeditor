@@ -1,10 +1,31 @@
 - **Scope**: 工作台双主题、语义颜色、度量、图标、动效与界面文案的共享契约。
-- **Authoritative Code**: `crates/theme/src/contracts/mod.rs`、`crates/theme/src/contracts/i18n.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
+- **Authoritative Code**: `crates/theme/src/contracts/mod.rs`、`crates/theme/src/contracts/i18n.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`、`crates/theme/src/ui/`。
 - **Supersedes**: 原设计文档 01、08、10、11、12、16、18、19 中的设计令牌与动效条款。
 
 # 05 · 设计系统与动效
 
 `ThemeProvider` 提供 `ui()`、`syntax()`、`metrics()`。`ThemeMode::surfaces()` 提供 `SurfaceTokens`，`crates/theme/src/tokens/chrome.rs` 根据宿主材质派生交互状态。下表使用不透明 sRGB `#RRGGBB`，仅 `_rgba` 后缀采用 `#RRGGBBAA`。几何量为逻辑 px。
+
+## Layer 1 工作台控件
+
+`typeditor_theme::ui` 由 `gpui` 特性启用。`app`、`sidebar`、`preview` 和 `editor` 必须组合这些共享控件。需要新控件时先在 `theme::ui` 添加原语。
+
+| 组件 | 用途与状态 |
+|---|---|
+| `UiButton` | 执行一次性命令，无持久选中态 |
+| `UiToggle` | 切换持续开启状态，仅接收 `active` |
+| `UiDisclosure` | 展开或折叠内容，仅接收 `expanded` |
+| `UiCheckbox` | 勾选状态，方形标记为 14 × 14 px、R3 |
+| `UiBadge` | 简短计数或状态 |
+| `UiBanner` | 面板内的提示或状态消息 |
+| `UiPopoverFrame` | 弹出层外框 |
+
+动作控件以 `new(id, mode, host, label[, state])` 初始化，配置后调用 `.build()`。文字使用 `TextSize::Xs`、`Sm`、`Md`、`Lg`。
+
+| `ControlSize` | `Xs` | `Sm` | `Md` | `Lg` |
+|---|---|---|---|---|
+| 控件高度 (px) | 20 | 24 | 26 | 28 |
+| 图标边长 (px) | 12 | 14 | 16 | 16 |
 
 ## 界面文案
 
@@ -33,27 +54,26 @@ Serde 仅在导入时接受旧键 `BuildLog` 和 `RevealPreview`，分别解析�
 | `border_strong` | #393B40 | #CFD4DE |
 | `control_border` | #4E5157 | #C2C8D2 |
 | `control_border_hover` | #62666F | #9EA6B3 |
-| `checkbox_border` | #686D78 | #7C8390 |
+| `checkbox_border` | #6F747F | #7C8390 |
 | `active_wash` | #637B9A | #7B9EC8 |
 | `text_primary` | #DFE3EB | #222630 |
 | `text_secondary`、`neutral` | #B9C0CE | #404753 |
 | `text_muted`、`gutter_line_number` | #ADB7C7 | #495460 |
 | `gutter_border` | #26282C | #EBECF0 |
-| `current_line` | #24272E | #FBFCFD |
+| `current_line` | #2D323C | #E7ECF3 |
 | `selection_bg` / `selection_fg` | #2A4371 / #DFE1E5 | #E3EBFE / #000000 |
 | `inlay_bg` / `inlay_fg` | #252830 / #A2A5AA | #EDEDED / #696B71 |
 | `diff_inserted` / `diff_deleted` | #1F3229 / #3B2627 | #E2F5E4 / #FDEAE7 |
 | `diff_inserted_emphasis` / `diff_deleted_emphasis` | #1C4E35 / #732A2E | #A0E0A8 / #FFC2B7 |
 | `jump_beacon`（双向跳转） | #FF5A36 | #E5481F |
-| `primary` / `primary_hover` / `primary_pressed` | #3062C6 / #2856AD / #224A97 | #3062C6 / #2856AD / #224A97 |
-| `primary_border` / `primary_button_fg` | #A2C3FF / #FFFFFF | `None` / #FFFFFF |
+| `primary` / `primary_hover` / `primary_pressed` | #356CDA / #3C72DF / #336AD8 | #3062C6 / #2856AD / #224A97 |
+| `primary_border` / `primary_button_fg` | `None` / #FFFFFF | `None` / #FFFFFF |
 | `focus` / `focus_halo_rgba` | #3574F0 / #3574F052 | #3574F0 / #3574F03D |
 | `modal_scrim_rgba` | #00000066 | #00000033 |
 
 - 相对亮度严格满足 `bg_window < bg_sidebar < bg_editor < bg_elevated < popup_bg`。画布与纸张单独取色。
 - `active_bg(base)` 每通道按 `(82 × base + 18 × active_wash + 50) / 100` 混合一次，结果不透明。`accent_selected` 取 `bg_editor` 为底，结果为 #2A3038 / #E1E8F1。编辑器文本选区另用 `selection_bg` 与 `selection_fg`。
 - 可聚焦控件统一使用 `selected_bg()`，取 `bg_sidebar` 为底，深浅主题分别为 #262B34 / #DAE2EC。侧栏选中行、活动标签页、活动栏、标题栏开关、设置主从列表、预览工具栏与缩放预设共用此色。焦点实线同时与内侧选中底色、外侧宿主保持至少 3.20:1 的对比度。
-- 深色主按钮在静止、悬停、按下和键盘聚焦时均保留 1 px 的 `primary_border` 内描边。聚焦时叠加外侧光晕。
 - `hover_surface(host)` 在 `popup_bg` 或 `bg_elevated` 上返回 `bg_editor`，其他宿主返回 `bg_elevated`。
 - 行内审查在增删行上铺对应的差异底色，成对行中的变更片段使用 `diff_inserted_emphasis` 或 `diff_deleted_emphasis`。强调色在深色主题中更亮，在浅色主题中更暗。
 
@@ -102,21 +122,25 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 | 19 个语法角色、正文与删除线 `diagnostic_error` 分别对四种差异底色 | 4.5:1 |
 | 增加、删除底色分别与对应的片段强调色 | 1.30:1 |
 | 行内审查图标与按钮的静止、悬停、按下底色 | 4.5:1 |
-| 活动拖柄、复选框边线与输入底色、状态强调色、品牌强调色、合成后的静态滚动条滑块、主按钮外缘与宿主（浅色用填充，深色另测边线与填充） | 3.0:1 |
+| 活动拖柄、未勾选复选框边线与内侧输入底色及外侧弹出层或面板宿主（含悬停与按下底色）、状态强调色、品牌强调色、合成后的静态滚动条滑块、主按钮三态填充与面板宿主 | 3.0:1 |
 | 焦点实线与选中控件内侧填充、外侧宿主、输入框及组合框材质 | 3.20:1 |
 | 行内审查焦点实线与按钮三态底色及外侧工具栏底色 | 3.20:1 |
 | HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 4.5:1 |
+
+主按钮的宿主限定为 `bg_window`、`bg_sidebar`、`bg_editor`、`bg_elevated` 和 `bg_canvas`。深色主按钮在 `bg_elevated` #24262C 上的静止、悬停和按下填充对比度分别约为 3.1029120562:1、3.3591411789:1、3.0202088470:1。静止填充按未舍入的值验收 3.10:1。选中底色和 `popup_bg` 须单独验证控件边界对比度。
 
 ### 钴蓝色柔边焦点环与滚动条
 
 JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满足 `border_subtle < border_strong < control_border < control_border_hover`，Light 顺序相反。
 
 - 内部分隔线和行内审查工具栏外框用 `border_subtle`。岛屿、下拉与级联菜单、补全窗口、其他浮动工具栏、性能 HUD 和模态对话框使用 1 px `border_strong`。浮层保留投影，对话框另有遮罩。
-- 输入框、组合框、助手编辑框和次级按钮静止时用 `control_border`，悬停时用 `control_border_hover`。方形复选框使用 `checkbox_border`。
-- 活动栏、布局、面板与预览工具栏的开关由 `toggle_frame` 预留透明边线。选中时以 `selected_bg()` 填充，悬停保留该底色，活动栏另有指示条。仅在键盘焦点可见时显示钴蓝焦点环。
+- 输入框、组合框、助手编辑框和次级按钮静止时用 `control_border`，悬停时用 `control_border_hover`。未勾选的方形复选框使用 `checkbox_border`。普通面板上的已勾选方框以 `primary` 填充，深色 `popup_bg` 上改用 `primary_hover`。后者对白色勾记的对比度约为 4.501994:1，与弹出层底色的边界对比度约为 3.139259:1。
+- 活动栏、布局、面板与预览工具栏的开关使用 `UiToggle`。选中时以 `selected_bg()` 填充，悬停保留该底色，活动栏另有指示条。仅在键盘焦点可见时显示钴蓝焦点环。
 - 行内审查按钮静止时沿用工具栏的 `bg_elevated`（#24262C / #FBFCFD），悬停时使用 `bg_editor`（#1E1F22 / #F7F8FA）。深色按下时取 `selected_bg()`（#262B34），保证焦点实线与内侧填充达到 3.32:1。浅色按下时取 `active_surface(bg_elevated)`（#E4EBF3），对应 3.56:1。
 
 `crates/theme/src/tokens/gpui.rs` 中 `field_border` 和 `keyboard_focus` 在静止时已预留 1.0 px 边线。`focus_ring` 仅改内边颜色为 #3574F0，叠加 `focus_ring_shadow` 的 `BoxShadow`，偏移 (0, 0)，模糊半径 3.0 px，扩展 1.5 px，颜色取 `focus_halo_rgba`。距裁剪边界保留 `FOCUS_CLEARANCE = 4.0`。同步时设 `theme.focus_ring = false`，避免重复绘制，聚焦前后布局尺寸相同。
+
+主按钮仅在键盘焦点可见时使用专用焦点环。预留的 1 px 边线绘成宿主色，在按钮填充与外侧 1 px、零模糊的钴蓝实线 #3574F0 之间留出间隙，实线外叠加原有柔光。实线内外均与宿主色相邻，在深浅主题的面板宿主上，两侧对比度均达到 3.20:1。键盘焦点不可见时，静止、悬停和按下三态均无内描边或外轮廓。
 
 `FocusInputFrame` 接收输入实体 ID、焦点句柄、主题和调用方布置的外框。布局时读取当前窗口焦点，为未聚焦字段提供悬停边线，为已聚焦字段应用焦点环。内边距、前后缀和材质由调用方配置，边线切换保持字段几何不变。
 

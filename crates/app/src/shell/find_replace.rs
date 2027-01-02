@@ -3,7 +3,10 @@
 use super::*;
 use std::ops::Range;
 use typeditor_editor::view::{FindQuery, FindStatus, ReplaceOptions};
-use typeditor_sidebar::panels::search::{Glyph, button, field};
+use typeditor_sidebar::panels::search::field;
+use typeditor_theme::ui::{
+    ControlSize, Elevation, UiButton, UiDisclosure, UiPopoverFrame, UiToggle,
+};
 
 #[derive(Default)]
 pub(super) struct FindDefaults {
@@ -381,29 +384,64 @@ impl Render for FindBarView {
         let shell = owner.read(cx);
         let mode = shell.theme.mode();
         let ui = shell.ui();
+        let host = shell.theme.popup_bg();
         let status = &self.status;
-        let tool = |id, icon, hint, pressed, cmd| {
-            button(id, icon, hint, pressed, mode)
+        let bind = |button: Stateful<Div>, id: &'static str, cmd| {
+            button
+                .debug_selector(move || id.into())
+                .size(px(22.))
+                .flex_shrink_0()
+                .justify_center()
+                .p_0()
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                 .on_click(cx.listener(move |s, _, w, cx| s.command(cmd, w, cx)))
         };
+        let tool = |id, icon, hint, cmd| {
+            bind(
+                UiButton::new(id, mode, host, hint)
+                    .size(ControlSize::Sm)
+                    .icon_only(icon)
+                    .build(),
+                id,
+                cmd,
+            )
+        };
+        let text_toggle = |id, text: &'static str, hint: String, pressed, cmd| {
+            bind(
+                UiToggle::new(id, mode, ui.bg_elevated, hint.clone(), pressed)
+                    .size(ControlSize::Sm)
+                    .frame()
+                    .icon_hint(hint)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(text == "ab", |d| d.underline())
+                            .child(text),
+                    ),
+                id,
+                cmd,
+            )
+        };
         let query = field(&self.inputs[0], mode, "find-query", cx)
-            .child(tool(
+            .child(text_toggle(
                 "find-case",
-                Glyph::Text("Aa"),
+                "Aa",
                 shell.t(K::MatchCase),
                 self.query.case_sensitive,
                 Command::Case,
             ))
-            .child(tool(
+            .child(text_toggle(
                 "find-word",
-                Glyph::Text("ab"),
+                "ab",
                 shell.t(K::WholeWord),
                 self.query.whole_word,
                 Command::Word,
             ))
-            .child(tool(
+            .child(text_toggle(
                 "find-regex",
-                Glyph::Text(".*"),
+                ".*",
                 shell.t(K::UseRegex),
                 self.query.use_regex,
                 Command::Regex,
@@ -437,30 +475,34 @@ impl Render for FindBarView {
             .child(count)
             .child(tool(
                 "find-prev",
-                Glyph::Up,
+                "up",
                 format!("{}  Shift+Enter", shell.t(K::PreviousMatch)),
-                false,
                 Command::Prev,
             ))
             .child(tool(
                 "find-next",
-                Glyph::Down,
+                "down",
                 format!("{}  Enter", shell.t(K::NextMatch)),
-                false,
                 Command::Next,
             ))
-            .child(tool(
+            .child(bind(
+                UiToggle::new(
+                    "find-selection",
+                    mode,
+                    host,
+                    shell.t(K::FindInSelection),
+                    status.in_selection,
+                )
+                .size(ControlSize::Sm)
+                .icon_only("selection")
+                .build(),
                 "find-selection",
-                Glyph::Selection,
-                shell.t(K::FindInSelection),
-                status.in_selection,
                 Command::Selection,
             ))
             .child(tool(
                 "find-close",
-                Glyph::Close,
+                "close",
                 format!("{}  Esc", shell.t(K::Close)),
-                false,
                 Command::Close,
             ));
         let width = match shell.layout.grid.panes {
@@ -469,20 +511,21 @@ impl Render for FindBarView {
             _ => shell.layout.grid.center,
         };
         let tight = width < 410.;
-        let expand = tool(
+        let expand = bind(
+            UiDisclosure::new(
+                "find-expand",
+                mode,
+                host,
+                shell.t(K::ToggleReplace),
+                self.expanded,
+            )
+            .size(ControlSize::Sm)
+            .build(),
             "find-expand",
-            if self.expanded {
-                Glyph::ChevronDown
-            } else {
-                Glyph::ChevronRight
-            },
-            shell.t(K::ToggleReplace),
-            false,
             Command::Toggle,
         )
         .h_auto()
-        .self_stretch()
-        .aria_expanded(self.expanded);
+        .self_stretch();
         let mut top = row().gap(px(4.)).child(query);
         let mut lines = col().flex_1().gap(px(4.));
         if tight {
@@ -496,9 +539,9 @@ impl Render for FindBarView {
                 row()
                     .gap(px(4.))
                     .child(
-                        field(&self.inputs[1], mode, "find-replacement", cx).child(tool(
+                        field(&self.inputs[1], mode, "find-replacement", cx).child(text_toggle(
                             "find-preserve",
-                            Glyph::Text("AB"),
+                            "AB",
                             shell.t(K::PreserveCase),
                             self.options.preserve_case,
                             Command::Preserve,
@@ -506,25 +549,24 @@ impl Render for FindBarView {
                     )
                     .child(tool(
                         "find-replace",
-                        Glyph::Replace,
+                        "replace",
                         format!("{}  Enter", shell.t(K::Replace)),
-                        false,
                         Command::Replace,
                     ))
                     .child(tool(
                         "find-replace-all",
-                        Glyph::ReplaceAll,
+                        "replace-all",
                         format!(
                             "{}  {}",
                             shell.t(K::ReplaceAll),
                             dialogs::keys("Ctrl+Alt+Enter")
                         ),
-                        false,
                         Command::All,
                     )),
             );
         }
-        let mut widget = typeditor_theme::tokens::popup_frame(mode)
+        let mut widget = UiPopoverFrame::new(mode, Elevation::Floating)
+            .build()
             .track_focus(&self.focus)
             .tab_group()
             .debug_selector(|| "find-widget".into())

@@ -1,7 +1,10 @@
 //! Form controls shared by all settings categories and the assistant.
 use super::*;
 use std::hash::{Hash, Hasher};
-use typeditor_theme::tokens::FocusInputFrame;
+use typeditor_theme::{
+    tokens::{FocusInputFrame, METRICS},
+    ui::{BannerStyle, BannerTone, ControlSize, UiBanner, UiButton, UiCheckbox},
+};
 
 use gpui_component::{
     IndexPath, Sizable,
@@ -391,9 +394,13 @@ impl Workbench {
             )
             .when(self.settings.dialog.invalid, |d| {
                 d.child(
-                    div()
-                        .text_color(rgb(self.ui().diagnostic_error))
-                        .child(self.t(K::InvalidSetting)),
+                    UiBanner::new(
+                        self.theme.mode(),
+                        self.ui().bg_editor,
+                        BannerTone::Error,
+                        BannerStyle::InlineStrip,
+                    )
+                    .build(div().child(self.t(K::InvalidSetting))),
                 )
             })
     }
@@ -413,12 +420,9 @@ impl Workbench {
 }
 
 use catalog::Entry;
-use typeditor_theme::contracts::CHECKBOX_RADIUS;
 use ui::SheetLayout;
 
 const INDENT: f32 = 22.;
-const CHECK_MARK:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13" width="13" height="13"><path d="M2 6.5 5 9.5 11 3.5" fill="none" stroke="black" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>"#;
-const RESTORE:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M2 3v4h4M2 7a6 6 0 1 1 1 5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
 impl Workbench {
     fn change_check(&mut self, check: Check, w: &mut Window, cx: &mut Cx) {
@@ -433,8 +437,6 @@ impl Workbench {
         }
     }
 
-    // A disabled control never acquires the live action's hover, click or focus
-    // listeners. GPUI exposes AccessKit's disabled flag through synthetic nodes.
     pub(super) fn disabled_control(
         &self,
         id: impl Into<ElementId>,
@@ -442,56 +444,17 @@ impl Workbench {
         title: String,
         reason: K,
     ) -> Stateful<Div> {
-        self.disabled_field(id, role, title, reason, None)
-    }
-
-    fn disabled_field(
-        &self,
-        id: impl Into<ElementId>,
-        role: Role,
-        title: String,
-        reason: K,
-        toggled: Option<Toggled>,
-    ) -> Stateful<Div> {
-        let hint = format!("{} · {}", self.t(K::Disabled), self.t(reason));
-        let description = hint.clone();
-        row()
-            .id(id)
-            .role(Role::Group)
-            .a11y_synthetic_children(move |tree| {
-                let mut node = accesskit::Node::new(role);
-                node.set_label(title);
-                node.set_description(description);
-                node.set_disabled();
-                if let Some(value) = toggled {
-                    node.set_toggled(value);
-                }
-                tree.push_child(tree.synthetic_node_id("disabled"), node);
-            })
-            .cursor_default()
-            .text_color(rgb(self.ui().text_muted))
-            .rounded(px(BUTTON_RADIUS))
+        let hint = self.disabled_hint(reason);
+        UiButton::new(id, self.theme.mode(), self.ui().bg_editor, title)
+            .disabled(hint.clone())
+            .frame()
+            .role(role)
+            .p_0()
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
     }
 
-    pub(super) fn form_action(
-        &self,
-        id: impl Into<ElementId>,
-        title: String,
-        reason: Option<K>,
-        cx: &mut Cx,
-        run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
-    ) -> Stateful<Div> {
-        if let Some(reason) = reason {
-            return self
-                .disabled_control(id, Role::Button, title, reason)
-                .flex_shrink_0()
-                .justify_center()
-                .whitespace_nowrap();
-        }
-        self.action(id, "", false, cx, run)
-            .tab_index(0)
-            .icon_hint(title)
+    pub(super) fn disabled_hint(&self, reason: K) -> String {
+        format!("{} · {}", self.t(K::Disabled), self.t(reason))
     }
 
     pub(super) fn form_button(
@@ -515,31 +478,17 @@ impl Workbench {
         cx: &mut Cx,
         run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        let ui = self.ui();
-        let ink = if reason.is_some() {
-            ui.text_muted
+        let button = UiButton::new(id, self.theme.mode(), self.ui().bg_editor, title);
+        let glyph = if glyph == "restore" { "rebuild" } else { glyph };
+        let button = if labelled {
+            button.icon(glyph).icon_size(14.)
         } else {
-            ui.text_secondary
+            button.size(ControlSize::Sm).icon_only(glyph)
         };
-        let icon = if glyph == "restore" {
-            svg().data(RESTORE).size(px(14.)).text_color(rgb(ink))
-        } else {
-            chrome::icon(glyph, 14., ink)
-        };
-        self.form_action(id, title.clone(), reason, cx, run)
-            .h(px(26.))
-            .px(px(8.))
-            .gap(px(5.))
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .child(icon.flex_shrink_0())
-            .map(|d| {
-                if labelled {
-                    d.child(title)
-                } else {
-                    d.size(px(24.)).p_0()
-                }
-            })
+        match reason {
+            Some(reason) => button.disabled(self.disabled_hint(reason)).build(),
+            None => Self::bind_action(button.build(), cx, run),
+        }
     }
 
     pub(super) fn property_row(
@@ -593,40 +542,19 @@ impl Workbench {
         &self,
         check: Check,
         entry: &Entry,
-        w: &mut Window,
+        _w: &mut Window,
         cx: &mut Cx,
     ) -> Div {
-        let ui = self.ui();
-        let mode = self.theme.mode();
-        let s = mode.surfaces();
         let enabled = check.enabled(&self.settings);
-        let checked = check.value(&self.settings);
-        let id = ("settings-check", check as usize);
-        let handle = w
-            .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
-            .read(cx)
-            .clone();
-        let focused = enabled && handle.is_focused(w) && w.last_input_was_keyboard();
-        let toggled = if checked {
-            Toggled::True
-        } else {
-            Toggled::False
-        };
-        let control = if enabled {
-            let hint = entry.hint.clone();
-            row()
-                .id(id)
-                .track_focus(&handle)
-                .role(Role::CheckBox)
-                .aria_label(entry.title.clone())
-                .aria_description(hint.clone())
-                .aria_toggled(toggled)
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                .tab_index(0)
-                .cursor_pointer()
-                .text_color(rgb(ui.text_primary))
-                .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                .on_click(cx.listener(move |s, _, w, cx| s.change_check(check, w, cx)))
+        let checkbox = UiCheckbox::new(
+            ("settings-check", check as usize),
+            self.theme.mode(),
+            self.ui().bg_editor,
+            entry.title.clone(),
+            check.value(&self.settings),
+        );
+        let (checkbox, hint) = if enabled {
+            (checkbox, entry.hint.clone())
         } else {
             let reason = if !self.settings.lsp_enabled
                 && matches!(check, Check::Inlay | Check::Types | Check::Parameters)
@@ -635,58 +563,27 @@ impl Workbench {
             } else {
                 K::DisabledOption
             };
-            self.disabled_field(
-                id,
-                Role::CheckBox,
-                entry.title.clone(),
-                reason,
-                Some(toggled),
-            )
+            let hint = self.disabled_hint(reason);
+            (checkbox.disabled(hint.clone()), hint)
         };
-        let square = row()
-            .debug_selector(move || format!("square-{check:?}"))
-            .justify_center()
-            .flex_shrink_0()
-            .size(px(14.))
-            .rounded(px(CHECKBOX_RADIUS))
-            .border_1()
-            .border_color(rgb(if checked && enabled {
-                s.primary_border.unwrap_or(s.primary)
-            } else {
-                s.checkbox_border
-            }))
-            .bg(rgb(if checked && enabled {
-                s.primary
-            } else {
-                s.input_bg
-            }))
-            .when(focused, |d| focus_ring(d, mode))
-            .when(checked, |d| {
-                d.child(
-                    svg()
-                        .data(CHECK_MARK)
-                        .size(px(12.))
-                        .text_color(rgb(if enabled {
-                            s.primary_button_fg
-                        } else {
-                            ui.text_muted
-                        })),
-                )
-            });
+        let control = checkbox
+            .frame_with_square(|square| square.debug_selector(move || format!("square-{check:?}")))
+            .debug_selector(move || format!("check-{check:?}"))
+            .w_full()
+            .ml(px(-METRICS.focus_ring_width))
+            .gap(px(7.))
+            .when(enabled, |d| {
+                d.aria_description(hint.clone())
+                    .on_click(cx.listener(move |s, _, w, cx| s.change_check(check, w, cx)))
+            })
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .child(div().min_w_0().flex_1().child(entry.title.clone()));
         div()
             .when(entry.field.parent().is_some(), |d| d.pl(px(INDENT)))
-            .child(
-                control
-                    .debug_selector(move || format!("check-{check:?}"))
-                    .min_h(px(26.))
-                    .w_full()
-                    .gap(px(7.))
-                    .rounded(px(ROW_RADIUS))
-                    .child(square)
-                    .child(div().min_w_0().flex_1().child(entry.title.clone())),
-            )
+            .child(control)
     }
 }
+
 /// One outline encloses both the editor and any path actions.
 pub(super) fn property_frame<T: Styled>(frame: T, mode: ThemeMode, fill: u32) -> T {
     property_surface(field_border(frame, mode, false), fill)
@@ -847,37 +744,39 @@ impl Workbench {
         cx: &mut Cx,
         browse: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Div {
-        let ui = self.ui();
-        let button = |id: &str| SharedString::from(format!("{id}-{field:?}"));
+        let id = |prefix: &str| SharedString::from(format!("{prefix}-{field:?}"));
+        let mode = self.theme.mode();
+        let host = mode.surfaces().input_bg;
         let disabled = (field == EditField::Tinymist && !self.settings.lsp_enabled)
             .then_some(K::EnableService);
         let sources = disabled.or_else(|| (!available).then_some(K::NoSources));
+        let browse_button = UiButton::new(id("browse"), mode, host, self.t(K::Browse))
+            .size(ControlSize::Sm)
+            .icon_only("folder");
+        let browse_button = match disabled {
+            Some(reason) => browse_button.disabled(self.disabled_hint(reason)).build(),
+            None => Self::bind_action(browse_button.build(), cx, browse),
+        };
+        let source_button = UiButton::new(id("sources"), mode, host, self.t(K::SourceList))
+            .size(ControlSize::Sm)
+            .icon_only("chevron-down")
+            .icon_size(12.);
+        let source_button = match sources {
+            Some(reason) => source_button.disabled(self.disabled_hint(reason)).build(),
+            None => Self::bind_action(source_button.build(), cx, move |s, _, cx| {
+                let menu = &mut s.settings.dialog.source_menu;
+                *menu = (*menu != Some(field)).then_some(field);
+                s.notify_settings_sheet(cx);
+            }),
+        };
         row()
             .flex_shrink_0()
             .h_full()
+            .child(browse_button.debug_selector(move || format!("browse-{field:?}")))
             .child(
-                self.form_action(button("browse"), self.t(K::Browse), disabled, cx, browse)
-                    .debug_selector(move || format!("browse-{field:?}"))
-                    .size(px(24.))
-                    .p_0()
-                    .child(chrome::icon("folder", 14., ui.text_muted)),
-            )
-            .child(
-                self.form_action(
-                    button("sources"),
-                    self.t(K::SourceList),
-                    sources,
-                    cx,
-                    move |s, _, cx| {
-                        let menu = &mut s.settings.dialog.source_menu;
-                        *menu = (*menu != Some(field)).then_some(field);
-                        s.notify_settings_sheet(cx);
-                    },
-                )
-                .debug_selector(move || format!("sources-{field:?}"))
-                .size(px(24.))
-                .p_0()
-                .child(chrome::icon("chevron-down", 12., ui.text_muted)),
+                source_button
+                    .aria_expanded(self.settings.dialog.source_menu == Some(field))
+                    .debug_selector(move || format!("sources-{field:?}")),
             )
     }
     pub(super) fn source_choices(&self, field: EditField, cx: &mut Cx) -> Div {
@@ -889,29 +788,30 @@ impl Workbench {
         } else {
             K::SystemDefault
         });
-        row().child(
-            self.action(
+        row().child(Self::bind_action(
+            UiButton::new(
                 SharedString::from(format!("source-{field:?}")),
+                self.theme.mode(),
+                self.ui().bg_editor,
                 label,
-                false,
-                cx,
-                move |s, w, cx| {
-                    s.change_settings(w, cx, |c| {
-                        c.dialog.source_menu = None;
-                        if c.dialog.editing == field {
-                            c.reset_input()
-                        }
-                        match field {
-                            EditField::Tinymist => c.lsp_override_path = None,
-                            EditField::Cache => c.package_cache_path = None,
-                            _ => {
-                                c.agent.edit_field(field, "");
-                            }
-                        }
-                    })
-                },
             )
-            .tab_index(0),
-        )
+            .build(),
+            cx,
+            move |s, w, cx| {
+                s.change_settings(w, cx, |c| {
+                    c.dialog.source_menu = None;
+                    if c.dialog.editing == field {
+                        c.reset_input()
+                    }
+                    match field {
+                        EditField::Tinymist => c.lsp_override_path = None,
+                        EditField::Cache => c.package_cache_path = None,
+                        _ => {
+                            c.agent.edit_field(field, "");
+                        }
+                    }
+                })
+            },
+        ))
     }
 }

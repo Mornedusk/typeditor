@@ -1,15 +1,14 @@
 use super::*;
-use gpui_component::{
-    FocusableExt,
-    button::{Button, ButtonVariants},
-};
 use settings::{BibFields, BibSort};
 use std::{borrow::Cow, collections::HashSet};
 use typeditor_core::bib::{
     BibDiagnosticKind, BibDocument, BibEditError, BibEntry, TextPatch, parse_bibtex,
     patch_delete_entry, patch_reorder_entries,
 };
-use typeditor_theme::{contracts::PANE_PADDING_X, tokens::icon_svg};
+use typeditor_theme::{
+    contracts::PANE_PADDING_X,
+    ui::{BannerStyle, BannerTone, UiBanner, UiButton},
+};
 
 mod cards;
 mod catalog;
@@ -19,8 +18,6 @@ mod storage;
 mod tabs;
 #[cfg(test)]
 mod tests;
-
-const DIAGNOSTIC_WASH_OPACITY: f32 = 0.08;
 
 fn snapshot_text(text: &Rope) -> Cow<'_, str> {
     if let Some(contiguous) = text.as_str() {
@@ -178,26 +175,20 @@ impl BibManagerView {
         )
     }
 
-    fn diagnostic_source_button(&self, id: &'static str, label: K, cx: &Context<Self>) -> Button {
+    fn diagnostic_source_button(
+        &self,
+        id: &'static str,
+        label: K,
+        host: u32,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let stamp = self.stamp();
-        let label = self.t(label);
-        Button::new(id)
+        UiButton::new(id, self.theme.mode(), host, self.t(label))
+            .build()
             .debug_selector(move || id.into())
-            .ghost()
-            .h(px(26.))
             .min_w(px(4. * METRICS.ui_font_size + 2. * PANE_PADDING_X))
-            .px(px(PANE_PADDING_X))
-            .rounded(px(BUTTON_RADIUS))
+            .justify_center()
             .flex_shrink_0()
-            .focus_ring(false)
-            .map(|button| keyboard_focus(button, self.theme.mode()))
-            .accessibility_label(label.clone())
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(METRICS.ui_font_size))
-                    .child(label),
-            )
             .on_click(cx.listener(move |s, _, w, cx| s.open_diagnostic_source(stamp, w, cx)))
     }
 
@@ -226,31 +217,20 @@ impl BibManagerView {
             return None;
         }
         let message = self.diagnostic_message()?;
-        let ui = self.theme.ui();
-        let warning = rgb(ui.diagnostic_warning);
+        let mode = self.theme.mode();
+        let host = self.theme.ui().bg_editor;
+        let (_, fill) = BannerTone::Warning.colors(mode, host);
         Some(
-            div()
+            UiBanner::new(mode, host, BannerTone::Warning, BannerStyle::InlineStrip)
+                .action(self.diagnostic_source_button(
+                    "bib-locate-source",
+                    K::BibLocateSource,
+                    fill,
+                    cx,
+                ))
+                .build(message)
                 .mx(px(PANE_PADDING_X))
-                .my(px(4.))
-                .px(px(PANE_PADDING_X))
-                .py(px(4.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(PANE_PADDING_X))
-                .rounded(px(6.))
-                .bg(rgb(ui.bg_editor).blend(warning.opacity(DIAGNOSTIC_WASH_OPACITY)))
-                .border_1()
-                .border_color(warning.opacity(0.35))
-                .text_size(px(METRICS.ui_font_size))
-                .text_color(rgb(ui.text_primary))
-                .child(
-                    div()
-                        .flex_none()
-                        .child(icon_svg("warning", 14., ui.diagnostic_warning)),
-                )
-                .child(div().flex_1().min_w_0().child(message))
-                .child(self.diagnostic_source_button("bib-locate-source", K::BibLocateSource, cx)),
+                .my(px(4.)),
         )
     }
 
@@ -264,7 +244,12 @@ impl BibManagerView {
             .text_size(px(METRICS.ui_font_size))
             .text_color(rgb(self.theme.ui().text_primary))
             .child(self.t(K::BibParseFailure))
-            .child(self.diagnostic_source_button("bib-open-source", K::BibOpenSource, cx))
+            .child(self.diagnostic_source_button(
+                "bib-open-source",
+                K::BibOpenSource,
+                self.theme.ui().bg_editor,
+                cx,
+            ))
             .into_any_element()
     }
 

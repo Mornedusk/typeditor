@@ -2,7 +2,10 @@
 //! consumes the full remaining rectangle without changing child coordinates.
 use super::*;
 use typeditor_theme::contracts::ISLAND_RADIUS;
-use typeditor_theme::tokens::FocusInputFrame;
+use typeditor_theme::{
+    tokens::FocusInputFrame,
+    ui::{ControlSize, Elevation, UiButton, UiPopoverFrame},
+};
 
 /// Keep component inputs in dialogs and prompt cards on the same focus
 /// treatment as compound fields without changing the component's sizing.
@@ -36,7 +39,8 @@ pub(super) fn text_field_with_disabled(
 }
 
 pub(super) fn floating_card(theme: Theme) -> Div {
-    typeditor_theme::tokens::popup_frame(theme.mode())
+    UiPopoverFrame::new(theme.mode(), Elevation::Floating)
+        .build()
         .flex()
         .flex_col()
 }
@@ -223,32 +227,16 @@ impl Workbench {
             return div().into_any_element();
         }
         let ui = self.ui();
-        let mut bar = row()
+        let mut bar = UiPopoverFrame::new(self.theme.mode(), Elevation::Floating)
+            .build()
+            .flex()
+            .items_center()
             .id(id)
             .debug_selector(move || id.into())
             .occlude()
             .h(px(30.))
-            .border_1()
-            .border_color(rgb(ui.border_strong))
             .p(px(2.))
-            .rounded(px(8.))
-            .bg(rgb(self.theme.popup_bg()))
-            .opacity(track.value())
-            .shadow(vec![
-                BoxShadow::new(
-                    px(0.),
-                    px(2.),
-                    black().opacity(if self.theme.mode() == ThemeMode::Dark {
-                        0.20
-                    } else {
-                        0.10
-                    }),
-                )
-                .blur_radius(px(8.)),
-            ])
-            .text_color(rgb(ui.text_secondary))
-            .text_size(px(12.))
-            .line_height(px(16.));
+            .opacity(track.value());
         let minimum = px(5. + 30. * actions.len() as f32);
         if width < minimum {
             actions = vec![ToolbarAction::new(
@@ -288,42 +276,44 @@ impl Workbench {
                 .shortcut
                 .as_ref()
                 .map_or_else(|| a.label.clone(), |key| format!("{}  {key}", a.label));
-            let hover = self.theme.hover_surface(self.theme.popup_bg());
-            let button = row()
-                .id(a.id)
-                .debug_selector(move || a.id.into())
-                .tab_index(0)
-                .icon_hint(tooltip)
-                .h(px(24.))
-                .px(px(7.))
-                .map(|d| keyboard_focus(d, self.theme.mode()))
-                .rounded(px(5.))
-                .gap(px(5.))
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .hover(move |d| d.bg(rgb(hover)))
-                .child(chrome::icon(a.glyph, 13., ui.text_secondary))
-                .when(show_labels, |d| {
-                    d.child(
-                        div()
-                            .debug_selector(move || format!("{}-label", a.id))
-                            .child(a.label),
-                    )
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, _, w, cx| {
-                        w.prevent_default();
-                        cx.stop_propagation();
-                        mouse(s, w, cx)
-                    }),
+            let button = UiButton::new(
+                a.id,
+                self.theme.mode(),
+                self.theme.popup_bg(),
+                a.label.clone(),
+            )
+            .size(ControlSize::Sm)
+            .frame()
+            .debug_selector(move || a.id.into())
+            .icon_hint(tooltip)
+            .aria_label(a.label.clone())
+            .px(px(7.))
+            .rounded(px(5.))
+            .gap(px(5.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .child(chrome::icon(a.glyph, 13., ui.text_secondary))
+            .when(show_labels, |d| {
+                d.child(
+                    div()
+                        .debug_selector(move || format!("{}-label", a.id))
+                        .child(a.label),
                 )
-                .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
-                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                        cx.stop_propagation();
-                        run(s, w, cx)
-                    }
-                }));
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    mouse(s, w, cx)
+                }),
+            )
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    run(s, w, cx)
+                }
+            }));
             bar = bar.child(button);
         }
         area.place(bar, track, track.effectively_open())

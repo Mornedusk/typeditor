@@ -1,6 +1,7 @@
 //! Grouped reference results and navigation.
 use crate::shell::*;
 use std::collections::HashSet;
+use typeditor_theme::ui::{BadgeTone, ControlSize, UiBadge, UiDisclosure};
 
 #[derive(Default)]
 pub(in crate::shell) struct References {
@@ -115,10 +116,7 @@ impl Workbench {
     ) -> Option<AnyElement> {
         let refs = &self.session.drawer.references;
         let ui = self.ui();
-        let base = keyboard_focus(base, self.theme.mode())
-            .cursor_pointer()
-            .tab_index(0)
-            .role(Role::Button);
+        let mode = self.theme.mode();
         Some(
             match *refs.rows.get(i)? {
                 Reference::Group(index) => {
@@ -129,33 +127,49 @@ impl Workbench {
                         .unwrap_or(path)
                         .display()
                         .to_string();
-                    let glyph = if refs.collapsed.contains(&index) {
-                        "chevron-right"
-                    } else {
+                    let expanded = !refs.collapsed.contains(&index);
+                    let glyph = if expanded {
                         "chevron-down"
+                    } else {
+                        "chevron-right"
                     };
-                    base.gap(px(4.))
-                        .aria_label(path.clone())
-                        .child(chrome::icon(glyph, 12., ui.text_secondary))
-                        .child(chrome::icon("document", 16., ui.text_secondary))
-                        .child(div().flex_1().min_w_0().truncate().child(path))
-                        .child(
-                            div()
-                                .mr(px(10.))
-                                .h(px(18.))
-                                .px(px(5.))
-                                .rounded(px(4.))
-                                .bg(rgb(ui.bg_elevated))
-                                .child(group.len().to_string()),
+                    UiDisclosure::new(
+                        ("drawer-row", i),
+                        mode,
+                        ui.bg_sidebar,
+                        path.clone(),
+                        expanded,
+                    )
+                    .size(ControlSize::Sm)
+                    .frame()
+                    .mx(px(ROW_INSET))
+                    .px(px(ROW_INSET))
+                    .gap(px(4.))
+                    .justify_start()
+                    .child(chrome::icon(glyph, 12., ui.text_secondary))
+                    .child(chrome::icon("document", 16., ui.text_secondary))
+                    .child(div().flex_1().min_w_0().truncate().child(path))
+                    .child(
+                        UiBadge::new(
+                            mode,
+                            ui.bg_sidebar,
+                            BadgeTone::Neutral,
+                            group.len().to_string(),
                         )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            let refs = &mut s.session.drawer.references;
-                            if !refs.collapsed.remove(&index) {
-                                refs.collapsed.insert(index);
-                            }
-                            refs.rebuild();
-                            s.notify_drawer(cx)
-                        }))
+                        .tnum()
+                        .build()
+                        .mr(px(10.))
+                        .h(px(18.))
+                        .px(px(5.)),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let refs = &mut s.session.drawer.references;
+                        if !refs.collapsed.remove(&index) {
+                            refs.collapsed.insert(index);
+                        }
+                        refs.rebuild();
+                        s.notify_drawer(cx)
+                    }))
                 }
                 Reference::Hit(index) => {
                     let loc = refs.locations.get(index)?;
@@ -173,7 +187,11 @@ impl Workbench {
                         .split_at_checked(loc.range_utf8.len())
                         .unwrap_or((&refs.symbol, ""));
                     let click = cx.listener(move |s, _, w, cx| s.visit_reference(index, w, cx));
-                    base.debug_selector(move || format!("reference-hit-{index}"))
+                    keyboard_focus(base, mode)
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .role(Role::Button)
+                        .debug_selector(move || format!("reference-hit-{index}"))
                         .pl(px(14.))
                         .gap(px(8.))
                         .font_family("monospace")

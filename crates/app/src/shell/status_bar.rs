@@ -1,8 +1,8 @@
 //! Status items on the bottom edge of the frame.
 use super::*;
 use typeditor_theme::tokens::FOCUS_CLEARANCE;
+use typeditor_theme::ui::{ControlSize, TextSize, UiButton, UiToggle};
 
-const HIT_HEIGHT: f32 = 24.;
 const FACE_HEIGHT: f32 = METRICS.status_bar_height - 2. * FOCUS_CLEARANCE;
 
 const GROUP_GAP: f32 = 12.;
@@ -311,21 +311,30 @@ impl Workbench {
             .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
             .read(cx)
             .clone();
-        let focused = handle.is_focused(w) && w.last_input_was_keyboard();
-        let selected = key == K::Performance && self.overlay.hud;
-        let hover = self.theme.hover_surface(self.ui().bg_window);
-        row()
-            .id(id)
-            .track_focus(&handle)
-            .tab_index(0)
-            .role(Role::Button)
-            .aria_label(label)
-            .cursor_pointer()
-            .min_w(px(HIT_HEIGHT))
-            .h(px(HIT_HEIGHT))
-            .justify_center()
-            .rounded(px(ROW_RADIUS))
-            .when(!selected, |d| d.hover(move |d| d.bg(rgb(hover))))
+        let mode = self.theme.mode();
+        let ui = self.ui();
+        let face = face
+            .debug_selector(move || format!("status-face-{key:?}"))
+            .h(px(FACE_HEIGHT))
+            .px_1()
+            .text_color(rgb(ui.text_secondary));
+        let toggled = match key {
+            K::DrawerProblems => Some(self.drawer_tab_active(key)),
+            K::Performance => Some(self.overlay.hud),
+            _ => None,
+        };
+        let button = if let Some(active) = toggled {
+            UiToggle::new(id, mode, ui.bg_window, label, active)
+                .size(ControlSize::Sm)
+                .text_size(TextSize::Sm)
+                .inset_face(face, &handle, w)
+        } else {
+            UiButton::new(id, mode, ui.bg_window, label)
+                .size(ControlSize::Sm)
+                .text_size(TextSize::Sm)
+                .inset_face(face, &handle, w)
+        };
+        button
             .on_mouse_down(MouseButton::Left, |_, w, cx| {
                 w.prevent_default();
                 cx.stop_propagation()
@@ -338,17 +347,6 @@ impl Workbench {
                     s.command(key, w, cx)
                 }
             }))
-            .child(
-                face.debug_selector(move || format!("status-face-{key:?}"))
-                    .min_w_0()
-                    .h(px(FACE_HEIGHT))
-                    .px_1()
-                    .rounded(px(ROW_RADIUS))
-                    .border(px(METRICS.focus_ring_width))
-                    .border_color(transparent_black())
-                    .when(selected, |d| d.bg(rgb(self.theme.selected_bg())))
-                    .when(focused, |d| focus_ring(d, self.theme.mode())),
-            )
     }
 
     fn status_button(&self, key: K, label: String, w: &mut Window, cx: &mut Cx) -> Stateful<Div> {
@@ -374,8 +372,7 @@ impl Workbench {
             group = group.child(
                 self.status_control(K::DrawerProblems, label.clone(), counts, w, cx)
                     .debug_selector(|| "status-problems".into())
-                    .icon_hint(label)
-                    .aria_toggled(self.drawer_tab_active(K::DrawerProblems).into()),
+                    .icon_hint(label),
             );
         }
         if let Some(progress) = self.export_caption() {
@@ -572,7 +569,6 @@ impl Workbench {
             .map(|button| perf_hud::hud_pointer(button, w, cx))
             .debug_selector(|| "perf-trigger".into())
             .flex_shrink_0()
-            .aria_toggled(self.overlay.hud.into())
             .tooltip(move |w, cx| Tooltip::new(hint()).build(w, cx))
     }
 

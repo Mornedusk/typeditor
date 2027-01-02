@@ -1,5 +1,6 @@
 use super::*;
 use typeditor_theme::contracts::{CARD_RADIUS, PANE_PADDING_X, SCROLLBAR_TRACK_WIDTH};
+use typeditor_theme::ui::{TextSize, UiButton, UiDisclosure};
 
 const REVIEW_ROW_HEIGHT: f32 = 26.;
 const VISIBLE_FILE_ROWS: usize = 3;
@@ -36,18 +37,31 @@ impl Workbench {
         let expanded = !changes.collapsed;
         let label = self.t(K::AiChanges);
         let stats = review_stats(added, removed);
+        let hint = format!("{label} · {count} · {stats}");
         let header = row()
             .h(px(REVIEW_ROW_HEIGHT))
             .flex_shrink_0()
             .gap(px(4.))
             .child(
-                self.action("ai-changes-toggle", "", false, cx, |s, _, cx| {
+                UiDisclosure::new(
+                    "ai-changes-toggle",
+                    self.theme.mode(),
+                    ui.bg_canvas,
+                    hint.clone(),
+                    expanded,
+                )
+                .text_size(TextSize::Sm)
+                .frame()
+                .icon_hint(hint)
+                .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|s, _, _, cx| {
+                    cx.stop_propagation();
                     s.session.ai_changes.collapsed ^= true;
                     s.notify_assistant(cx);
-                })
-                .icon_hint(format!("{label} · {count} · {stats}"))
-                .aria_expanded(expanded)
-                .tab_index(0)
+                }))
                 .h(px(REVIEW_ROW_HEIGHT))
                 .px_1()
                 .justify_start()
@@ -193,12 +207,14 @@ impl Workbench {
                 let keep_path = path.clone();
                 let revert_path = path.clone();
                 let open = if file.deleted {
-                    row().id("open").aria_description(self.t(K::Disabled))
+                    UiButton::new("open", self.theme.mode(), self.ui().bg_canvas, hint.clone())
+                        .text_size(TextSize::Sm)
+                        .disabled(self.t(K::Disabled))
+                        .frame()
                 } else {
                     self.action("open", "", false, cx, move |s, w, cx| {
                         s.open_ai_file(open_path.to_path_buf(), w, cx);
                     })
-                    .tab_index(0)
                 };
                 row()
                     .id(ElementId::Path(path.clone()))
@@ -208,6 +224,7 @@ impl Workbench {
                     .child(
                         open.debug_selector(move || format!("ai-file-{i}"))
                             .icon_hint(hint)
+                            .text_size(px(TextSize::Sm.px()))
                             .h(px(REVIEW_ROW_HEIGHT))
                             .px_1()
                             .justify_start()

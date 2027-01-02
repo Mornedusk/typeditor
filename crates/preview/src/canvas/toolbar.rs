@@ -5,20 +5,22 @@ use gpui::{
     px, rgb,
 };
 use gpui_component::{
-    FocusableExt, Sizable,
-    button::{Button, ButtonVariants},
+    Sizable,
+    button::Button,
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
     popover::Popover,
     tooltip::Tooltip,
 };
 use typeditor_theme::{
-    contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS},
-    tokens::{
-        FOCUS_CLEARANCE, field_border, focus_ring_shadow, keyboard_focus, popup_frame, toggle_frame,
+    contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS, Rgb},
+    tokens::{FOCUS_CLEARANCE, field_border, focus_ring_shadow, icon_svg, keyboard_focus},
+    ui::{
+        BannerStyle, BannerTone, ControlSize, Elevation, TextSize, UiBanner, UiButton,
+        UiPopoverFrame, UiToggle,
     },
 };
-/// One-shot actions never acquire a pressed shape or toggle semantics.
+/// Only persistent control states use toggle semantics.
 fn toggle_state(
     key: K,
     zoom: navigation::ZoomMode,
@@ -489,6 +491,7 @@ impl PreviewCanvas {
         key: K,
         caption: Option<SharedString>,
         icon: Option<&'static str>,
+        host: Rgb,
         cx: &Context<Self>,
     ) -> AnyElement {
         let ui = self.ui;
@@ -499,58 +502,54 @@ impl PreviewCanvas {
             self.paper == PaperColorMode::DarkPaper,
         );
         let spec = ControlSpec::for_key(key);
-        let hover = if matches!(key, K::RetryCompile | K::ViewProblems) {
-            ui.bg_editor
-        } else {
-            ui.bg_elevated
-        };
         let page = self.captions.current;
         let total = self.total_pages();
         let (disabled, tint) = control_ink(key, page, total, ui);
         let hint = spec.hint.unwrap_or(key);
         let tr = self.tr.clone();
         let label = SharedString::new(tr.text(key));
-        div()
-            .id(("preview-control", key as usize))
+        let id = ("preview-control", key as usize);
+        let size = if matches!(key, K::Zoom | K::JumpToPage) {
+            ControlSize::Lg
+        } else {
+            ControlSize::Sm
+        };
+        let frame = if let Some(active) = toggle {
+            UiToggle::new(id, self.mode, host, label.clone(), active)
+                .size(size)
+                .text_size(TextSize::Sm)
+                .frame()
+        } else {
+            let button = UiButton::new(id, self.mode, host, label.clone())
+                .size(size)
+                .text_size(TextSize::Sm);
+            if disabled {
+                button.disabled(format!(
+                    "{} · {}",
+                    tr.text(K::Disabled),
+                    tr.fmt_pages(page, total)
+                ))
+            } else {
+                button
+            }
+            .frame()
+        };
+        frame
             .when_some(spec.selector, |d, selector| {
                 d.debug_selector(move || selector.into())
             })
             .when(key == K::ViewProblems, |d| d.flex_shrink_0())
             .when(key == K::RetryCompile, |d| d.flex_none())
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .h(px(24.))
-            .rounded(px(ROW_RADIUS))
-            .when(icon.is_some(), |d| d.w(px(24.)).flex_none())
-            .when(icon.is_none(), |d| d.px(px(5.)))
-            .when(matches!(key, K::Zoom | K::JumpToPage), |d| d.h(px(28.)))
+            .when(icon.is_some(), |d| {
+                d.w(px(size.height())).px_0().flex_none()
+            })
+            .when(icon.is_none(), |d| d.px(px(5.)).tab_stop(false))
             .when(key == K::Zoom, |d| d.w_full().justify_end())
             .when(key == K::JumpToPage, |d| d.flex_none().w_full())
-            .flex()
-            .items_center()
             .when(key != K::Zoom, |d| d.justify_center())
             .whitespace_nowrap()
-            .text_color(rgb(if disabled {
-                ui.text_muted
-            } else {
-                ui.text_primary
-            }))
-            .when(disabled, |d| {
-                d.cursor_default().aria_description(format!(
-                    "{} · {}",
-                    tr.text(K::Disabled),
-                    tr.fmt_pages(page, total)
-                ))
-            })
             .when(!disabled, |d| {
-                let d = if let Some(active) = toggle {
-                    toggle_frame(d, self.mode, ui.bg_editor, active)
-                } else {
-                    keyboard_focus(d, self.mode).hover(move |d| d.bg(rgb(hover)))
-                };
-                d.cursor_pointer()
-                    .when(icon.is_some(), |d| d.tab_index(0))
-                    .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
+                d.on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
             })
             .tooltip(move |window, cx| {
                 Tooltip::new(if disabled {
@@ -564,11 +563,7 @@ impl PreviewCanvas {
                 .build(window, cx)
             })
             .child(match icon {
-                Some(path) => gpui::svg()
-                    .path(path)
-                    .size(px(14.))
-                    .text_color(rgb(tint))
-                    .into_any_element(),
+                Some(icon) => icon_svg(icon, 14., tint).into_any_element(),
                 None => caption.unwrap_or(label).into_any_element(),
             })
             .into_any_element()
@@ -596,7 +591,7 @@ impl PreviewCanvas {
                 Field::Page => self.captions.page.clone(),
                 Field::Zoom => self.captions.zoom.clone(),
             };
-            self.control(field.key(), Some(caption), None, cx)
+            self.control(field.key(), Some(caption), None, self.ui.bg_editor, cx)
         };
         div()
             .flex_none()
@@ -620,28 +615,19 @@ impl PreviewCanvas {
     }
 
     fn zoom_trigger(&self) -> Button {
-        let ui = self.ui;
         let open = self.session.bar.zoom_open;
-        let label = SharedString::new(self.tr.text(K::Zoom));
-        Button::new("preview-zoom-trigger")
-            .debug_selector(|| "preview-zoom-trigger".into())
-            .ghost()
-            .focus_ring(false)
-            .map(|button| keyboard_focus(button, self.mode))
-            .small()
-            .compact()
-            .w(px(24.))
-            .h(px(28.))
-            .rounded(px(ROW_RADIUS))
-            .text_color(rgb(ui.text_secondary))
-            .icon(
-                gpui_component::Icon::default()
-                    .path("icons/chevron-down.svg")
-                    .size(px(16.)),
-            )
-            .aria_expanded(open)
-            .accessibility_label(label.clone())
-            .tooltip(label)
+        UiButton::new(
+            "preview-zoom-trigger",
+            self.mode,
+            self.ui.bg_editor,
+            SharedString::new(self.tr.text(K::Zoom)),
+        )
+        .size(ControlSize::Lg)
+        .icon_only("chevron-down")
+        .trigger()
+        .debug_selector(|| "preview-zoom-trigger".into())
+        .w(px(24.))
+        .aria_expanded(open)
     }
 
     fn zoom_clearance(&self) -> Pixels {
@@ -752,7 +738,8 @@ impl PreviewCanvas {
                         )
                     })
             });
-        popup_frame(self.mode)
+        UiPopoverFrame::new(self.mode, Elevation::Menu)
+            .build()
             .debug_selector(|| "preview-zoom-surface".into())
             .relative()
             .top(px(-self.session.bar.zoom.offset()))
@@ -781,7 +768,7 @@ impl PreviewCanvas {
         let zoom_menu = self.zoom_menu(window, cx);
         let width = f64::from(self.area.body.size.width);
         let plan = self.captions.plan(width);
-        let icon = |key, path| self.control(key, None, Some(path), cx);
+        let icon = |key, icon| self.control(key, None, Some(icon), self.ui.bg_editor, cx);
         let separator = |margin| {
             div()
                 .w(px(1.))
@@ -811,33 +798,27 @@ impl PreviewCanvas {
                     .bg(rgb(self.ui.border_subtle)),
             )
             .when(plan.thumbnails, |d| {
-                d.child(icon(K::Thumbnails, "icons/thumbnails.svg"))
+                d.child(icon(K::Thumbnails, "thumbnails"))
             })
             .when(plan.navigation, |d| {
-                d.child(icon(K::PreviousPage, "icons/page-prev.svg"))
+                d.child(icon(K::PreviousPage, "page-prev"))
             })
             .child(self.field(Field::Page, cx))
-            .when(plan.navigation, |d| {
-                d.child(icon(K::NextPage, "icons/page-next.svg"))
-            })
+            .when(plan.navigation, |d| d.child(icon(K::NextPage, "page-next")))
             .when(plan.divider, |d| d.child(separator(6.)))
-            .when(plan.navigation, |d| {
-                d.child(icon(K::ZoomOut, "icons/zoom-out.svg"))
-            })
+            .when(plan.navigation, |d| d.child(icon(K::ZoomOut, "zoom-out")))
             .child(self.field(Field::Zoom, cx))
             .child(zoom_menu)
-            .when(plan.navigation, |d| {
-                d.child(icon(K::ZoomIn, "icons/zoom-in.svg"))
-            });
+            .when(plan.navigation, |d| d.child(icon(K::ZoomIn, "zoom-in")));
         if plan.fits {
             bar = bar
-                .child(icon(K::FitWidth, "icons/fit-width.svg"))
-                .child(icon(K::FitPage, "icons/fit-page.svg"));
+                .child(icon(K::FitWidth, "fit-width"))
+                .child(icon(K::FitPage, "fit-page"));
         }
         bar.child(div().flex_1())
-            .child(icon(self.sync_key(), "icons/sync-lock.svg"))
-            .child(icon(K::DarkPaper, "icons/dark-paper.svg"))
-            .child(icon(K::Export, "icons/export.svg"))
+            .child(icon(self.sync_key(), "sync-lock"))
+            .child(icon(K::DarkPaper, "dark-paper"))
+            .child(icon(K::Export, "export"))
     }
 
     pub(super) fn overlays(
@@ -933,7 +914,8 @@ impl PreviewCanvas {
     }
 
     fn hint_panel(&self) -> gpui::Div {
-        popup_frame(self.mode)
+        UiPopoverFrame::new(self.mode, Elevation::Floating)
+            .build()
             .absolute()
             .text_size(px(12.))
             .px(px(8.))
@@ -954,15 +936,20 @@ impl PreviewCanvas {
     }
 
     fn compile_notice_overlay(&self, width: f64, cx: &Context<Self>) -> Option<AnyElement> {
+        const INSET: f32 = 6.;
+        const GAP: f32 = 6.;
         let total = self.captions.total;
         let deferred_prompt = self.compile.deferred && total == 0 && self.builds.failure.is_none();
         let text = |key| SharedString::new(self.tr.text(key));
-        let message = match self.compile.pause {
+        let (tone, message) = match self.compile.pause {
             Some(MemoryPause {
                 gib_tenths: Some(n),
-            }) => format!("{} · {}.{} GiB", text(K::MemoryPaused), n / 10, n % 10).into(),
-            Some(_) => text(K::MemoryPaused),
-            None if deferred_prompt => text(K::CompileDeferred),
+            }) => (
+                BannerTone::Warning,
+                format!("{} · {}.{} GiB", text(K::MemoryPaused), n / 10, n % 10).into(),
+            ),
+            Some(_) => (BannerTone::Warning, text(K::MemoryPaused)),
+            None if deferred_prompt => (BannerTone::Info, text(K::CompileDeferred)),
             None => return None,
         };
         let stacked = total == 0 || width < 490.;
@@ -971,6 +958,36 @@ impl PreviewCanvas {
         } else {
             47.
         };
+        let host = self.ui.bg_editor;
+        let retry = self.control(
+            K::RetryCompile,
+            None,
+            None,
+            tone.colors(self.mode, host).1,
+            cx,
+        );
+        // Center the retry row under the full banner, including its leading icon.
+        let action = div().flex_none().child(retry).when(stacked, |d| {
+            d.absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(INSET))
+                .flex()
+                .justify_center()
+        });
+        let message = div()
+            .flex()
+            .when(stacked, |d| d.flex_col())
+            .items_center()
+            .gap(px(GAP))
+            .when(total > 0, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "preview-last-success".into())
+                        .child(text(K::LastSuccess)),
+                )
+            })
+            .child(div().px(px(4.)).child(message));
         Some(
             div()
                 .absolute()
@@ -980,25 +997,19 @@ impl PreviewCanvas {
                 .flex()
                 .justify_center()
                 .child(
-                    popup_frame(self.mode)
+                    UiBanner::new(self.mode, host, tone, BannerStyle::FloatingToast)
+                        .action(action)
+                        .build(message)
                         .id("preview-compile-notice")
+                        .relative()
                         .occlude()
-                        .flex()
-                        .when(stacked, |d| d.flex_col())
                         .max_w_full()
-                        .items_center()
-                        .gap(px(6.))
-                        .p(px(6.))
-                        .text_size(px(12.))
-                        .when(total > 0, |d| {
-                            d.child(
-                                div()
-                                    .debug_selector(|| "preview-last-success".into())
-                                    .child(text(K::LastSuccess)),
-                            )
+                        .gap(px(GAP))
+                        .p(px(INSET))
+                        .when(stacked, |d| {
+                            d.pb(px(INSET + GAP + ControlSize::Sm.height()))
                         })
-                        .child(div().px(px(4.)).child(message))
-                        .child(self.control(K::RetryCompile, None, None, cx)),
+                        .text_size(px(12.)),
                 )
                 .into_any_element(),
         )
@@ -1027,24 +1038,44 @@ impl PreviewCanvas {
                     )
             });
         Some(
-            self.hint_panel()
-                .debug_selector(|| "preview-failure".into())
-                .top(px(HEIGHT + 6.))
-                .left(px(10.))
-                .right(px(15.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_color(rgb(self.ui.diagnostic_error))
-                        .child(SharedString::new(self.tr.text(K::CompileFailed))),
-                )
-                .child(self.tr.fmt_errors(failure.count))
-                .child(slot)
-                .child(self.control(K::ViewProblems, None, None, cx))
-                .occlude()
-                .into_any_element(),
+            UiBanner::new(
+                self.mode,
+                self.ui.bg_editor,
+                BannerTone::Error,
+                BannerStyle::FloatingToast,
+            )
+            .action(self.control(
+                K::ViewProblems,
+                None,
+                None,
+                BannerTone::Error.colors(self.mode, self.ui.bg_editor).1,
+                cx,
+            ))
+            .build(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(self.ui.diagnostic_error))
+                            .child(SharedString::new(self.tr.text(K::CompileFailed))),
+                    )
+                    .child(div().flex_none().child(self.tr.fmt_errors(failure.count)))
+                    .child(slot),
+            )
+            .debug_selector(|| "preview-failure".into())
+            .absolute()
+            .top(px(HEIGHT + 6.))
+            .left(px(10.))
+            .right(px(15.))
+            .px(px(8.))
+            .py(px(4.))
+            .gap(px(6.))
+            .text_size(px(12.))
+            .occlude()
+            .into_any_element(),
         )
     }
 

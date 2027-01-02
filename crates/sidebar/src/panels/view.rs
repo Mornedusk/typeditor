@@ -9,11 +9,12 @@ use gpui_component::{
 use std::{ops::Range, time::Duration};
 use typeditor_core::contracts::OutlineKind;
 use typeditor_theme::contracts::{
-    BUTTON_RADIUS, I18nBundle, ISLAND_RADIUS, PANE_PADDING_X, ROW_INSET, ROW_RADIUS, TAB_RADIUS,
-    TextKey as Key, ThemeMode, ThemeProvider, Translator, UiColorTokens,
+    I18nBundle, ISLAND_RADIUS, PANE_PADDING_X, ROW_INSET, ROW_RADIUS, TAB_RADIUS, TextKey as Key,
+    ThemeMode, ThemeProvider, Translator, UiColorTokens,
 };
 
 use typeditor_theme::tokens::{FOCUS_CLEARANCE, FocusInputFrame, METRICS, Theme, input_frame};
+use typeditor_theme::ui::{ControlSize, TextSize, UiButton, UiDisclosure, UiToggle};
 
 const OUTLINE_FILTERS: [(OutlineKind, Key, &str); 5] = [
     (OutlineKind::Heading, Key::OutlineHeadings, "heading"),
@@ -200,7 +201,7 @@ impl Sidebar {
             i18n,
             focus: cx.focus_handle(),
             scope_open: false,
-            filter_focus: OUTLINE_FILTERS.map(|_| cx.focus_handle()),
+            filter_focus: OUTLINE_FILTERS.map(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
             inputs,
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
             paths: PackagePaths::default(),
@@ -453,10 +454,10 @@ impl Sidebar {
         }
     }
     fn shortcut(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .filter_focus
-            .iter()
-            .any(|focus| focus.is_focused(window))
+        if !self.focus.is_focused(window)
+            && !self.inputs[self.model.active as usize]
+                .focus_handle(cx)
+                .is_focused(window)
         {
             cx.propagate();
             return;
@@ -486,46 +487,6 @@ impl Sidebar {
         self.shortcut(command, window, cx);
     }
 
-    fn bar_button(id: impl Into<ElementId>, label: String, ui: UiColorTokens) -> Stateful<Div> {
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .px(px(8.))
-            .h(px(28.))
-            .rounded(px(BUTTON_RADIUS))
-            .line_height(px(20.))
-            .border_1()
-            .border_color(transparent_black())
-            .whitespace_nowrap()
-            .text_color(rgb(ui.text_secondary))
-            .child(label)
-    }
-
-    fn bar_action(&self, id: impl Into<ElementId>, label: String) -> Stateful<Div> {
-        let ui = self.ui;
-        Self::bar_button(id, label, ui)
-            .hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
-    }
-
-    fn package_toggle(
-        mode: ThemeMode,
-        id: &'static str,
-        label: String,
-        active: bool,
-    ) -> Stateful<Div> {
-        let ui = *typeditor_theme::tokens::Theme::new(mode).ui();
-        let button = Self::bar_button(id, label, ui).when(active, |d| {
-            d.text_color(rgb(ui.text_primary))
-                .font_weight(FontWeight::SEMIBOLD)
-        });
-        typeditor_theme::tokens::toggle_frame(button, mode, ui.bg_sidebar, active)
-    }
-
     pub fn show_scope_menu(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.scope_open != open {
             self.scope_open = open;
@@ -541,43 +502,39 @@ impl Sidebar {
         });
         let ui = self.ui;
         div().flex().flex_1().min_w_0().child(
-            div()
-                .id("scope")
-                .map(|d| typeditor_theme::tokens::keyboard_focus(d, self.mode))
-                .rounded(px(BUTTON_RADIUS))
-                .role(Role::Button)
-                .tab_index(0)
-                .aria_label(label.clone())
-                .aria_expanded(self.scope_open)
-                .debug_selector(|| "scope-trigger".into())
-                .h(px(28.))
-                .pl(px(typeditor_theme::tokens::PANE_TITLE_X - inset))
-                .pr(px(6.))
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .cursor_pointer()
-                .when(self.scope_open, |d| d.bg(rgb(ui.bg_elevated)))
-                .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                .child(
-                    div()
-                        .debug_selector(|| "scope-label".into())
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(label),
-                )
-                .child(
-                    svg()
-                        .path("icons/chevron-down.svg")
-                        .size(px(12.))
-                        .flex_shrink_0()
-                        .text_color(rgb(ui.text_muted)),
-                )
-                .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
-                    cx.emit(SidebarEvent::ScopeMenu(e.position(), scope))
-                })),
+            UiDisclosure::new(
+                "scope",
+                self.mode,
+                ui.bg_sidebar,
+                label.clone(),
+                self.scope_open,
+            )
+            .size(ControlSize::Lg)
+            .frame()
+            .debug_selector(|| "scope-trigger".into())
+            .pl(px(typeditor_theme::tokens::PANE_TITLE_X - inset))
+            .pr(px(6.))
+            .min_w_0()
+            .justify_start()
+            .gap(px(4.))
+            .child(
+                div()
+                    .debug_selector(|| "scope-label".into())
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label),
+            )
+            .child(
+                svg()
+                    .path("icons/chevron-down.svg")
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(rgb(ui.text_muted)),
+            )
+            .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                cx.emit(SidebarEvent::ScopeMenu(e.position(), scope))
+            })),
         )
     }
 
@@ -586,24 +543,8 @@ impl Sidebar {
         let inset = (6. * window.scale_factor()).round() / window.scale_factor();
         let trigger_inset = inset + snapped_stroke(window.scale_factor());
         let pinned = self.model.placement.pinned;
+        let filter_hint = self.text(Key::FilterFiles);
         let ui = self.ui;
-        let action = |name: &'static str, key| {
-            let hint = self.text(key);
-            div()
-                .id(name)
-                .size(px(24.))
-                .flex_shrink_0()
-                .rounded(px(BUTTON_RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(rgb(ui.text_secondary))
-                .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                .aria_label(hint.clone())
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                .child(rows::icon(name).with_size(px(14.)))
-        };
         let files = self.model.active == SidebarTab::Files;
         div()
             .debug_selector(|| "sidebar-header".into())
@@ -634,7 +575,10 @@ impl Sidebar {
             .when(files, |d| {
                 d.child(self.scope_switcher(trigger_inset, cx))
                     .child(
-                        action("plus", Key::NewFile)
+                        UiButton::new("plus", self.mode, ui.bg_sidebar, self.text(Key::NewFile))
+                            .size(ControlSize::Sm)
+                            .icon_only("plus")
+                            .build()
                             .debug_selector(|| "sidebar-create".into())
                             .on_click(cx.listener(|_, e: &ClickEvent, _, cx| {
                                 cx.emit(SidebarEvent::CreateMenu(e.position()))
@@ -642,19 +586,51 @@ impl Sidebar {
                     )
                     .when(self.model.placement().width >= 240., |d| {
                         d.child(
-                            action("locate-current", Key::LocateCurrentFile)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Locate))),
+                            UiButton::new(
+                                "locate-current",
+                                self.mode,
+                                ui.bg_sidebar,
+                                self.text(Key::LocateCurrentFile),
+                            )
+                            .size(ControlSize::Sm)
+                            .icon_only("locate-current")
+                            .build()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Locate))),
                         )
                     })
                     .when(self.model.placement().width >= 214., |d| {
                         d.child(
-                            action("collapse-all", Key::CollapseAll).on_click(cx.listener(
-                                |s, _, _, cx| s.update_model(cx, SidebarModel::collapse_files),
-                            )),
+                            UiButton::new(
+                                "collapse-all",
+                                self.mode,
+                                ui.bg_sidebar,
+                                self.text(Key::CollapseAll),
+                            )
+                            .size(ControlSize::Sm)
+                            .icon_only("collapse-all")
+                            .build()
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.update_model(cx, SidebarModel::collapse_files)
+                            })),
                         )
                     })
-                    .child(action("filter", Key::FilterFiles).on_click(cx.listener(
-                        |s, _, w, cx| {
+                    .child(
+                        UiDisclosure::new(
+                            "filter",
+                            self.mode,
+                            ui.bg_sidebar,
+                            filter_hint.clone(),
+                            self.filter,
+                        )
+                        .size(ControlSize::Sm)
+                        .frame()
+                        .size(px(24.))
+                        .px_0()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(rows::icon("filter").with_size(px(14.)))
+                        .tooltip(move |w, cx| Tooltip::new(filter_hint.clone()).build(w, cx))
+                        .on_click(cx.listener(|s, _, w, cx| {
                             s.filter = !s.filter;
                             if s.filter {
                                 s.focus_search(w, cx)
@@ -662,8 +638,8 @@ impl Sidebar {
                                 s.update_model(cx, |m| m.search(String::new()))
                             }
                             cx.notify()
-                        },
-                    )))
+                        })),
+                    )
             })
             .when(!files, |d| {
                 d.child(
@@ -676,15 +652,20 @@ impl Sidebar {
                 )
             })
             .child(
-                action(
+                UiToggle::new(
                     if pinned { "unpin" } else { "pin" },
-                    if pinned {
+                    self.mode,
+                    ui.bg_sidebar,
+                    self.text(if pinned {
                         Key::UnpinSidebar
                     } else {
                         Key::PinSidebar
-                    },
+                    }),
+                    pinned,
                 )
-                .aria_toggled(pinned.into())
+                .size(ControlSize::Sm)
+                .icon_only(if pinned { "unpin" } else { "pin" })
+                .build()
                 .on_click(
                     cx.listener(move |s, _, _, cx| s.update_model(cx, |m| m.set_pinned(!pinned))),
                 ),
@@ -693,24 +674,6 @@ impl Sidebar {
     fn outline_left(index: usize, window: &Window) -> Pixels {
         let scale = window.scale_factor();
         px(((PANE_PADDING_X + 30. * index as f32) * scale).round() / scale)
-    }
-    fn outline_filter_button(
-        mode: ThemeMode,
-        host: u32,
-        index: usize,
-        active: bool,
-    ) -> Stateful<Div> {
-        let button = div()
-            .id(("outline-filter", index))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(26.))
-            .rounded(px(BUTTON_RADIUS))
-            .cursor_pointer()
-            .text_color(rgb(mode.surfaces().neutral));
-        typeditor_theme::tokens::toggle_frame(button, mode, host, active)
     }
     fn outline_filters(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
@@ -730,17 +693,23 @@ impl Sidebar {
                     .px(px(10.))
             };
             let focus = &self.filter_focus[index];
-            let mut button =
-                Self::outline_filter_button(self.mode, self.ui.bg_sidebar, index, active)
-                    .absolute()
-                    .top_0()
-                    .left(Self::outline_left(index, window))
-                    .debug_selector(move || format!("outline-filter-{glyph}"))
-                    .track_focus(focus)
-                    .tab_index(index as isize)
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .child(rows::icon(glyph));
+            let mut button = UiToggle::new(
+                ("outline-filter", index),
+                self.mode,
+                self.ui.bg_sidebar,
+                label.clone(),
+                active,
+            )
+            .frame()
+            .size(px(26.))
+            .px_0()
+            .justify_center()
+            .absolute()
+            .top_0()
+            .left(Self::outline_left(index, window))
+            .debug_selector(move || format!("outline-filter-{glyph}"))
+            .track_focus(focus)
+            .child(rows::icon(glyph));
             if focus.is_focused(window) && window.last_input_was_keyboard() {
                 let view = tip(label.clone()).build(window, cx);
                 button = button.child(deferred(
@@ -773,10 +742,21 @@ impl Sidebar {
             SidebarTab::Outline => {
                 if !self.model.has_headings() && self.model.mode.is_some() {
                     return bar.child(
-                        self.bar_action("heading", self.text(Key::InsertHeading))
-                            .on_click(cx.listener(|s, _, w, cx| {
+                        UiButton::new(
+                            "heading",
+                            self.mode,
+                            self.ui.bg_sidebar,
+                            self.text(Key::InsertHeading),
+                        )
+                        .size(ControlSize::Lg)
+                        .text_size(TextSize::Sm)
+                        .build()
+                        .px(px(8.))
+                        .on_click(
+                            cx.listener(|s, _, w, cx| {
                                 s.perform(None, Command::InsertHeading, w, cx)
-                            })),
+                            }),
+                        ),
                     );
                 }
                 let mut bar = bar.relative().px_0();
@@ -789,33 +769,38 @@ impl Sidebar {
                         .text(Key::CollapseToLevel)
                         .replace("{level}", &level.to_string());
                     bar = bar.child(
-                        self.bar_action(("depth", level as usize), format!("H{level}"))
-                            .px_0()
-                            .w(px(level_width))
-                            .h(px(24.))
-                            .absolute()
-                            .top(px(1.))
-                            .left(left((level - 1) as f32 * stride))
-                            .debug_selector(move || format!("outline-level-{level}"))
-                            .aria_label(hint.clone())
-                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.update_model(cx, |m| m.collapse_to(level))
-                            })),
+                        UiButton::new(
+                            ("depth", level as usize),
+                            self.mode,
+                            self.ui.bg_sidebar,
+                            hint.clone(),
+                        )
+                        .size(ControlSize::Sm)
+                        .text_size(TextSize::Sm)
+                        .frame()
+                        .child(format!("H{level}"))
+                        .px_0()
+                        .w(px(level_width))
+                        .justify_center()
+                        .absolute()
+                        .top(px(1.))
+                        .left(left((level - 1) as f32 * stride))
+                        .debug_selector(move || format!("outline-level-{level}"))
+                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.update_model(cx, |m| m.collapse_to(level))
+                        })),
                     );
                 }
                 let hint = self.text(Key::ExpandAll);
                 bar.child(
-                    self.bar_action("expand", String::new())
-                        .px_0()
-                        .size(px(26.))
+                    UiButton::new("expand", self.mode, self.ui.bg_sidebar, hint)
+                        .icon_only("expand-selected")
+                        .build()
                         .absolute()
                         .top(px(1.))
                         .left(left(2. * stride + level_width + 12.))
                         .debug_selector(|| "outline-expand".into())
-                        .child(rows::icon("expand-selected"))
-                        .aria_label(hint.clone())
-                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.update_model(cx, |m| m.collapse_to(u32::MAX))
                         })),
@@ -825,23 +810,37 @@ impl Sidebar {
                 let hint = self.text(Key::PackageRegistry);
                 let refresh = self.text(Key::Refresh);
                 bar.child(
-                    Self::package_toggle(
-                        self.mode,
+                    UiToggle::new(
                         "cache",
+                        self.mode,
+                        self.ui.bg_sidebar,
                         self.text(Key::CachedPackages),
                         !self.model.registry,
                     )
+                    .size(ControlSize::Lg)
+                    .text_size(TextSize::Sm)
+                    .build()
+                    .px(px(8.))
+                    .when(!self.model.registry, |d| {
+                        d.font_weight(FontWeight::SEMIBOLD)
+                    })
                     .on_click(
                         cx.listener(|s, _, _, cx| s.update_model(cx, |m| m.show_registry(false))),
                     ),
                 )
                 .child(
-                    Self::package_toggle(
-                        self.mode,
+                    UiToggle::new(
                         "registry",
-                        "@preview".into(),
+                        self.mode,
+                        self.ui.bg_sidebar,
+                        "@preview",
                         self.model.registry,
                     )
+                    .size(ControlSize::Lg)
+                    .text_size(TextSize::Sm)
+                    .build()
+                    .px(px(8.))
+                    .when(self.model.registry, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.update_model(cx, |m| m.show_registry(true));
@@ -849,10 +848,11 @@ impl Sidebar {
                     })),
                 )
                 .child(
-                    self.bar_action("refresh", String::new())
-                        .aria_label(refresh.clone())
-                        .child(rows::icon("retry"))
-                        .tooltip(move |w, cx| Tooltip::new(refresh.clone()).build(w, cx))
+                    UiButton::new("refresh", self.mode, self.ui.bg_sidebar, refresh)
+                        .size(ControlSize::Lg)
+                        .icon_only("retry")
+                        .build()
+                        .w(px(34.))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.reload_packages(s.paths.clone(), s.model.registry, cx)
                         })),
@@ -1348,11 +1348,21 @@ mod tests {
             let edge = ui.border_strong;
             assert_eq!(edge, theme.pair(0x393B40, 0xCFD4DE));
             for id in ["cache", "registry"] {
-                let mut toggle = Sidebar::package_toggle(mode, id, id.into(), true);
+                let mut toggle = super::UiToggle::new(id, mode, ui.bg_sidebar, id, true)
+                    .size(super::ControlSize::Lg)
+                    .text_size(super::TextSize::Sm)
+                    .build();
                 assert_eq!(toggle.style().background, Some(rgb(active).into()));
                 assert_eq!(toggle.style().border_color, Some(gpui::transparent_black()));
             }
-            let mut version = super::rows::package_version(mode);
+            let mut version = typeditor_theme::ui::UiBadge::new(
+                mode,
+                ui.bg_window,
+                typeditor_theme::ui::BadgeTone::Outlined,
+                "1.0.0",
+            )
+            .text_size(super::TextSize::Xs)
+            .build();
             assert_eq!(version.style().border_color, Some(rgb(edge).into()));
             assert_eq!(version.style().background, Some(rgb(ui.bg_window).into()));
             for bg in [
@@ -1383,8 +1393,12 @@ mod tests {
             let wash = mode.surfaces().active_bg(host);
             assert_ne!(wash, host);
             for index in 0..super::OUTLINE_FILTERS.len() {
-                let mut active = Sidebar::outline_filter_button(mode, host, index, true);
-                let mut idle = Sidebar::outline_filter_button(mode, host, index, false);
+                let build = |active| {
+                    super::UiToggle::new(("outline-filter", index), mode, host, "Filter", active)
+                        .frame()
+                };
+                let mut active = build(true);
+                let mut idle = build(false);
                 assert_eq!(active.style().background, Some(rgb(wash).into()));
                 assert_eq!(idle.style().background, None);
                 let tint = mode.surfaces().neutral;

@@ -1,6 +1,7 @@
 //! The build summary and acknowledgments share one set of version numbers.
 use super::*;
 use typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH;
+use typeditor_theme::ui::{BadgeTone, UiBadge};
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const LICENSE: &str = "MITNC-1.1";
@@ -152,7 +153,6 @@ impl Workbench {
                 Self::copy_version_info,
             )
             .debug_selector(|| "copy-version".into())
-            .tab_index(0)
             .h(px(26.))
             .bg(rgb(ui.bg_elevated));
         let name = row()
@@ -202,16 +202,13 @@ impl Workbench {
     }
 
     fn about_badge(&self, text: impl Into<SharedString>) -> Div {
-        let ui = self.ui();
-        div()
-            .flex_shrink_0()
-            .rounded(px(BUTTON_RADIUS))
-            .px(px(6.))
-            .bg(rgb(ui.bg_window))
-            .text_size(px(11.5))
-            .line_height(px(18.))
-            .text_color(rgb(ui.text_secondary))
-            .child(text.into())
+        UiBadge::new(
+            self.theme.mode(),
+            self.ui().bg_editor,
+            BadgeTone::Neutral,
+            text,
+        )
+        .build()
     }
 
     fn about_credit(&self, lib: &'static Library, name_width: Pixels) -> Div {

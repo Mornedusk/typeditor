@@ -1,14 +1,15 @@
 use super::*;
-use card::Badge;
 use gpui_component::{
-    FocusableExt, Selectable,
-    button::{Button, ButtonVariants},
-    checkbox::Checkbox,
+    Selectable,
+    button::Button,
     menu::{DropdownMenu, PopupMenuItem},
     popover::Popover,
 };
 use model::Status;
-use typeditor_theme::tokens::{FocusInputFrame, icon_svg};
+use typeditor_theme::{
+    tokens::FocusInputFrame,
+    ui::{BadgeTone, ButtonVariant, ControlSize, Elevation, UiCheckbox, UiPopoverFrame},
+};
 
 const SORTS: [BibSort; 5] = [
     BibSort::Source,
@@ -109,6 +110,8 @@ impl BibManagerView {
                 self.t(K::BibFilter),
                 Control::Toolbar,
             )
+            .trigger()
+            .debug_selector(|| "bib-filter".into())
             .selected(filter_active);
         let sort_label = format!(
             "{} · {}",
@@ -116,7 +119,9 @@ impl BibManagerView {
             self.t(self.list.sort.label())
         );
         let sort = self.card_menu(
-            self.card_button("bib-sort", "list", sort_label, Control::Toolbar),
+            self.card_button("bib-sort", "list", sort_label, Control::Toolbar)
+                .trigger()
+                .debug_selector(|| "bib-sort".into()),
             sort,
             cx,
         );
@@ -167,7 +172,11 @@ impl BibManagerView {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(self.card_badge(active_tag, Badge::Neutral).flex_shrink_1())
+                    .child(
+                        self.card_badge(active_tag, BadgeTone::Neutral)
+                            .build()
+                            .flex_shrink_1(),
+                    )
                     .child(
                         self.card_button(
                             "bib-clear-tag",
@@ -175,6 +184,8 @@ impl BibManagerView {
                             self.t(K::BibAll),
                             Control::Toolbar,
                         )
+                        .build()
+                        .debug_selector(|| "bib-clear-tag".into())
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if s.stamp() == stamp && s.is_current(cx) {
                                 s.list.filter.tag = None;
@@ -193,29 +204,18 @@ impl BibManagerView {
         glyph: &'static str,
         label: String,
         control: Control,
-    ) -> Button {
-        let (size, icon_size) = match control {
-            Control::Card | Control::Delete => (CARD_CONTROL, 15.),
-            Control::Toolbar => (TOOLBAR_CONTROL, 16.),
-        };
+    ) -> UiButton {
         let ui = self.theme.ui();
-        let ink = match control {
-            Control::Delete => ui.diagnostic_error,
-            _ => ui.text_secondary,
+        let (host, size, icon_size, variant) = match control {
+            Control::Card => (ui.bg_sidebar, ControlSize::Md, 15., ButtonVariant::Ghost),
+            Control::Delete => (ui.bg_sidebar, ControlSize::Md, 15., ButtonVariant::Danger),
+            Control::Toolbar => (ui.bg_editor, ControlSize::Lg, 16., ButtonVariant::Ghost),
         };
-        Button::new(id)
-            .debug_selector(move || id.into())
-            .ghost()
-            .compact()
-            .size(px(size))
-            .px_0()
-            .rounded(px(BUTTON_RADIUS))
-            .flex_shrink_0()
-            .focus_ring(false)
-            .map(|button| keyboard_focus(button, self.theme.mode()))
-            .accessibility_label(label.clone())
-            .tooltip(label)
-            .child(icon_svg(glyph, icon_size, ink))
+        UiButton::new(id, self.theme.mode(), host, label)
+            .variant(variant)
+            .size(size)
+            .icon_only(glyph)
+            .icon_size(icon_size)
     }
 
     fn card_menu(&self, trigger: Button, rows: Vec<MenuRow>, cx: &Context<Self>) -> AnyElement {
@@ -262,47 +262,56 @@ impl BibManagerView {
         let stamp = self.stamp();
         let labels = DISPLAY_FIELDS.map(|(name, field)| (self.t(name), field));
         let mode = self.theme.mode();
+        let host = self.theme.popup_bg();
         Popover::new("bib-display-popover")
-            .trigger(self.card_button(
-                "bib-display",
-                "settings",
-                self.t(K::BibDisplay),
-                Control::Toolbar,
-            ))
-            .rounded(px(POPOVER_RADIUS))
-            .bg(rgb(self.theme.popup_bg()))
-            .p(px(PANE_PADDING_X))
+            .trigger(
+                self.card_button(
+                    "bib-display",
+                    "settings",
+                    self.t(K::BibDisplay),
+                    Control::Toolbar,
+                )
+                .trigger()
+                .debug_selector(|| "bib-display".into()),
+            )
+            .appearance(false)
             .content(move |_, _, cx| {
+                let frame = UiPopoverFrame::new(mode, Elevation::Floating)
+                    .build()
+                    .p(px(PANE_PADDING_X));
                 let mut content = div().flex().flex_col().min_w(px(148.));
                 let Ok(mut fields) = owner.read_with(cx, |s, _| s.list.fields) else {
-                    return content;
+                    return frame.child(content);
                 };
                 for (i, (label, field)) in labels.iter().enumerate() {
                     let view = owner.clone();
                     let field = *field;
                     content = content.child(
-                        Checkbox::new(("bib-field", i))
-                            .h(px(CARD_CONTROL))
-                            .focus_ring(false)
-                            .map(|checkbox| keyboard_focus(checkbox, mode))
-                            .label(label.clone())
-                            .checked(*field(&mut fields))
-                            .on_change(move |checked, _, cx| {
-                                if let Err(error) = view.update(cx, |s, cx| {
-                                    if s.stamp() == stamp && s.is_current(cx) {
-                                        *field(&mut s.list.fields) = *checked;
-                                        s.list.fit_metadata(&s.doc.entries);
-                                        s.list.drag = None;
-                                        s.list.slides.clear();
-                                        cx.notify();
-                                    }
-                                }) {
-                                    tracing::trace!(%error, "bibliography display owner closed");
+                        UiCheckbox::new(
+                            ("bib-field", i),
+                            mode,
+                            host,
+                            label.clone(),
+                            *field(&mut fields),
+                        )
+                        .build()
+                        .on_click(move |_, _, cx| {
+                            if let Err(error) = view.update(cx, |s, cx| {
+                                if s.stamp() == stamp && s.is_current(cx) {
+                                    let checked = field(&mut s.list.fields);
+                                    *checked = !*checked;
+                                    s.list.fit_metadata(&s.doc.entries);
+                                    s.list.drag = None;
+                                    s.list.slides.clear();
+                                    cx.notify();
                                 }
-                            }),
+                            }) {
+                                tracing::trace!(%error, "bibliography display owner closed");
+                            }
+                        }),
                     );
                 }
-                content
+                frame.child(content)
             })
     }
 }

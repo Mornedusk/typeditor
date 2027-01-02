@@ -1,31 +1,26 @@
 use super::super::{ReviewHunkAction, diff::Review};
 use super::{EditorView, Palette, RowKind, RowPaint, TextKey, fragments};
 use gpui::{
-    AnyElement, ContentMask, Context, CursorStyle, IntoElement, KeyDownEvent, Window, div, fill,
-    point, prelude::*, px, rgb, size,
+    AnyElement, ContentMask, Context, CursorStyle, IntoElement, KeyDownEvent, SharedString, Window,
+    div, fill, point, prelude::*, px, rgb, size,
 };
 use std::ops::Range;
+#[cfg(test)]
+use typeditor_theme::{contracts::Rgb, ui::ButtonVariant};
 use typeditor_theme::{
-    contracts::{ISLAND_RADIUS, ROW_INSET, ROW_RADIUS, Rgb, ThemeMode},
-    tokens::{FOCUS_CLEARANCE, IconHint, Theme, icon_svg, keyboard_focus},
+    contracts::{ISLAND_RADIUS, ROW_INSET},
+    tokens::{FOCUS_CLEARANCE, IconHint, icon_svg},
+    ui::{ControlSize, UiButton},
 };
 
-const TOOLBAR_HEIGHT: f32 = 28.;
-const BUTTON_SIZE: f32 = TOOLBAR_HEIGHT - 2. * ROW_INSET;
+const BUTTON_SIZE: f32 = ControlSize::Xs.height();
+const TOOLBAR_HEIGHT: f32 = BUTTON_SIZE + 2. * ROW_INSET;
 const BUTTON_GAP: f32 = 4.;
 const TOOLBAR_WIDTH: f32 = 3. * BUTTON_SIZE + 2. * BUTTON_GAP + 2. * ROW_INSET;
 
+#[cfg(test)]
 pub(super) fn toolbar_fills(palette: &Palette) -> [Rgb; 3] {
-    let ui = palette.ui;
-    let theme = Theme::new(palette.mode);
-    [
-        ui.bg_elevated,
-        theme.hover_surface(ui.bg_elevated),
-        match palette.mode {
-            ThemeMode::Dark => theme.selected_bg(),
-            ThemeMode::Light => theme.active_surface(ui.bg_elevated),
-        },
-    ]
+    ButtonVariant::Ghost.fills(palette.mode, palette.ui.bg_elevated)
 }
 
 pub(super) fn prepaint(
@@ -59,7 +54,6 @@ pub(super) fn prepaint(
 fn toolbar(view: &EditorView, id: u64, cx: &Context<EditorView>) -> impl IntoElement {
     let palette = view.palette;
     let ui = palette.ui;
-    let [rest, hover, active] = toolbar_fills(&palette).map(rgb);
     let buttons = [
         (
             "review-keep",
@@ -102,45 +96,36 @@ fn toolbar(view: &EditorView, id: u64, cx: &Context<EditorView>) -> impl IntoEle
         .rounded(px(ISLAND_RADIUS))
         .border_1()
         .border_color(rgb(ui.border_subtle))
-        .bg(rest)
+        .bg(rgb(ui.bg_elevated))
         .children(buttons.into_iter().map(|(name, icon, text, action)| {
-            keyboard_focus(
-                div()
-                    .id((name, id))
-                    .debug_selector(move || format!("{name}-{id}"))
-                    .size(px(BUTTON_SIZE))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(ROW_RADIUS))
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .hover(move |button| button.bg(hover))
-                    .active(move |button| button.bg(active))
-                    .on_key_down(|event: &KeyDownEvent, _, cx| {
-                        let stroke = &event.keystroke;
-                        if matches!(stroke.key.as_str(), "enter" | "space")
-                            && !stroke.modifiers.modified()
-                        {
-                            cx.stop_propagation();
-                        }
-                    })
-                    .icon_hint(view.strings.text(text).to_owned())
-                    .child(icon_svg(icon, 14., ui.text_primary)),
-                palette.mode,
-            )
-            .on_click(cx.listener(move |view, _, window, cx| {
-                cx.stop_propagation();
-                if view.review_hunk_action(action, window, cx)
-                    && matches!(
-                        action,
-                        ReviewHunkAction::Keep(_) | ReviewHunkAction::Revert(_)
-                    )
-                {
-                    view.focus(window, cx);
-                }
-            }))
+            let label = SharedString::from(view.strings.text(text).to_owned());
+            UiButton::new((name, id), palette.mode, ui.bg_elevated, label.clone())
+                .size(ControlSize::Xs)
+                .icon_only(icon)
+                .frame()
+                .icon_hint(label)
+                .debug_selector(move || format!("{name}-{id}"))
+                .flex_none()
+                .child(icon_svg(icon, 14., ui.text_primary).flex_shrink_0())
+                .on_key_down(|event: &KeyDownEvent, _, cx| {
+                    let stroke = &event.keystroke;
+                    if matches!(stroke.key.as_str(), "enter" | "space")
+                        && !stroke.modifiers.modified()
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    if view.review_hunk_action(action, window, cx)
+                        && matches!(
+                            action,
+                            ReviewHunkAction::Keep(_) | ReviewHunkAction::Revert(_)
+                        )
+                    {
+                        view.focus(window, cx);
+                    }
+                }))
         }))
 }
 

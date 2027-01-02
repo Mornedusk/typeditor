@@ -1,14 +1,17 @@
 use super::*;
 use gpui_component::{
-    Disableable, IndexPath, Sizable,
-    button::{Button, ButtonVariants},
+    IndexPath, Sizable,
     input::{Textarea, TextareaState},
     select::{SearchableVec, Select, SelectEvent, SelectState},
 };
 use typeditor_core::bib::{
     BibEntryUpdate, NewBibEntry, patch_create_entry, patch_set_tags, patch_update_entry,
 };
-use typeditor_theme::{contracts::PANE_PADDING_X, tokens::FocusInputFrame};
+use typeditor_theme::{
+    contracts::PANE_PADDING_X,
+    tokens::FocusInputFrame,
+    ui::{ButtonVariant, ToggleVariant, UiToggle},
+};
 
 #[cfg(test)]
 mod tests;
@@ -459,10 +462,17 @@ impl BibManagerView {
         let palette = mode.surfaces();
         let stale = form.stamp != self.stamp() || !self.is_current(cx);
         let key = form.key.read(cx);
-        let save_disabled = stale
-            || form.key_issue.is_some()
-            || form.is_composing(cx)
-            || (form.index.is_none() && key.value().is_empty());
+        let save_issue = if stale {
+            Some(K::BibStale)
+        } else if let Some(issue) = form.key_issue {
+            Some(issue)
+        } else if form.is_composing(cx) {
+            Some(K::WaitingForInput)
+        } else if form.index.is_none() && key.value().is_empty() {
+            Some(K::BibExpectedKey)
+        } else {
+            None
+        };
 
         let label = self.t(K::BibType);
         let entry_type = Select::new(&form.entry_type)
@@ -524,33 +534,36 @@ impl BibManagerView {
             let tags = form.fields[TAG_INDEX].clone();
             let id = form.key.entity_id();
             presets = presets.child(
-                Button::new(("bib-form-preset", index))
-                    .debug_selector(move || format!("bib-form-preset-{index}"))
-                    .outline()
-                    .small()
-                    .h(px(ROW_HEIGHT))
-                    .label(label.clone())
-                    .toggled(form.selected_tags.contains(preset))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.form
-                            .as_ref()
-                            .is_none_or(|form| form.key.entity_id() != id)
-                        {
+                UiToggle::new(
+                    ("bib-form-preset", index),
+                    mode,
+                    ui.bg_sidebar,
+                    label.clone(),
+                    form.selected_tags.contains(preset),
+                )
+                .variant(ToggleVariant::Outlined)
+                .build()
+                .debug_selector(move || format!("bib-form-preset-{index}"))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if s.form
+                        .as_ref()
+                        .is_none_or(|form| form.key.entity_id() != id)
+                    {
+                        return;
+                    }
+                    tags.update(cx, |input, cx| {
+                        if input.is_composing() {
                             return;
                         }
-                        tags.update(cx, |input, cx| {
-                            if input.is_composing() {
-                                return;
-                            }
-                            let mut values = split_tags(&input.value());
-                            if let Some(index) = values.iter().position(|tag| tag == &label) {
-                                values.remove(index);
-                            } else {
-                                values.push(label.clone());
-                            }
-                            input.set_value(values.join(", "), w, cx);
-                        });
-                    })),
+                        let mut values = split_tags(&input.value());
+                        if let Some(index) = values.iter().position(|tag| tag == &label) {
+                            values.remove(index);
+                        } else {
+                            values.push(label.clone());
+                        }
+                        input.set_value(values.join(", "), w, cx);
+                    });
+                })),
             );
         }
         let label = self.t(K::BibAbstract);
@@ -578,12 +591,10 @@ impl BibManagerView {
             })
             .child(property_row(label, abstract_frame));
         let id = form.key.entity_id();
-        let cancel = Button::new("bib-form-cancel")
+        let cancel = UiButton::new("bib-form-cancel", mode, ui.bg_sidebar, self.t(K::Cancel))
+            .variant(ButtonVariant::Outlined)
+            .build()
             .debug_selector(|| "bib-form-cancel".into())
-            .outline()
-            .small()
-            .h(px(ROW_HEIGHT))
-            .label(self.t(K::Cancel))
             .on_click(cx.listener(move |s, _, _, cx| {
                 if s.form
                     .as_ref()
@@ -594,21 +605,20 @@ impl BibManagerView {
                     cx.notify();
                 }
             }));
-        let save = Button::new("bib-form-save")
-            .debug_selector(|| "bib-form-save".into())
-            .primary()
-            .small()
-            .h(px(ROW_HEIGHT))
-            .label(self.t(K::Save))
-            .disabled(save_disabled)
-            .on_click(cx.listener(move |s, _, w, cx| {
+        let save = UiButton::new("bib-form-save", mode, ui.bg_sidebar, self.t(K::Save))
+            .variant(ButtonVariant::Primary);
+        let save = match save_issue {
+            Some(reason) => save.disabled(self.t(reason)).build(),
+            None => save.build().on_click(cx.listener(move |s, _, w, cx| {
                 if s.form
                     .as_ref()
                     .is_some_and(|form| form.key.entity_id() == id)
                 {
                     s.save_form(w, cx);
                 }
-            }));
+            })),
+        }
+        .debug_selector(|| "bib-form-save".into());
         div()
             .flex()
             .flex_col()

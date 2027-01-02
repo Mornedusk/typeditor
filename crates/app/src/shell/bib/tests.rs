@@ -11,10 +11,8 @@ fn diagnostic_banner_ink_meets_aa_on_the_amber_wash_in_both_modes() {
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         let theme = Theme::new(mode);
         let ui = theme.ui();
-        let wash =
-            rgb(ui.bg_editor).blend(rgb(ui.diagnostic_warning).opacity(DIAGNOSTIC_WASH_OPACITY));
-        let background = u32::from(wash) >> 8;
-        for ink in [ui.text_primary, ui.text_secondary, ui.diagnostic_warning] {
+        let (warning, background) = BannerTone::Warning.colors(mode, ui.bg_editor);
+        for ink in [ui.text_primary, ui.text_secondary, warning] {
             let ratio = crate::shell::tests::contrast(ink, background);
             assert!(ratio >= 4.5, "{mode:?} #{ink:06x} contrast {ratio:.2}");
         }

@@ -2,6 +2,7 @@ use super::*;
 use build_log::ExportPhase;
 use typeditor_export::contracts::{LatexExportOptions, LatexExportRequest};
 use typeditor_export::engine::{ExportEngine, ExportError, ExportHandle};
+use typeditor_theme::ui::{ControlSize, ToggleVariant, UiToggle};
 
 mod latex;
 #[cfg(all(test, feature = "desktop", debug_assertions))]
@@ -626,35 +627,35 @@ impl Workbench {
             .into_iter()
             .enumerate()
         {
-            formats = formats.child(
-                self.action(
-                    ("format", i),
-                    extension(f).to_uppercase(),
-                    e.latex.is_none() && extension(f) == extension(e.format),
-                    cx,
-                    move |s, _, cx| {
-                        s.session.export.change(f, page);
-                        cx.notify()
-                    },
-                )
-                .h(px(26.)),
+            let button = UiToggle::new(
+                ("format", i),
+                self.theme.mode(),
+                ui.bg_window,
+                extension(f).to_uppercase(),
+                e.latex.is_none() && extension(f) == extension(e.format),
             )
+            .variant(ToggleVariant::Segmented)
+            .build();
+            formats = formats.child(Self::bind_action(button, cx, move |s, _, cx| {
+                s.session.export.change(f, page);
+                cx.notify()
+            }));
         }
-        formats = formats.child(
-            self.action(
-                ("format", 3usize),
-                self.t(K::LatexFormat),
-                e.latex.is_some(),
-                cx,
-                |s, _, cx| {
-                    if s.session.export.latex.is_none() {
-                        s.session.export.select_latex();
-                        cx.notify();
-                    }
-                },
-            )
-            .h(px(26.)),
-        );
+        let latex_button = UiToggle::new(
+            ("format", 3usize),
+            self.theme.mode(),
+            ui.bg_window,
+            self.t(K::LatexFormat),
+            e.latex.is_some(),
+        )
+        .variant(ToggleVariant::Segmented)
+        .build();
+        formats = formats.child(Self::bind_action(latex_button, cx, |s, _, cx| {
+            if s.session.export.latex.is_none() {
+                s.session.export.select_latex();
+                cx.notify();
+            }
+        }));
         body = body.child(
             row()
                 .child(
@@ -674,6 +675,15 @@ impl Workbench {
             if let Some(snapshot) = &failure.last_success {
                 let id = snapshot.id;
                 let ms = snapshot.compiled_at_unix_ms;
+                let button = UiToggle::new(
+                    "old",
+                    self.theme.mode(),
+                    ui.bg_window,
+                    self.t(K::ExportLastSuccess),
+                    confirmed,
+                )
+                .size(ControlSize::Lg)
+                .build();
                 body = body
                     .child(format!(
                         "{} · {}.{} · {} · {}",
@@ -683,17 +693,11 @@ impl Workbench {
                         timestamp(ms),
                         self.t(K::TotalPages).replace("{total}", &total.to_string())
                     ))
-                    .child(self.action(
-                        "old",
-                        self.t(K::ExportLastSuccess),
-                        confirmed,
-                        cx,
-                        move |s, _, cx| {
-                            s.session.export.invalidate();
-                            s.session.export.previous = (!confirmed).then_some(sequence);
-                            cx.notify()
-                        },
-                    ))
+                    .child(Self::bind_action(button, cx, move |s, _, cx| {
+                        s.session.export.invalidate();
+                        s.session.export.previous = (!confirmed).then_some(sequence);
+                        cx.notify()
+                    }))
             }
             if !confirmed {
                 return body;
@@ -774,6 +778,8 @@ impl Workbench {
 
     fn paged_export_options(&self, page: u32, total: u32, cx: &mut Cx) -> Div {
         let e = &self.session.export;
+        let mode = self.theme.mode();
+        let host = self.ui().bg_window;
         let mut body = col().gap_3();
         let options = match e.format {
             ExportFormat::Pdf { .. } => vec![
@@ -811,7 +817,11 @@ impl Workbench {
                         K::Resolution
                     }))
                     .children(options.into_iter().enumerate().map(|(i, (label, f))| {
-                        self.action(("option", i), label, e.format == f, cx, move |s, _, cx| {
+                        let button = UiToggle::new(("option", i), mode, host, label, e.format == f)
+                            .size(ControlSize::Lg)
+                            .variant(ToggleVariant::Segmented)
+                            .build();
+                        Self::bind_action(button, cx, move |s, _, cx| {
                             s.session.export.change(f, page);
                             cx.notify()
                         })
@@ -827,20 +837,24 @@ impl Workbench {
                 ]
                 .into_iter()
                 .map(|(k, r)| {
-                    self.action(
+                    let button = UiToggle::new(
                         ("range", k as usize),
+                        mode,
+                        host,
                         self.t(k).replace("{total}", &total.to_string()),
                         e.range == r,
-                        cx,
-                        move |s, w, cx| {
-                            s.session.export.invalidate();
-                            s.session.export.range = r;
-                            if r.is_none() {
-                                s.overlay.export_input.update(cx, |i, cx| i.focus(w, cx))
-                            }
-                            cx.notify()
-                        },
                     )
+                    .size(ControlSize::Lg)
+                    .variant(ToggleVariant::Segmented)
+                    .build();
+                    Self::bind_action(button, cx, move |s, w, cx| {
+                        s.session.export.invalidate();
+                        s.session.export.range = r;
+                        if r.is_none() {
+                            s.overlay.export_input.update(cx, |i, cx| i.focus(w, cx))
+                        }
+                        cx.notify()
+                    })
                 }),
             ),
         );

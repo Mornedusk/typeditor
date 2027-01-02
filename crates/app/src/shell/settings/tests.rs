@@ -1086,35 +1086,47 @@ mod sheet {
     }
 
     #[test]
-    fn done_uses_the_dark_primary_inset_against_footer_and_all_fills() {
+    fn done_uses_a_borderless_dark_primary_with_contrast_in_all_states() {
         use crate::shell::{K, tests::contrast};
-        use gpui::{InteractiveElement, Styled, rgb};
-        use typeditor_theme::{contracts::ThemeProvider, tokens::focus_ring_shadow};
+        use gpui::{BoxShadow, Edges, InteractiveElement, Styled, rgb};
+        use typeditor_theme::{
+            contracts::ThemeProvider,
+            tokens::{METRICS, focus_ring_shadow},
+        };
         let _lane = WORKFLOW.lock();
         let (_tmp, app, mut v, shell) = project_window("Hello");
         v.simulate_keystrokes("tab");
         v.run_until_parked();
-        let (mut done, expected, core) = v.update(|w, cx| {
+        let focus_width = px(METRICS.focus_ring_width);
+        let (mut done, expected_shadows, host) = v.update(|w, cx| {
             let focus = w.focused(cx).expect("keyboard focus");
             shell.update(cx, |s, cx| {
                 s.command(K::ThemeDark, w, cx);
                 let colors = s.theme.mode().surfaces();
+                let host = s.ui().bg_sidebar;
                 let mut done = s.settings_done(cx);
-                let shadows = done.style().box_shadow.as_ref().expect("primary edge");
-                let edge = shadows.iter().find(|shadow| shadow.inset).expect("inset");
-                let border = colors.primary_border.expect("dark primary border");
-                assert_eq!(edge.color, rgb(border).into());
-                assert_eq!(edge.spread_radius, px(1.));
-                let expected = [focus_ring_shadow(s.theme.mode()), edge.clone()];
-                for bg in [
-                    s.ui().bg_sidebar,
-                    colors.primary,
-                    colors.primary_hover,
-                    colors.primary_pressed,
-                ] {
-                    assert!(contrast(border, bg) >= 3.);
+                assert!(colors.primary_border.is_none());
+                assert_eq!(done.style().background, Some(rgb(colors.primary).into()));
+                assert!(done.style().border_color.is_none_or(|color| color.a == 0.));
+                assert!(
+                    done.style()
+                        .box_shadow
+                        .as_ref()
+                        .is_none_or(|shadows| shadows.iter().all(|shadow| !shadow.inset))
+                );
+                let expected_shadows = [
+                    focus_ring_shadow(s.theme.mode()),
+                    BoxShadow::new(px(0.), px(0.), rgb(colors.focus).into())
+                        .spread_radius(focus_width),
+                ];
+                assert!(contrast(colors.focus, host) >= 3.2);
+                assert_eq!(colors.primary_button_fg, 0xFFFFFF);
+                for fill in [colors.primary, colors.primary_hover, colors.primary_pressed] {
+                    assert!(contrast(fill, host) >= 3.);
+                    assert!(contrast(fill, s.ui().bg_elevated) >= 3.);
+                    assert!(contrast(colors.primary_button_fg, fill) >= 4.5);
                 }
-                (done.track_focus(&focus), expected, colors.focus)
+                (done.track_focus(&focus), expected_shadows, host)
             })
         });
         v.draw(
@@ -1122,8 +1134,13 @@ mod sheet {
             size(px(80.), px(26.)),
             |w, cx| {
                 let focused = done.interactivity().compute_style(None, None, w, cx);
-                assert_eq!(focused.box_shadow, expected);
-                assert_eq!(focused.border_color, Some(rgb(core).into()));
+                assert_eq!(focused.box_shadow.len(), expected_shadows.len());
+                assert!(focused.box_shadow.iter().all(|shadow| !shadow.inset));
+                for shadow in expected_shadows {
+                    assert!(focused.box_shadow.contains(&shadow), "missing {shadow:?}");
+                }
+                assert_eq!(focused.border_color, Some(rgb(host).into()));
+                assert_eq!(focused.border_widths, Edges::all(focus_width.into()));
                 gpui::div()
             },
         );

@@ -3,7 +3,10 @@ use gpui_component::Icon;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use typeditor_core::contracts::OutlineKind;
-use typeditor_theme::contracts::IconRole;
+use typeditor_theme::{
+    contracts::IconRole,
+    ui::{BadgeTone, UiBadge},
+};
 
 static TABULAR: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
@@ -81,37 +84,6 @@ impl FileKind {
 }
 
 impl Sidebar {
-    fn action_button(
-        &self,
-        id: RowId,
-        cmd: Command,
-        hint: Key,
-        child: impl IntoElement,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let ui = self.ui;
-        let text = self.text(hint);
-        div()
-            .id(("row-command", cmd as usize))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .min_w(px(24.))
-            .h(px(24.))
-            .rounded(px(ROW_RADIUS))
-            .cursor_pointer()
-            .text_color(rgb(ui.text_secondary))
-            .hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
-            .aria_label(text.clone())
-            .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx))
-            .on_click(cx.listener(move |s, _, w, cx| {
-                cx.stop_propagation();
-                s.perform(Some(id), cmd, w, cx);
-            }))
-            .child(child)
-    }
-
     pub(super) fn render_row(
         &self,
         row: &Row,
@@ -210,30 +182,12 @@ impl Sidebar {
             let open = self.model.active_list().open(id);
             let hint = format!("{} · {}", self.text(Key::ToggleFolder), row.title);
             line = line.child(
-                div()
-                    .id(("disclosure", id.0))
-                    .role(Role::Button)
-                    .aria_expanded(open)
-                    .aria_label(hint.clone())
-                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                UiDisclosure::new(("disclosure", id.0), self.mode, ui.bg_sidebar, hint, open)
+                    .size(ControlSize::Xs)
+                    .build()
                     .debug_selector(|| format!("disclose-{}", row.title))
-                    .rounded(px(ROW_RADIUS))
-                    .hover(move |s| s.bg(rgb(ui.bg_elevated)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .size(px(12.))
                     .mr(px(5.))
-                    .flex_shrink_0()
-                    .text_color(rgb(ui.text_muted))
-                    .child(
-                        icon(if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        })
-                        .with_size(px(12.)),
-                    )
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
                         w.focus(&s.focus, cx);
@@ -329,17 +283,25 @@ impl Sidebar {
         }
         line = line.child(slot.when(pin, |d| {
             d.child(
-                self.action_button(
-                    id,
-                    Command::SetMain,
-                    Key::SetMainEntry,
-                    icon("pin").with_size(px(14.)),
-                    cx,
+                UiButton::new(
+                    ("row-command", Command::SetMain as usize),
+                    self.mode,
+                    self.ui.bg_sidebar,
+                    self.text(Key::SetMainEntry),
                 )
+                .size(ControlSize::Sm)
+                .icon_only("pin")
+                .build()
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.perform(Some(id), Command::SetMain, w, cx);
+                }))
                 .absolute()
                 .right_0()
                 .when(!selected, |d| {
-                    d.invisible().group_hover("sidebar-row", |s| s.visible())
+                    d.opacity(0.)
+                        .focus(|s| s.opacity(1.))
+                        .group_hover("sidebar-row", |s| s.opacity(1.))
                 }),
             )
         }));
@@ -434,13 +396,17 @@ impl Sidebar {
             .debug_selector(move || format!("outline-page-{}", id.0))
             .h(px(16.))
             .child(label);
-        div()
-            .id(("page", id.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
+        let button = UiButton::new(("page", id.0), self.mode, ui.bg_sidebar, hint.clone())
+            .size(ControlSize::Sm);
+        let button = if enabled {
+            button
+        } else {
+            button.disabled(hint.clone())
+        };
+        button
+            .frame()
             .justify_end()
-            .h(px(24.))
+            .px_0()
             .w(width)
             .text_size(px(PAGE_FONT_SIZE))
             .line_height(px(16.))
@@ -448,21 +414,18 @@ impl Sidebar {
             .font_weight(FontWeight::NORMAL)
             .text_color(rgb(ui.text_secondary))
             .child(badge)
-            .when(enabled, |d| d.role(Role::Button))
-            .aria_label(hint.clone())
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
             .when(enabled, |d| {
-                d.cursor_pointer()
-                    .rounded(px(ROW_RADIUS))
-                    .hover(move |s| s.bg(rgb(ui.bg_elevated)))
+                d.on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.perform(Some(id), Command::Preview, w, cx);
+                }))
             })
-            .when(!enabled, |d| d.cursor_default())
-            .on_click(cx.listener(move |s, _, w, cx| {
-                cx.stop_propagation();
-                if enabled {
-                    s.perform(Some(id), Command::Preview, w, cx)
-                }
-            }))
+            .when(!enabled, |d| {
+                // Keep the badge from activating the enclosing outline row.
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
     }
 
     fn render_symbol_row(
@@ -495,16 +458,24 @@ impl Sidebar {
         )
         .child(title(&row.title))
         .child(
-            self.action_button(
-                id,
-                Command::Copy,
-                Key::CopySymbol,
-                icon("copy").with_size(px(14.)),
-                cx,
+            UiButton::new(
+                ("row-command", Command::Copy as usize),
+                self.mode,
+                self.ui.bg_sidebar,
+                self.text(Key::CopySymbol),
             )
+            .size(ControlSize::Sm)
+            .icon_only("copy")
+            .build()
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                s.perform(Some(id), Command::Copy, w, cx);
+            }))
             .w(px(24.))
             .when(self.model.active_list().state.selected != Some(id), |d| {
-                d.invisible().group_hover("sidebar-row", |s| s.visible())
+                d.opacity(0.)
+                    .focus(|s| s.opacity(1.))
+                    .group_hover("sidebar-row", |s| s.opacity(1.))
             }),
         )
         .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
@@ -542,42 +513,69 @@ impl Sidebar {
                     .text_color(rgb(ui.text_muted))
                     .child(self.text(status)),
             );
-        let version = package_version(self.mode).child(pkg.version().to_string());
+        let version = UiBadge::new(
+            self.mode,
+            ui.bg_window,
+            BadgeTone::Outlined,
+            pkg.version().to_string(),
+        )
+        .text_size(TextSize::Xs)
+        .build()
+        .px(px(6.));
+        let hint = self.text(Key::PackageVersion);
         line.child(title)
-            .child(self.action_button(id, Command::CycleVersion, Key::PackageVersion, version, cx))
-            .child(self.action_button(
-                id,
-                Command::Copy,
-                Key::CopyImport,
-                icon("copy").with_size(px(14.)),
-                cx,
-            ))
+            .child(
+                UiButton::new(
+                    ("row-command", Command::CycleVersion as usize),
+                    self.mode,
+                    ui.bg_sidebar,
+                    hint.clone(),
+                )
+                .size(ControlSize::Sm)
+                .frame()
+                .px_0()
+                .min_w(px(24.))
+                .child(version)
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.perform(Some(id), Command::CycleVersion, w, cx);
+                })),
+            )
+            .child(
+                UiButton::new(
+                    ("row-command", Command::Copy as usize),
+                    self.mode,
+                    self.ui.bg_sidebar,
+                    self.text(Key::CopyImport),
+                )
+                .size(ControlSize::Sm)
+                .icon_only("copy")
+                .build()
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.perform(Some(id), Command::Copy, w, cx);
+                })),
+            )
             .when(self.model.mode.is_some(), |d| {
-                d.child(self.action_button(
-                    id,
-                    Command::Enter,
-                    Key::InsertImport,
-                    icon("insert-package").with_size(px(14.)),
-                    cx,
-                ))
+                d.child(
+                    UiButton::new(
+                        ("row-command", Command::Enter as usize),
+                        self.mode,
+                        self.ui.bg_sidebar,
+                        self.text(Key::InsertImport),
+                    )
+                    .size(ControlSize::Sm)
+                    .icon_only("insert-package")
+                    .build()
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.perform(Some(id), Command::Enter, w, cx);
+                    })),
+                )
             })
             .into_any_element()
     }
-}
-
-pub(super) fn package_version(mode: ThemeMode) -> Div {
-    let palette = typeditor_theme::tokens::Theme::new(mode);
-    let ui = palette.ui();
-    div()
-        .h(px(20.))
-        .line_height(px(18.))
-        .border_1()
-        .border_color(rgb(ui.border_strong))
-        .px(px(6.))
-        .rounded(px(ROW_RADIUS))
-        .bg(rgb(ui.bg_window))
-        .text_color(rgb(ui.text_primary))
-        .text_size(px(11.))
 }
 
 fn title(name: &str) -> Div {

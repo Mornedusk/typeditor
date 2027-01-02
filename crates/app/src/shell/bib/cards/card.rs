@@ -1,46 +1,17 @@
 use super::*;
-use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use typeditor_theme::{contracts::CARD_RADIUS, tokens::icon_svg};
+use typeditor_theme::{
+    contracts::CARD_RADIUS,
+    ui::{BadgeTone, ControlSize, TextSize, UiBadge, UiToggle},
+};
 
-#[derive(Clone, Copy)]
-pub(super) enum Badge {
-    Key,
-    Article,
-    Conference,
-    Book,
-    Other,
-    Cited,
-    Neutral,
-    Duplicate,
-}
-
-impl Badge {
-    fn entry_type(kind: &str) -> Self {
-        match kind {
-            "article" => Self::Article,
-            "conference" | "inproceedings" | "proceedings" => Self::Conference,
-            "book" | "inbook" | "incollection" | "thesis" | "phdthesis" | "mastersthesis" => {
-                Self::Book
-            }
-            _ => Self::Other,
+fn entry_type_tone(kind: &str) -> BadgeTone {
+    match kind {
+        "article" => BadgeTone::Teal,
+        "conference" | "inproceedings" | "proceedings" => BadgeTone::Violet,
+        "book" | "inbook" | "incollection" | "thesis" | "phdthesis" | "mastersthesis" => {
+            BadgeTone::Warning
         }
-    }
-
-    pub(super) fn colors(self, theme: Theme) -> (u32, u32) {
-        let surface = theme.mode().surfaces();
-        match self {
-            Self::Key => (theme.link(), theme.pair(0x27354D, 0xDEE9FC)),
-            Self::Article => (surface.teal, theme.pair(0x213B3D, 0xDBEFEF)),
-            Self::Conference => (surface.violet, theme.pair(0x332D47, 0xEDE5FB)),
-            Self::Book => (surface.amber, theme.pair(0x383226, 0xF5EBDA)),
-            Self::Other => (
-                theme.pair(0xBBC8DC, 0x445671),
-                theme.pair(0x2B3443, 0xE4EAF3),
-            ),
-            Self::Cited => (surface.emerald, theme.pair(0x243A30, 0xE0EFE6)),
-            Self::Neutral => (surface.neutral, theme.ui().bg_elevated),
-            Self::Duplicate => (surface.amber, theme.pair(0x49391F, 0xFCE5B9)),
-        }
+        _ => BadgeTone::Slate,
     }
 }
 
@@ -115,34 +86,24 @@ impl BibManagerView {
                 slot,
                 index,
             };
-            let label = self.t(K::BibReorder);
-            let grip = div()
-                .id("bib-reorder")
+            let grip = self
+                .card_button("bib-reorder", "menu", self.t(K::BibReorder), Control::Card)
+                .build()
                 .debug_selector(move || format!("bib-reorder-{index}"))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .size(px(CARD_CONTROL))
-                .rounded(px(BUTTON_RADIUS))
-                .child(icon_svg("menu", 15., ui.text_secondary))
-                .aria_label(label.clone())
+                .tab_stop(false)
                 .cursor_grab();
             let grip = if lifted {
                 grip
             } else {
                 let view = cx.weak_entity();
-                let hover_bg = theme.hover_surface(ui.bg_sidebar);
-                grip.hover(move |style| style.bg(rgb(hover_bg)))
-                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                    .on_drag(drag_key, move |key, offset, w, cx| {
-                        if let Err(error) = view.update(cx, |s, cx| {
-                            s.start_card_drag(*key, offset.y, w, cx);
-                        }) {
-                            tracing::debug!(%error, "Bibliography manager closed before drag");
-                        }
-                        cx.new(|_| Empty)
-                    })
+                grip.on_drag(drag_key, move |key, offset, w, cx| {
+                    if let Err(error) = view.update(cx, |s, cx| {
+                        s.start_card_drag(*key, offset.y, w, cx);
+                    }) {
+                        tracing::debug!(%error, "Bibliography manager closed before drag");
+                    }
+                    cx.new(|_| Empty)
+                })
             };
             header = header.child(grip);
         }
@@ -224,31 +185,31 @@ impl BibManagerView {
                 .flex_shrink_0()
                 .min_w_0()
                 .child(
-                    self.card_badge(key, Badge::Key)
-                        .font_family("monospace")
+                    self.card_badge(key, BadgeTone::Accent)
+                        .mono()
+                        .build()
                         .flex_shrink_1()
                         .max_w(relative(0.6)),
                 )
                 .when(entry.duplicate_key, |d| {
                     d.child(
-                        self.card_badge(self.t(K::BibDuplicateBadge), Badge::Duplicate)
+                        self.card_badge(self.t(K::BibDuplicateBadge), BadgeTone::Amber)
+                            .build()
                             .debug_selector(move || format!("bib-duplicate-{index}")),
                     )
                 })
                 .child(
-                    self.card_badge(
-                        entry.entry_type.clone(),
-                        Badge::entry_type(&entry.entry_type),
-                    )
-                    .flex_shrink_1(),
+                    self.card_badge(entry.entry_type.clone(), entry_type_tone(&entry.entry_type))
+                        .build()
+                        .flex_shrink_1(),
                 )
                 .when(fields.show_cited_badge, |d| {
                     let badge = if count == 0 {
-                        Badge::Neutral
+                        BadgeTone::Neutral
                     } else {
-                        Badge::Cited
+                        BadgeTone::Success
                     };
-                    d.child(self.card_badge(citation_label, badge))
+                    d.child(self.card_badge(citation_label, badge).build())
                 }),
         );
         if lines.authors {
@@ -275,16 +236,24 @@ impl BibManagerView {
                     .overflow_x_scroll()
                     .children(entry.tags().into_iter().enumerate().map(|(i, tag)| {
                         let active = self.list.filter.tag.as_ref() == Some(&tag);
-                        let chip = self
-                            .card_badge(tag.clone(), Badge::Neutral)
-                            .id(("bib-tag", i));
-                        typeditor_theme::tokens::toggle_frame(
-                            chip,
+                        let (_, fill) = BadgeTone::Neutral.colors(theme.mode(), ui.bg_sidebar);
+                        UiToggle::new(
+                            ("bib-tag", i),
                             theme.mode(),
                             ui.bg_sidebar,
+                            tag.clone(),
                             active,
                         )
-                        .cursor_pointer()
+                        .size(ControlSize::Xs)
+                        .frame()
+                        .px_0()
+                        .when(!active, |d| d.bg(rgb(fill)))
+                        .child(
+                            self.card_badge(tag.clone(), BadgeTone::Neutral)
+                                .build()
+                                .h_full()
+                                .bg(transparent_black()),
+                        )
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if s.stamp() == stamp && s.is_current(cx) {
                                 s.list.filter.tag =
@@ -351,21 +320,9 @@ impl BibManagerView {
             .child(body)
     }
 
-    pub(super) fn card_badge(&self, label: String, badge: Badge) -> Div {
-        let (ink, fill) = badge.colors(self.theme);
-        div()
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .min_w_0()
-            .h(px(METADATA_LINE))
-            .rounded(px(BUTTON_RADIUS))
-            .px(px(4.))
-            .bg(rgb(fill))
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .text_color(rgb(ink))
-            .child(div().min_w_0().truncate().child(label))
+    pub(super) fn card_badge(&self, label: String, tone: BadgeTone) -> UiBadge {
+        UiBadge::new(self.theme.mode(), self.theme.ui().bg_sidebar, tone, label)
+            .text_size(TextSize::Sm)
     }
 
     pub(super) fn card_action(
@@ -376,17 +333,11 @@ impl BibManagerView {
         control: Control,
         cx: &Context<Self>,
         run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Button {
+    ) -> Stateful<Div> {
         let stamp = self.stamp();
         self.card_button(id, glyph, self.t(key), control)
-            .when(matches!(control, Control::Delete), |button| {
-                let surface = self.theme.mode().surfaces();
-                button.custom(
-                    ButtonCustomVariant::new(cx)
-                        .hover(rgb(surface.diff_deleted).into())
-                        .active(rgb(surface.diff_deleted_emphasis).into()),
-                )
-            })
+            .build()
+            .debug_selector(move || id.into())
             .on_click(cx.listener(move |s, _, w, cx| {
                 if s.stamp() == stamp && s.is_current(cx) {
                     run(s, w, cx);

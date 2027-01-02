@@ -2,6 +2,9 @@
 use super::*;
 use catalog::{Check, Entry, Field};
 use std::{cell::RefCell, rc::Rc, sync::Weak};
+use typeditor_theme::ui::{
+    BadgeTone, ButtonVariant, ControlSize, TextSize, UiBadge, UiButton, UiDisclosure,
+};
 
 use Category::*;
 const GROUPS: [(K, &[Category]); 4] = [
@@ -903,21 +906,19 @@ impl Workbench {
             _ => return None,
         };
         Some(
-            row()
-                .debug_selector(move || id.into())
-                .flex_shrink_0()
-                .justify_center()
-                .min_w(px(16.))
-                .h(px(16.))
-                .px(px(4.))
-                .rounded(px(ROW_RADIUS))
-                .bg(rgb(ui.bg_elevated))
-                .text_color(rgb(ui.text_muted))
-                .text_size(px(11.))
-                .line_height(px(14.))
-                .font_weight(FontWeight::NORMAL)
-                .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
-                .child(count.to_string()),
+            UiBadge::new(
+                self.theme.mode(),
+                ui.bg_sidebar,
+                BadgeTone::Neutral,
+                count.to_string(),
+            )
+            .tnum()
+            .text_size(TextSize::Xs)
+            .build()
+            .debug_selector(move || id.into())
+            .justify_center()
+            .min_w(px(16.))
+            .h(px(16.)),
         )
     }
 
@@ -998,22 +999,26 @@ impl Workbench {
                             item.aria_expanded(expanded)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(
-                                    row()
-                                        .id(("disclosure", i))
-                                        .debug_selector(move || format!("settings-toggle-{i}"))
-                                        .w(px(12.))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .child(chrome::icon(
-                                            if expanded {
-                                                "chevron-down"
-                                            } else {
-                                                "chevron-right"
-                                            },
-                                            12.,
-                                            ui.text_secondary,
-                                        ))
-                                        .on_click(move |_, w, cx| {
+                                    UiDisclosure::new(
+                                        ("disclosure", i),
+                                        self.theme.mode(),
+                                        if active {
+                                            colors.tree_selected_bg
+                                        } else {
+                                            ui.bg_sidebar
+                                        },
+                                        label.clone(),
+                                        expanded,
+                                    )
+                                    .size(ControlSize::Xs)
+                                    .build()
+                                    .tab_stop(false)
+                                    .debug_selector(move || format!("settings-toggle-{i}"))
+                                    .w(px(12.))
+                                    .h_full()
+                                    .p_0()
+                                    .on_click(
+                                        move |_, w, cx| {
                                             cx.stop_propagation();
                                             state.update(cx, |f, cx| {
                                                 if !filtered {
@@ -1023,7 +1028,8 @@ impl Workbench {
                                                 w.focus(&f.root, cx);
                                                 cx.notify()
                                             });
-                                        }),
+                                        },
+                                    ),
                                 )
                         } else {
                             item
@@ -1061,42 +1067,42 @@ impl Workbench {
             "settings-back"
         };
         let state = filter.clone();
-        self.form_action(
-            id,
-            label,
-            (!enabled).then_some(K::NoHistory),
-            cx,
-            move |s, w, cx| {
+        let button = UiButton::new(id, self.theme.mode(), self.ui().bg_editor, label)
+            .size(ControlSize::Sm)
+            .icon_only(if forward { "forward" } else { "back" });
+        let button = if enabled {
+            Self::bind_action(button.build(), cx, move |s, w, cx| {
                 s.navigate_settings(&state, w, cx, |f, s, cache, w, cx| {
                     f.history(s, cache, forward, w, cx)
                 });
-            },
-        )
-        .debug_selector(move || id.into())
-        .size(px(24.))
-        .p_0()
-        .text_size(px(16.))
-        .child(if forward { "→" } else { "←" })
+            })
+        } else {
+            button.disabled(self.disabled_hint(K::NoHistory)).build()
+        };
+        button.debug_selector(move || id.into())
     }
+
     pub(super) fn settings_done(&self, cx: &mut Cx) -> Stateful<Div> {
-        let label = self.t(K::Done);
-        self.primary_frame(
-            "settings-done",
-            label.clone(),
+        Self::bind_action(
+            UiButton::new(
+                "settings-done",
+                self.theme.mode(),
+                self.ui().bg_sidebar,
+                self.t(K::Done),
+            )
+            .variant(ButtonVariant::Primary)
+            .build(),
             cx,
-            Some(Self::finish_settings),
+            Self::finish_settings,
         )
         .debug_selector(|| "settings-done".into())
-        .tab_index(0)
-        .h(px(26.))
         .px(px(12.))
-        .child(label)
     }
 
     fn settings_footer(&self, page: Category, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let mode = self.theme.mode();
-        let s = mode.surfaces();
+        let reset_fill = mode.surfaces().combo_bg;
         row()
             .debug_selector(|| "settings-footer".into())
             .rounded_bl(px(DIALOG_RADIUS - 1.))
@@ -1108,19 +1114,15 @@ impl Workbench {
             .border_color(rgb(ui.border_strong))
             .px(px(16.))
             .child(
-                self.outlined_action(
-                    "reset-settings",
-                    None,
-                    self.t(K::RestorePage),
+                Self::bind_action(
+                    UiButton::new("reset-settings", mode, reset_fill, self.t(K::RestorePage))
+                        .variant(ButtonVariant::Outlined)
+                        .build()
+                        .bg(rgb(reset_fill)),
                     cx,
                     move |s, w, cx| s.reset_page(page, w, cx),
                 )
                 .debug_selector(|| "reset-settings".into())
-                .tab_index(0)
-                .h(px(26.))
-                .rounded(px(BUTTON_RADIUS))
-                .bg(rgb(s.combo_bg))
-                .text_color(rgb(ui.text_primary))
                 .px(px(12.)),
             )
             .child(spacer())
@@ -1243,10 +1245,15 @@ impl Workbench {
             )
             .when(filtered, |d| {
                 d.child(
-                    div()
-                        .debug_selector(|| "settings-count".into())
-                        .flex_shrink_0()
-                        .child(format!("{} {count}", self.t(K::SettingsMatches))),
+                    UiBadge::new(
+                        self.theme.mode(),
+                        ui.bg_editor,
+                        BadgeTone::Neutral,
+                        format!("{} {count}", self.t(K::SettingsMatches)),
+                    )
+                    .tnum()
+                    .build()
+                    .debug_selector(|| "settings-count".into()),
                 )
             })
             .child(spacer())
@@ -1474,6 +1481,7 @@ impl Workbench {
                 .debug_selector(|| "bib-tag-presets-editor".into()),
             Field::BibTagPresets => {
                 let mode = self.theme.mode();
+                let host = mode.surfaces().input_bg;
                 let label = if c.bib_tag_presets.is_empty() {
                     self.t(K::BibNoTagPresets)
                 } else {
@@ -1481,16 +1489,13 @@ impl Workbench {
                 };
                 let tip = label.clone();
                 div().child(
-                    row()
-                        .id("bib-tag-presets")
+                    UiButton::new("bib-tag-presets", mode, host, self.t(K::BibTagPresets))
+                        .variant(ButtonVariant::Outlined)
+                        .frame()
                         .debug_selector(|| "bib-tag-presets".into())
-                        .role(Role::Button)
-                        .aria_label(self.t(K::BibTagPresets))
-                        .tab_index(0)
+                        .justify_start()
                         .cursor_text()
-                        .map(|d| controls::property_frame(d, mode, mode.surfaces().input_bg))
-                        .map(|d| control_hover(d, mode))
-                        .focus_visible(move |d| focus_ring(d, mode))
+                        .bg(rgb(host))
                         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                         .on_click(
                             cx.listener(|s, _, w, cx| {

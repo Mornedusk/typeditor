@@ -1,5 +1,9 @@
 use super::*;
 use typeditor_theme::tokens::FocusInputFrame;
+use typeditor_theme::ui::{
+    BadgeTone, BannerStyle, BannerTone, ControlSize, TextSize, UiBadge, UiBanner, UiButton,
+    UiToggle,
+};
 
 const FIELD_HEIGHT: f32 = 26.;
 const PROPERTY_WIDTH: f32 = 148.;
@@ -111,6 +115,11 @@ impl Workbench {
         };
         let ui = self.ui();
         let mode = self.theme.mode();
+        let host = if self.new_project_in_workspace() {
+            self.theme.dialog_bg()
+        } else {
+            ui.bg_editor
+        };
         let creating = wizard.creating;
         let name = self.t(K::ProjectName);
         let location = self.t(K::ProjectLocation);
@@ -143,18 +152,16 @@ impl Workbench {
                 (!browse_disabled).then_some(Self::browse_project_location),
             )
             .debug_selector(|| "project-browse".into())
-            .when(!browse_disabled, |d| d.tab_index(0))
             .h(px(FIELD_HEIGHT))
             .px_2()
             .child(browse_label);
         let refresh_label = self.t(K::Refresh);
         let refresh = if creating || wizard.loading {
-            row()
-                .id("project-refresh-disabled")
-                .role(Role::Button)
-                .aria_description(self.t(K::Disabled))
-                .icon_hint(refresh_label)
-                .child(chrome::icon("rebuild", 14., ui.text_muted))
+            UiButton::new("project-refresh-disabled", mode, host, refresh_label)
+                .size(ControlSize::Sm)
+                .icon_only("rebuild")
+                .disabled(self.t(K::Disabled))
+                .build()
         } else {
             self.icon_button(
                 "project-refresh",
@@ -174,25 +181,28 @@ impl Workbench {
         };
         let empty = wizard.selected.is_none();
         let empty_label = self.t(K::EmptyProject);
-        let empty_row = row()
-            .id("project-empty-template")
+        let empty_toggle = UiToggle::new(
+            "project-empty-template",
+            mode,
+            host,
+            empty_label.clone(),
+            empty,
+        )
+        .text_size(TextSize::Sm);
+        let empty_toggle = if creating {
+            empty_toggle.disabled(self.t(K::Disabled))
+        } else {
+            empty_toggle
+        };
+        let empty_row = empty_toggle
+            .frame()
             .debug_selector(|| "project-empty-template".into())
-            .role(Role::Button)
-            .aria_label(empty_label.clone())
-            .aria_toggled(empty.into())
             .h(px(FIELD_HEIGHT))
             .flex_shrink_0()
             .gap_2()
             .px_2()
-            .rounded(px(ROW_RADIUS))
-            .map(|d| keyboard_focus(d, mode))
-            .when(empty, |d| d.bg(rgb(self.theme.selected_bg())))
             .when(!creating, |d| {
-                let hover = self.theme.toolbar_hover_bg();
-                d.tab_index(0)
-                    .cursor_pointer()
-                    .when(!empty, |d| d.hover(move |d| d.bg(rgb(hover))))
-                    .on_click(cx.listener(|s, _, _, cx| s.select_template(None, cx)))
+                d.on_click(cx.listener(|s, _, _, cx| s.select_template(None, cx)))
             })
             .child(chrome::icon("document", 14., ui.text_secondary))
             .child(div().flex_1().truncate().child(empty_label))
@@ -246,20 +256,18 @@ impl Workbench {
             ))
             .when_some(error, |d, error| {
                 d.child(
-                    div()
+                    UiBanner::new(mode, host, BannerTone::Error, BannerStyle::InlineStrip)
+                        .build(div().truncate().child(error.clone()))
                         .id("project-validation")
                         .role(Role::Alert)
                         .aria_label(error.clone())
                         .debug_selector(|| "project-validation".into())
-                        .flex_shrink_0()
-                        .h(px(16.))
-                        .overflow_hidden()
-                        .text_color(rgb(ui.diagnostic_error))
+                        .h(px(20.))
+                        .py_0()
                         .tooltip({
                             let message = SharedString::from(error.clone());
                             move |w, cx| Tooltip::new(message.clone()).build(w, cx)
-                        })
-                        .child(div().truncate().child(error)),
+                        }),
                 )
             })
             .child(empty_row)
@@ -339,9 +347,9 @@ impl Workbench {
                         can_create.then_some(Self::create_project),
                     )
                     .debug_selector(|| "project-create".into())
-                    .when(can_create, |d| d.tab_index(0))
                     .h(px(FIELD_HEIGHT))
                     .px(px(12.))
+                    .when(!can_create, |d| d.bg(rgb(ui.bg_canvas)))
                     .child(create_label),
                 ),
             )
@@ -488,14 +496,14 @@ impl Workbench {
                         )
                         .when_some(category, |d, category| {
                             d.child(
-                                div()
-                                    .max_w(px(92.))
-                                    .truncate()
-                                    .px_1()
-                                    .rounded(px(BUTTON_RADIUS))
-                                    .bg(rgb(ui.bg_elevated))
-                                    .text_color(rgb(ui.text_secondary))
-                                    .child(category.clone()),
+                                UiBadge::new(
+                                    self.theme.mode(),
+                                    ui.bg_canvas,
+                                    BadgeTone::Neutral,
+                                    category.clone(),
+                                )
+                                .build()
+                                .max_w(px(92.)),
                             )
                         })
                         .child(div().w(px(14.)).flex_shrink_0().when(selected, |d| {

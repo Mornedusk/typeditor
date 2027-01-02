@@ -148,20 +148,7 @@ pub fn toggle_frame(
 
 #[cfg(feature = "gpui")]
 pub fn popup_frame(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
-    use ::gpui::{BoxShadow, Styled, black, div, px, rgb};
-    let colors = mode.surfaces();
-    let alpha = match mode {
-        crate::contracts::ThemeMode::Dark => 0.45,
-        crate::contracts::ThemeMode::Light => 0.14,
-    };
-    div()
-        .rounded(px(crate::contracts::POPOVER_RADIUS))
-        .bg(rgb(colors.popup_bg))
-        .border_1()
-        .border_color(rgb(super::palette(mode).border_strong))
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(8.), black().opacity(alpha)).blur_radius(px(24.)),
-        ])
+    crate::ui::UiPopoverFrame::new(mode, crate::ui::Elevation::Menu).build()
 }
 
 /// Style the actual frame. Input's inherent h() only configures multiline editors.

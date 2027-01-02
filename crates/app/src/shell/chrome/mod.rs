@@ -2,6 +2,7 @@ use super::*;
 use typeditor_editor::view::{AssetDropSource, EditorAssetDrop, is_supported_image_path};
 use typeditor_sidebar::panels::DraggedWorkspacePath;
 use typeditor_theme::tokens::{ISLAND_GAP, RAIL_BUTTON_SIZE, RAIL_ICON_SIZE};
+use typeditor_theme::ui::{ControlSize, ToggleVariant, UiToggle};
 
 use typeditor_theme::contracts::PANE_PADDING_X;
 
@@ -419,18 +420,17 @@ impl Workbench {
                     (BibView::Source, K::BibSource, "bib-source"),
                 ]
                 .map(|(mode, label, id)| {
-                    self.action(
+                    let button = UiToggle::new(
                         id,
+                        self.theme.mode(),
+                        self.ui().bg_window,
                         self.t(label),
                         tab.bib_view == mode,
-                        cx,
-                        move |s, w, cx| s.set_bib_view(mode, w, cx),
                     )
-                    .debug_selector(move || id.into())
-                    .role(Role::Tab)
-                    .aria_selected(tab.bib_view == mode)
-                    .tab_index(0)
-                    .h(px(26.))
+                    .variant(ToggleVariant::Segmented)
+                    .build()
+                    .debug_selector(move || id.into());
+                    Self::bind_action(button, cx, move |s, w, cx| s.set_bib_view(mode, w, cx))
                 }),
             )
     }
@@ -679,29 +679,39 @@ impl Workbench {
         }
     }
     fn narrow_pane(&self, cx: &mut Cx) -> Div {
+        let mode = self.theme.mode();
+        let host = self.ui().bg_window;
+        let editor = UiToggle::new(
+            "narrow-editor",
+            mode,
+            host,
+            self.t(K::Editor),
+            !self.layout.temporary,
+        )
+        .size(ControlSize::Lg)
+        .variant(ToggleVariant::Segmented)
+        .build();
+        let preview = UiToggle::new(
+            "narrow-preview",
+            mode,
+            host,
+            self.t(K::Preview),
+            self.layout.temporary,
+        )
+        .size(ControlSize::Lg)
+        .variant(ToggleVariant::Segmented)
+        .build();
         col()
             .size_full()
             .child(
                 row().h(px(SWITCHER_HEIGHT)).justify_center().child(
                     self.track()
-                        .child(self.action(
-                            "narrow-editor",
-                            self.t(K::Editor),
-                            !self.layout.temporary,
-                            cx,
-                            |s, w, cx| {
-                                s.layout.temporary = false;
-                                s.focus_editor(w, cx);
-                                cx.notify()
-                            },
-                        ))
-                        .child(self.action(
-                            "narrow-preview",
-                            self.t(K::Preview),
-                            self.layout.temporary,
-                            cx,
-                            Self::show_preview,
-                        )),
+                        .child(Self::bind_action(editor, cx, |s, w, cx| {
+                            s.layout.temporary = false;
+                            s.focus_editor(w, cx);
+                            cx.notify()
+                        }))
+                        .child(Self::bind_action(preview, cx, Self::show_preview)),
                 ),
             )
             .child(col().flex_1().child(if self.layout.temporary {

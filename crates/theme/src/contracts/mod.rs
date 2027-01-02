@@ -87,7 +87,7 @@ pub struct SurfaceTokens {
     pub primary: Rgb,
     pub primary_hover: Rgb,
     pub primary_pressed: Rgb,
-    /// Dark controls need a contrasting outline. Light controls stand alone.
+    /// Optional inset outline for primary actions.
     pub primary_border: Option<Rgb>,
     pub popup_bg: Rgb,
     pub selection_bg: Rgb,
@@ -179,17 +179,17 @@ impl ThemeMode {
                 sand: 0xCFB58A,
                 control_border: 0x4E5157,
                 control_border_hover: 0x62666F,
-                checkbox_border: 0x686D78,
+                checkbox_border: 0x6F747F,
                 focus: FOCUS_COBALT,
                 focus_halo_rgba: (FOCUS_COBALT << 8) | 0x52,
                 input_bg: 0x1E1F22,
                 combo_bg: 0x2B2D30,
                 tree_selected_bg: 0x2E436E,
                 active_wash: 0x637B9A,
-                primary: 0x3062C6,
-                primary_hover: 0x2856AD,
-                primary_pressed: 0x224A97,
-                primary_border: Some(0xA2C3FF),
+                primary: 0x356CDA,
+                primary_hover: 0x3C72DF,
+                primary_pressed: 0x336AD8,
+                primary_border: None,
                 popup_bg: 0x292B32,
                 selection_bg: 0x2A4371,
                 selection_fg: 0xDFE1E5,
@@ -399,7 +399,7 @@ mod tests {
         );
         assert_eq!(
             (DARK.checkbox_border, LIGHT.checkbox_border),
-            (0x686D78, 0x7C8390)
+            (0x6F747F, 0x7C8390)
         );
         assert_eq!((DARK.focus, LIGHT.focus), (0x3574F0, 0x3574F0));
         assert_eq!(

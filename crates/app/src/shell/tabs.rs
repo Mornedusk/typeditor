@@ -341,6 +341,7 @@ impl Workbench {
                 self.action(("close-tab", i), "", false, cx, move |s, w, cx| {
                     s.close_selected(id, w, cx)
                 })
+                .tab_stop(false)
                 .relative()
                 .size(px(TAB_SLOT))
                 .rounded(px(ROW_RADIUS))

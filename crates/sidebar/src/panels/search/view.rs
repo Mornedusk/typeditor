@@ -1,5 +1,5 @@
 use super::{
-    Glyph, Replacement, Request, button, field,
+    Glyph, Replacement, Request, field,
     model::{Item, Results},
     strip,
 };
@@ -15,6 +15,10 @@ use typeditor_theme::{
         I18nBundle, PANE_PADDING_X, ROW_RADIUS, TextKey as K, ThemeMode, ThemeProvider, Translator,
     },
     tokens::{METRICS, PANE_TITLE_X, Theme},
+    ui::{
+        BadgeTone, BannerStyle, BannerTone, ButtonVariant, ControlSize, TextSize, UiBadge,
+        UiBanner, UiButton, UiDisclosure, UiToggle,
+    },
 };
 
 type Cx<'a> = Context<'a, SearchPanel>;
@@ -286,9 +290,34 @@ impl SearchPanel {
         cx.notify();
     }
 
-    fn tool(&self, id: &'static str, icon: Glyph, hint: String, active: bool) -> Stateful<Div> {
-        button(id, icon, hint, active, self.mode)
+    fn action(&self, id: &'static str, icon: &'static str, key: K) -> UiButton {
+        UiButton::new(
+            id,
+            self.mode,
+            Theme::new(self.mode).ui().bg_sidebar,
+            self.text(key),
+        )
+        .size(ControlSize::Sm)
+        .icon_only(icon)
     }
+
+    fn input_toggle(&self, id: &'static str, icon: Glyph, key: K, active: bool) -> Stateful<Div> {
+        let ui = *Theme::new(self.mode).ui();
+        let hint = self.text(key);
+        let toggle =
+            UiToggle::new(id, self.mode, ui.bg_sidebar, hint.clone(), active).size(ControlSize::Sm);
+        let toggle = if let Some(name) = icon.name() {
+            toggle.icon_only(name).build()
+        } else {
+            toggle
+                .frame()
+                .px_0()
+                .child(icon.render(ui.text_secondary))
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+        };
+        search_control(toggle.size(px(22.)), id)
+    }
+
     fn header(&self, cx: &Cx) -> Div {
         let ui = *Theme::new(self.mode).ui();
         let tree = self.results.tree;
@@ -311,23 +340,18 @@ impl SearchPanel {
                     .child(self.text(K::SidebarSearch)),
             )
             .child(
-                self.tool(
+                search_control(
+                    self.action("search-refresh", "retry", K::Refresh).build(),
                     "search-refresh",
-                    Glyph::Refresh,
-                    self.text(K::Refresh),
-                    false,
                 )
-                .size(px(24.))
                 .on_click(cx.listener(|s, _, _, cx| s.request(true, cx))),
             )
             .child(
-                self.tool(
+                search_control(
+                    self.action("search-clear", "clear-search", K::ClearSearch)
+                        .build(),
                     "search-clear",
-                    Glyph::Clear,
-                    self.text(K::ClearSearch),
-                    false,
                 )
-                .size(px(24.))
                 .on_click(cx.listener(|s, _, w, cx| {
                     s.query.pattern.clear();
                     s.inputs[0].update(cx, |i, cx| i.set_value("", w, cx));
@@ -336,30 +360,34 @@ impl SearchPanel {
                 })),
             )
             .child(
-                self.tool(
+                search_control(
+                    self.action(
+                        "search-layout",
+                        if tree { "list" } else { "tree" },
+                        K::ToggleTreeList,
+                    )
+                    .build(),
                     "search-layout",
-                    if tree { Glyph::List } else { Glyph::Tree },
-                    self.text(K::ToggleTreeList),
-                    false,
                 )
-                .size(px(24.))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.results.toggle_layout();
                     cx.notify();
                 })),
             )
             .child(
-                self.tool(
+                search_control(
+                    self.action(
+                        "search-fold",
+                        if expand {
+                            "expand-selected"
+                        } else {
+                            "collapse-all"
+                        },
+                        if expand { K::ExpandAll } else { K::CollapseAll },
+                    )
+                    .build(),
                     "search-fold",
-                    if expand {
-                        Glyph::ExpandAll
-                    } else {
-                        Glyph::CollapseAll
-                    },
-                    self.text(if expand { K::ExpandAll } else { K::CollapseAll }),
-                    false,
                 )
-                .size(px(24.))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.results.toggle_all();
                     cx.notify();
@@ -374,7 +402,7 @@ impl SearchPanel {
             ("search-word", "ab", K::WholeWord, self.query.whole_word),
             ("search-regex", ".*", K::UseRegex, self.query.use_regex),
         ] {
-            query = query.child(self.tool(id, Glyph::Text(mark), self.text(k), on).on_click(
+            query = query.child(self.input_toggle(id, Glyph::Text(mark), k, on).on_click(
                 cx.listener(move |s, _, _, cx| {
                     let flag = match k {
                         K::MatchCase => &mut s.query.case_sensitive,
@@ -390,14 +418,26 @@ impl SearchPanel {
     }
 
     fn replacement_row(&self, cx: &Cx) -> Div {
+        let enabled = !self.running && !self.replacing && self.results.total > 0;
+        let id = "search-replace-all";
+        let replace_all = self.action(id, "replace-all", K::ReplaceAll);
+        let replace_all = if enabled {
+            replace_all
+        } else {
+            replace_all.disabled(self.text(K::Disabled))
+        };
+        let replace_all = search_control(replace_all.build().size(px(22.)), id)
+            .when(enabled, |d| {
+                d.on_click(cx.listener(|s, _, _, cx| s.replace(None, cx)))
+            });
         strip()
             .gap(px(2.))
             .child(
                 field(&self.inputs[1], self.mode, "search-replacement", cx).child(
-                    self.tool(
+                    self.input_toggle(
                         "search-preserve",
                         Glyph::Text("AB"),
-                        self.text(K::PreserveCase),
+                        K::PreserveCase,
                         self.preserve,
                     )
                     .on_click(cx.listener(|s, _, _, cx| {
@@ -407,45 +447,35 @@ impl SearchPanel {
                     })),
                 ),
             )
-            .child(
-                self.tool(
-                    "search-replace-all",
-                    Glyph::ReplaceAll,
-                    self.text(K::ReplaceAll),
-                    false,
-                )
-                .when(
-                    self.running || self.replacing || self.results.total == 0,
-                    |d| d.cursor_default(),
-                )
-                .on_click(cx.listener(|s, _, _, cx| s.replace(None, cx))),
-            )
+            .child(replace_all)
     }
 
     fn search_fields(&self, cx: &Cx) -> Div {
         let query = self.query_row(cx);
-        let expand = self
-            .tool(
+        let host = Theme::new(self.mode).ui().bg_sidebar;
+        let expand = search_control(
+            UiDisclosure::new(
                 "search-expand",
-                if self.expanded {
-                    Glyph::ChevronDown
-                } else {
-                    Glyph::ChevronRight
-                },
+                self.mode,
+                host,
                 self.text(K::ReplaceInFiles),
-                false,
+                self.expanded,
             )
+            .size(ControlSize::Sm)
+            .build()
+            .w(px(22.))
             .h_auto()
-            .self_stretch()
-            .aria_expanded(self.expanded)
-            .on_click(cx.listener(|s, _, w, cx| {
-                s.expanded = !s.expanded;
-                s.confirm = false;
-                if !s.expanded && s.inputs[1].focus_handle(cx).is_focused(w) {
-                    s.focus_query(None, w, cx);
-                }
-                cx.notify();
-            }));
+            .self_stretch(),
+            "search-expand",
+        )
+        .on_click(cx.listener(|s, _, w, cx| {
+            s.expanded = !s.expanded;
+            s.confirm = false;
+            if !s.expanded && s.inputs[1].focus_handle(cx).is_focused(w) {
+                s.focus_query(None, w, cx);
+            }
+            cx.notify();
+        }));
         let fields = div()
             .flex()
             .flex_col()
@@ -459,24 +489,34 @@ impl SearchPanel {
 
     fn status_row(&self, cx: &Cx) -> Div {
         let ui = *Theme::new(self.mode).ui();
-        let details = self
-            .tool(
+        let hint = self.text(K::SearchDetails);
+        let details = search_control(
+            UiDisclosure::new(
                 "search-details",
-                Glyph::Details,
-                self.text(K::SearchDetails),
+                self.mode,
+                ui.bg_sidebar,
+                hint.clone(),
                 self.details,
             )
-            .on_click(cx.listener(|s, _, w, cx| {
-                s.details = !s.details;
-                if !s.details
-                    && s.inputs[2..]
-                        .iter()
-                        .any(|i| i.focus_handle(cx).is_focused(w))
-                {
-                    s.focus_query(None, w, cx);
-                }
-                cx.notify();
-            }));
+            .size(ControlSize::Sm)
+            .frame()
+            .size(px(22.))
+            .px_0()
+            .child(Glyph::Details.render(ui.text_secondary))
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+            "search-details",
+        )
+        .on_click(cx.listener(|s, _, w, cx| {
+            s.details = !s.details;
+            if !s.details
+                && s.inputs[2..]
+                    .iter()
+                    .any(|i| i.focus_handle(cx).is_focused(w))
+            {
+                s.focus_query(None, w, cx);
+            }
+            cx.notify();
+        }));
         let n = self.results.total;
         let m = self.results.files.len();
         let summary = if self.running || self.replacing {
@@ -501,11 +541,14 @@ impl SearchPanel {
             )
             .when(self.results.truncated, |d| {
                 d.child(
-                    div()
-                        .rounded(px(ROW_RADIUS))
-                        .px(px(4.))
-                        .bg(rgb(ui.bg_elevated))
-                        .child(self.text(K::SearchLimited)),
+                    UiBadge::new(
+                        self.mode,
+                        ui.bg_sidebar,
+                        BadgeTone::Neutral,
+                        self.text(K::SearchLimited),
+                    )
+                    .build()
+                    .h(px(18.)),
                 )
             })
             .child(details)
@@ -524,10 +567,10 @@ impl SearchPanel {
             .child(
                 strip().child(
                     field(&self.inputs[2], self.mode, "search-include", cx).child(
-                        self.tool(
+                        self.input_toggle(
                             "search-open",
                             Glyph::OpenEditors,
-                            self.text(K::OnlyOpenEditors),
+                            K::OnlyOpenEditors,
                             self.query.only_open_files,
                         )
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -541,10 +584,10 @@ impl SearchPanel {
             .child(
                 strip().child(
                     field(&self.inputs[3], self.mode, "search-exclude", cx).child(
-                        self.tool(
+                        self.input_toggle(
                             "search-ignore",
                             Glyph::Ignore,
-                            self.text(K::UseIgnoreFiles),
+                            K::UseIgnoreFiles,
                             self.query.use_ignore_files,
                         )
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -568,12 +611,23 @@ impl SearchPanel {
                 m,
             )))
             .child(
-                self.tool("search-confirm", Glyph::Check, self.text(K::Confirm), true)
-                    .on_click(cx.listener(|s, _, _, cx| s.replace(None, cx))),
+                search_control(
+                    self.action("search-confirm", "check", K::Confirm)
+                        .variant(ButtonVariant::Primary)
+                        .build()
+                        .size(px(22.)),
+                    "search-confirm",
+                )
+                .on_click(cx.listener(|s, _, _, cx| s.replace(None, cx))),
             )
             .child(
-                self.tool("search-cancel", Glyph::Close, self.text(K::Cancel), false)
-                    .on_click(cx.listener(|s, _, _, cx| s.escape(cx))),
+                search_control(
+                    self.action("search-cancel", "close", K::Cancel)
+                        .build()
+                        .size(px(22.)),
+                    "search-cancel",
+                )
+                .on_click(cx.listener(|s, _, _, cx| s.escape(cx))),
             )
     }
 
@@ -590,21 +644,31 @@ impl SearchPanel {
             .when(self.details, |d| self.with_filters(d, cx))
             .when(self.confirm, |d| d.child(self.confirmation_row(cx)));
         let summary = self.replace_result.as_ref().map(|result| match result {
-            Ok((count, files)) => self.match_summary(K::SearchReplaced, *count, *files),
-            Err(error) => error.clone(),
+            Ok((count, files)) => (
+                self.match_summary(K::SearchReplaced, *count, *files),
+                BannerTone::Success,
+            ),
+            Err(error) => (error.clone(), BannerTone::Error),
         });
-        for (message, color) in [
+        for (message, id_color) in [
             (summary, ui.text_secondary),
-            (self.error.clone(), ui.diagnostic_error),
+            (
+                self.error.clone().map(|error| (error, BannerTone::Error)),
+                ui.diagnostic_error,
+            ),
         ] {
-            if let Some(message) = message {
+            if let Some((message, tone)) = message {
                 controls = controls.child(
-                    div()
-                        .id(("search-message", color as usize))
+                    UiBanner::new(self.mode, ui.bg_sidebar, tone, BannerStyle::InlineStrip)
+                        .build(
+                            div()
+                                .truncate()
+                                .child(message.lines().last().unwrap_or_default().to_owned()),
+                        )
+                        .id(("search-message", id_color as usize))
+                        .min_h(px(18.))
+                        .py_0()
                         .text_size(px(12.))
-                        .truncate()
-                        .text_color(rgb(color))
-                        .child(message.lines().last().unwrap_or_default().to_owned())
                         .tooltip(move |w, cx| Tooltip::new(message.clone()).build(w, cx)),
                 );
             }
@@ -639,15 +703,27 @@ impl SearchPanel {
                     .when(!selected, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
                     .on_click(cx.listener(move |s, _, w, cx| s.choose(index, w, cx)));
                 if !hit {
-                    let closed = self.results.closed.contains(path);
-                    let arrow = if closed {
-                        Glyph::ChevronRight
+                    let host = if selected {
+                        palette.active_bg(ui.bg_sidebar)
                     } else {
-                        Glyph::ChevronDown
+                        ui.bg_sidebar
                     };
-                    line = line
-                        .aria_expanded(!closed)
-                        .child(arrow.render(ui.text_secondary));
+                    line = line.child(
+                        UiDisclosure::new(
+                            "workspace-result-disclosure",
+                            self.mode,
+                            host,
+                            path.to_owned(),
+                            !self.results.closed.contains(path),
+                        )
+                        .size(ControlSize::Sm)
+                        .build()
+                        .size(px(14.))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.choose(index, w, cx);
+                        })),
+                    );
                 }
                 let muted = || div().text_color(rgb(ui.text_secondary)).text_size(px(11.5));
                 let hint = match &row.item {
@@ -676,12 +752,16 @@ impl SearchPanel {
                             })
                             .child(div().flex_1())
                             .child(
-                                muted()
-                                    .flex_shrink_0()
-                                    .px(px(4.))
-                                    .rounded(px(ROW_RADIUS))
-                                    .bg(rgb(ui.bg_editor))
-                                    .child(file.matches.len().to_string()),
+                                UiBadge::new(
+                                    self.mode,
+                                    ui.bg_sidebar,
+                                    BadgeTone::Neutral,
+                                    file.matches.len().to_string(),
+                                )
+                                .text_size(TextSize::Xs)
+                                .tnum()
+                                .build()
+                                .h(px(18.)),
                             );
                         path.to_owned()
                     }
@@ -710,53 +790,59 @@ impl SearchPanel {
                     }
                 };
                 if !matches!(row.item, Item::Folder(..)) {
-                    let actions = strip()
-                        .when(!selected, |d| {
-                            d.invisible()
-                                .group_hover("workspace-result", |d| d.visible())
+                    let reveal = |button: Stateful<Div>| {
+                        button.when(!selected, |d| {
+                            d.opacity(0.)
+                                .focus(|d| d.opacity(1.))
+                                .group_hover("workspace-result", |d| d.opacity(1.))
                         })
+                    };
+                    let actions = strip()
                         .when(self.expanded && !self.running && !self.replacing, |d| {
-                            d.child(
-                                self.tool(
+                            d.child(reveal(
+                                self.action(
                                     "search-replace-row",
+                                    if hit { "replace" } else { "replace-all" },
                                     if hit {
-                                        Glyph::Replace
-                                    } else {
-                                        Glyph::ReplaceAll
-                                    },
-                                    self.text(if hit {
                                         K::ReplaceMatch
                                     } else {
                                         K::ReplaceInFile
-                                    }),
-                                    false,
+                                    },
                                 )
+                                .build()
+                                .size(px(22.))
                                 .debug_selector(move || format!("search-replace-{index}"))
+                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                                 .on_click(cx.listener(
                                     move |s, _, _, cx| {
                                         cx.stop_propagation();
                                         s.replace(Some(index), cx);
                                     },
                                 )),
-                            )
+                            ))
                         })
-                        .child(
-                            self.tool(
+                        .child(reveal(
+                            self.action(
                                 "search-dismiss",
-                                Glyph::Close,
-                                self.text(if hit { K::DismissMatch } else { K::DismissFile }),
-                                false,
+                                "close",
+                                if hit { K::DismissMatch } else { K::DismissFile },
                             )
+                            .build()
+                            .size(px(22.))
                             .debug_selector(move || format!("search-dismiss-{index}"))
+                            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                             .on_click(cx.listener(
-                                move |s, _, _, cx| {
+                                move |s, e: &ClickEvent, w, cx| {
                                     cx.stop_propagation();
                                     s.confirm = false;
                                     s.results.dismiss(index);
+                                    if e.is_keyboard() {
+                                        w.focus(&s.focus, cx);
+                                    }
                                     cx.notify();
                                 },
                             )),
-                        );
+                        ));
                     line = line.child(actions);
                 }
                 Some(
@@ -766,6 +852,12 @@ impl SearchPanel {
             })
             .collect()
     }
+}
+
+fn search_control(control: Stateful<Div>, id: &'static str) -> Stateful<Div> {
+    control
+        .debug_selector(move || id.into())
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
 }
 
 impl Render for SearchPanel {

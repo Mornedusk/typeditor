@@ -1,6 +1,7 @@
 //! Read-only attachments never join the editor revision, save or compile paths.
 use super::*;
 use std::{io, process::Command};
+use typeditor_theme::ui::{ControlSize, ToggleVariant, UiButton, UiToggle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -410,7 +411,22 @@ impl Workbench {
                         (i, zoom),
                         (3, Zoom::Fit) | (4, Zoom::Pixels) | (1, Zoom::Logical(_))
                     );
-                    self.action(("image-zoom", i), text, active, cx, move |s, w, cx| {
+                    let control_id = ("image-zoom", i);
+                    let mode = self.theme.mode();
+                    let button = if i == 0 || i == 2 {
+                        UiButton::new(control_id, mode, ui.bg_editor, hint)
+                            .size(ControlSize::Lg)
+                            .icon_only(if i == 0 { "zoom-out" } else { "zoom-in" })
+                            .build()
+                    } else {
+                        UiToggle::new(control_id, mode, ui.bg_editor, text, active)
+                            .size(ControlSize::Lg)
+                            .variant(ToggleVariant::Segmented)
+                            .build()
+                            .aria_label(hint.clone())
+                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                    };
+                    Self::bind_action(button, cx, move |s, w, cx| {
                         let Some(tab) = s.session.media.iter_mut().find(|t| t.id == id) else {
                             return;
                         };
@@ -441,15 +457,6 @@ impl Workbench {
                         ));
                         cx.notify();
                     })
-                    .aria_label(hint.clone())
-                    .when(i == 0 || i == 2, |a| {
-                        a.child(chrome::icon(
-                            if i == 0 { "zoom-out" } else { "zoom-in" },
-                            16.,
-                            ui.text_primary,
-                        ))
-                    })
-                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                 }),
             );
         let picture = img(image.clone())

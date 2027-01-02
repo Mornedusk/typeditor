@@ -32,7 +32,7 @@ pub mod scrollbar;
 #[cfg(feature = "gpui")]
 pub use scrollbar::{ScrollbarThumb, paint_vertical_scrollbar};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub use chrome::*;
 
 use crate::contracts::{

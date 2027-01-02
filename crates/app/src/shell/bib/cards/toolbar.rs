@@ -1,4 +1,5 @@
 use super::*;
+use card::Badge;
 use gpui_component::{
     FocusableExt, Selectable,
     button::{Button, ButtonVariants},
@@ -52,13 +53,17 @@ impl BibManagerView {
                 .debug_selector(|| "bib-search".into())
                 .flex_1()
                 .min_w_0()
-                .h(px(CONTROL))
+                .h(px(TOOLBAR_CONTROL))
                 .rounded(px(BUTTON_RADIUS))
                 .bg(rgb(mode.surfaces().input_bg))
                 .child(
                     Input::new(&self.list.search)
                         .appearance(false)
                         .h_full()
+                        .px(px(7.))
+                        .py_0()
+                        .text_size(px(METRICS.ui_font_size))
+                        .line_height(px(METADATA_LINE))
                         .aria_label(label),
                 ),
         };
@@ -98,14 +103,23 @@ impl BibManagerView {
         let filter_active =
             self.list.filter.status != Status::All || self.list.filter.kind.is_some();
         let filter = self
-            .card_button("bib-filter", "filter", self.t(K::BibFilter))
+            .card_button(
+                "bib-filter",
+                "filter",
+                self.t(K::BibFilter),
+                Control::Toolbar,
+            )
             .selected(filter_active);
         let sort_label = format!(
             "{} · {}",
             self.t(K::BibSort),
             self.t(self.list.sort.label())
         );
-        let sort = self.card_menu(self.card_button("bib-sort", "list", sort_label), sort, cx);
+        let sort = self.card_menu(
+            self.card_button("bib-sort", "list", sort_label, Control::Toolbar),
+            sort,
+            cx,
+        );
 
         let bar = div()
             .flex()
@@ -116,16 +130,26 @@ impl BibManagerView {
             .child(self.card_menu(filter, filters, cx))
             .child(sort)
             .child(self.card_display(cx))
-            .child(
-                self.card_action("bib-add", "plus", K::BibAdd, cx, |s, w, cx| {
+            .child(self.card_action(
+                "bib-add",
+                "plus",
+                K::BibAdd,
+                Control::Toolbar,
+                cx,
+                |s, w, cx| {
                     s.begin_form(None, w, cx);
-                }),
-            )
-            .child(
-                self.card_action("bib-export", "export", K::BibExportSlim, cx, |s, _, cx| {
+                },
+            ))
+            .child(self.card_action(
+                "bib-export",
+                "export",
+                K::BibExportSlim,
+                Control::Toolbar,
+                cx,
+                |s, _, cx| {
                     s.export_slim(cx);
-                }),
-            );
+                },
+            ));
 
         let mut toolbar = div()
             .flex()
@@ -143,15 +167,20 @@ impl BibManagerView {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(self.card_badge(active_tag))
+                    .child(self.card_badge(active_tag, Badge::Neutral).flex_shrink_1())
                     .child(
-                        self.card_button("bib-clear-tag", "close", self.t(K::BibAll))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.stamp() == stamp && s.is_current(cx) {
-                                    s.list.filter.tag = None;
-                                    s.reset_card_projection(cx);
-                                }
-                            })),
+                        self.card_button(
+                            "bib-clear-tag",
+                            "close",
+                            self.t(K::BibAll),
+                            Control::Toolbar,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.stamp() == stamp && s.is_current(cx) {
+                                s.list.filter.tag = None;
+                                s.reset_card_projection(cx);
+                            }
+                        })),
                     ),
             );
         }
@@ -163,19 +192,30 @@ impl BibManagerView {
         id: &'static str,
         glyph: &'static str,
         label: String,
+        control: Control,
     ) -> Button {
+        let (size, icon_size) = match control {
+            Control::Card | Control::Delete => (CARD_CONTROL, 15.),
+            Control::Toolbar => (TOOLBAR_CONTROL, 16.),
+        };
+        let ui = self.theme.ui();
+        let ink = match control {
+            Control::Delete => ui.diagnostic_error,
+            _ => ui.text_secondary,
+        };
         Button::new(id)
             .debug_selector(move || id.into())
             .ghost()
             .compact()
-            .size(px(CONTROL))
+            .size(px(size))
+            .px_0()
             .rounded(px(BUTTON_RADIUS))
             .flex_shrink_0()
             .focus_ring(false)
             .map(|button| keyboard_focus(button, self.theme.mode()))
             .accessibility_label(label.clone())
             .tooltip(label)
-            .child(icon_svg(glyph, 14., self.theme.ui().text_secondary))
+            .child(icon_svg(glyph, icon_size, ink))
     }
 
     fn card_menu(&self, trigger: Button, rows: Vec<MenuRow>, cx: &Context<Self>) -> AnyElement {
@@ -223,7 +263,12 @@ impl BibManagerView {
         let labels = DISPLAY_FIELDS.map(|(name, field)| (self.t(name), field));
         let mode = self.theme.mode();
         Popover::new("bib-display-popover")
-            .trigger(self.card_button("bib-display", "settings", self.t(K::BibDisplay)))
+            .trigger(self.card_button(
+                "bib-display",
+                "settings",
+                self.t(K::BibDisplay),
+                Control::Toolbar,
+            ))
             .rounded(px(POPOVER_RADIUS))
             .bg(rgb(self.theme.popup_bg()))
             .p(px(PANE_PADDING_X))
@@ -237,7 +282,7 @@ impl BibManagerView {
                     let field = *field;
                     content = content.child(
                         Checkbox::new(("bib-field", i))
-                            .h(px(CONTROL))
+                            .h(px(CARD_CONTROL))
                             .focus_ring(false)
                             .map(|checkbox| keyboard_focus(checkbox, mode))
                             .label(label.clone())

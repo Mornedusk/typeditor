@@ -870,6 +870,26 @@ catalog! {
     HudGpuUsage => ("GPU 利用率", "GPU Utilization"),
     HudDedicatedMemory => ("显存", "Dedicated GPU Memory"),
     HudOther => ("其他", "Other"),
+
+    // Bib manager diagnostics
+    BibDiagnosticSummary => ("发现 {count} 处 BibTeX 格式问题 · 第 {line} 行第 {column} 列：{reason}", "BibTeX format issues: {count} · Line {line}, column {column}: {reason}"),
+    BibLocateSource => ("定位源码", "Locate in source"),
+    BibOpenSource => ("打开源码", "Open source"),
+    BibParseFailure => ("无法解析任何文献条目，请在源码中修正 BibTeX 格式问题。", "No bibliography entries could be parsed. Open the source to fix the BibTeX format issues."),
+    BibDuplicateBadge => ("重复键", "Duplicate key"),
+    BibUnexpectedText => ("意外的文本", "Unexpected text"),
+    BibExpectedType => ("@ 后缺少指令类型", "Expected a directive type after @"),
+    BibExpectedOpen => ("缺少左花括号或左圆括号", "Expected an opening brace or parenthesis"),
+    BibUnterminatedComment => ("注释块未闭合", "Unterminated comment block"),
+    BibExpectedMacroName => ("缺少字符串宏名称", "Expected a string macro name"),
+    BibExpectedEquals => ("缺少等号", "Expected an equals sign"),
+    BibExpectedClose => ("缺少结束括号", "Expected a closing delimiter"),
+    BibExpectedKey => ("缺少引用键", "Expected a citation key"),
+    BibExpectedCommaOrClose => ("缺少逗号或结束括号", "Expected a comma or closing delimiter"),
+    BibExpectedFieldName => ("缺少字段名", "Expected a field name"),
+    BibExpectedValue => ("缺少字段值", "Expected a field value"),
+    BibUnterminatedBrace => ("字段值的花括号未闭合", "Unterminated braced value"),
+    BibUnterminatedQuote => ("字段值的引号未闭合", "Unterminated quoted value"),
 }
 
 pub trait Translator: Send + Sync {

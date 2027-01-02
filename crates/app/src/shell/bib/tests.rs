@@ -6,6 +6,21 @@ use typst_syntax::Source;
 const SAVED: FileRev = FileRev(7);
 const SOURCE: &str = "% 输入\n@article{first, title = {原稿}, custom = \"literal\" # suffix}\n% separator\n@book{second, title = {Second}}\n";
 
+#[test]
+fn diagnostic_banner_ink_meets_aa_on_the_amber_wash_in_both_modes() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let theme = Theme::new(mode);
+        let ui = theme.ui();
+        let wash =
+            rgb(ui.bg_editor).blend(rgb(ui.diagnostic_warning).opacity(DIAGNOSTIC_WASH_OPACITY));
+        let background = u32::from(wash) >> 8;
+        for ink in [ui.text_primary, ui.text_secondary, ui.diagnostic_warning] {
+            let ratio = crate::shell::tests::contrast(ink, background);
+            assert!(ratio >= 4.5, "{mode:?} #{ink:06x} contrast {ratio:.2}");
+        }
+    }
+}
+
 struct Panes {
     editor: Editor,
     manager: Entity<BibManagerView>,
@@ -53,8 +68,9 @@ fn mounted() -> (
     let mut panes = None;
     let window = app.open_window(size(px(1000.), px(600.)), |w, cx| {
         let editor = cx.new(|cx| EditorView::new(document(&path, SAVED, SOURCE), &theme, w, cx));
-        let manager = cx
-            .new(|cx| BibManagerView::new(editor.clone(), temp.0.clone(), path, &settings, w, cx));
+        let manager = cx.new(|cx| {
+            BibManagerView::new(None, editor.clone(), temp.0.clone(), path, &settings, w, cx)
+        });
         panes = Some((editor.clone(), manager.clone()));
         let body = cx.new(|_| Panes { editor, manager });
         Root::new(body, w, cx)

@@ -10,10 +10,22 @@ mod model;
 mod tests;
 mod toolbar;
 
-const CONTROL: f32 = 26.;
-const CARD_PAD: f32 = 6.;
-const CARD_GAP: f32 = 4.;
-const LINE: f32 = 18.;
+const CARD_CONTROL: f32 = 26.;
+const TOOLBAR_CONTROL: f32 = 28.;
+const CARD_PAD_X: f32 = 12.;
+const CARD_PAD_Y: f32 = 10.;
+const CARD_BORDER: f32 = 1.;
+const CARD_GAP: f32 = 8.;
+const BADGE_INSET_TOP: f32 = 4.;
+const TITLE_LINE: f32 = 21.;
+const METADATA_LINE: f32 = 20.;
+
+#[derive(Clone, Copy)]
+enum Control {
+    Card,
+    Delete,
+    Toolbar,
+}
 
 struct Drag {
     key: DragKey,
@@ -78,7 +90,12 @@ impl Cards {
     }
 
     fn row_height(&self) -> f32 {
-        CONTROL + LINE + LINE * self.metadata_lines as f32 + 2. * (CARD_PAD + 1.) + CARD_GAP
+        let body_lines = 1. + self.metadata_lines as f32;
+        CARD_CONTROL
+            + BADGE_INSET_TOP
+            + body_lines * METADATA_LINE
+            + 2. * (CARD_PAD_Y + CARD_BORDER)
+            + CARD_GAP
     }
 
     fn fit_metadata(&mut self, entries: &[BibEntry]) {
@@ -206,7 +223,7 @@ impl BibManagerView {
             let top = self.list.scroll.0.borrow().base_handle.bounds().top();
             self.list.drag = Some(Drag {
                 key,
-                grab_y: grip_offset + px(CARD_PAD + 1.),
+                grab_y: grip_offset + px(CARD_PAD_Y + CARD_BORDER),
                 pointer_y: w.mouse_position().y - top,
                 target: Some(key.slot),
             });
@@ -344,11 +361,19 @@ impl BibManagerView {
                     .min_h_0()
                     .overflow_hidden()
                     .when(len == 0, |d| {
-                        d.px(px(PANE_PADDING_X))
-                            .py(px(CONTROL))
-                            .text_sm()
-                            .text_color(rgb(self.theme.ui().text_secondary))
-                            .child(self.t(K::BibNoEntries))
+                        if self.is_current(cx)
+                            && self.doc.entries.is_empty()
+                            && !self.doc.diagnostics.is_empty()
+                        {
+                            d.child(self.parse_failure(cx))
+                        } else {
+                            d.debug_selector(|| "bib-no-entries".into())
+                                .px(px(PANE_PADDING_X))
+                                .py(px(TOOLBAR_CONTROL))
+                                .text_size(px(METRICS.ui_font_size))
+                                .text_color(rgb(self.theme.ui().text_secondary))
+                                .child(self.t(K::BibNoEntries))
+                        }
                     })
                     .when(len != 0, |d| d.child(viewport)),
             )

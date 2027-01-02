@@ -28,8 +28,10 @@ impl Tab {
         w: &mut Window,
         cx: &mut Cx,
     ) -> Entity<BibManagerView> {
+        let workbench = cx.weak_entity();
         let manager = cx.new(|cx| {
             BibManagerView::new(
+                Some(workbench),
                 self.view.clone(),
                 root.to_owned(),
                 self.path.clone(),
@@ -53,6 +55,24 @@ impl Tab {
 }
 
 impl Workbench {
+    pub(super) fn show_bib_diagnostic_source(
+        &mut self,
+        manager: EntityId,
+        byte: usize,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(tab) = self.active().filter(|tab| {
+            tab.bib_entries()
+                .is_some_and(|view| view.entity_id() == manager)
+        }) else {
+            return;
+        };
+        let editor = tab.view.clone();
+        self.set_bib_view(BibView::Source, w, cx);
+        editor.update(cx, |view, cx| view.select_range(byte..byte, w, cx));
+    }
+
     pub(in crate::shell) fn bind_bib_history(cx: &mut App) {
         if cx.has_global::<BibHistoryBindings>() {
             return;
@@ -152,9 +172,14 @@ mod tests {
 
     const BIB: &str = "@article{sample, title={Sample}}\n";
 
-    fn open_bib(temp: &Temp, visual: &mut VisualTestContext, shell: &Entity<Workbench>) -> FileId {
+    fn open_bib(
+        temp: &Temp,
+        visual: &mut VisualTestContext,
+        shell: &Entity<Workbench>,
+        source: &str,
+    ) -> FileId {
         let path = temp.0.join("sources.BIB");
-        fs::write(&path, BIB).unwrap();
+        fs::write(&path, source).unwrap();
         let id = visual.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 let p = s.session.project.as_ref().unwrap();
@@ -182,7 +207,7 @@ mod tests {
             assert!(tab.bib.is_none() && tab.bib_focus.is_none());
             tab.id
         });
-        let bib = open_bib(&temp, &mut visual, &shell);
+        let bib = open_bib(&temp, &mut visual, &shell, BIB);
         let (editor, manager) = visual.update(|w, cx| {
             let tab = shell.read(cx).active().unwrap();
             assert_eq!(tab.bib_view, BibView::Entries);
@@ -264,7 +289,7 @@ mod tests {
         .unwrap();
         let (app, mut visual, shell) = welcome_window(settings, size(px(1440.), px(900.)));
         visual.update(|w, cx| shell.update(cx, |s, cx| s.install(project, doc, false, w, cx)));
-        let bib = open_bib(&temp, &mut visual, &shell);
+        let bib = open_bib(&temp, &mut visual, &shell, BIB);
         assert!(visual.debug_bounds("bib-manager-viewport").is_none());
         visual.update(|w, cx| {
             let tab = shell.read(cx).active().unwrap();
@@ -295,7 +320,7 @@ mod tests {
     fn find_from_entries_opens_source_with_input_focus() {
         let _lane = WORKFLOW.lock();
         let (temp, app, mut visual, shell) = project_window("Hello");
-        open_bib(&temp, &mut visual, &shell);
+        open_bib(&temp, &mut visual, &shell, BIB);
         let manager = visual.update(|_, cx| {
             shell
                 .read(cx)
@@ -338,6 +363,163 @@ mod tests {
             assert_eq!(tab.bib_entries().unwrap().entity_id(), manager);
             assert!(tab.bib_focus.as_ref().unwrap().is_focused(w));
         });
+        app.quit();
+    }
+
+    #[test]
+    fn diagnostics_localize_and_both_source_buttons_focus_the_byte_offset() {
+        let _lane = WORKFLOW.lock();
+        let (temp, app, mut visual, shell) = project_window("Hello");
+        let source = "% 文献\r\n@book{书}\r\n@comment{译📚} @misc{书}\r\n@article";
+        open_bib(&temp, &mut visual, &shell, source);
+        visual.update(|w, cx| shell.update(cx, |s, cx| s.layout(LayoutPreset::Write, w, cx)));
+        visual.run_until_parked();
+        let (editor, manager) = visual.update(|_, cx| {
+            let tab = shell.read(cx).active().unwrap();
+            (tab.view.clone(), tab.bib_entries().unwrap().clone())
+        });
+        visual.update(|_, cx| {
+            let view = manager.read(cx);
+            assert!(view.is_current(cx));
+            assert_eq!(view.doc.diagnostics.len(), 2);
+            assert_eq!(
+                view.diagnostic_message().unwrap(),
+                "发现 2 处 BibTeX 格式问题 · 第 3 行第 20 列：引用键已存在。"
+            );
+        });
+        let locate_zh = visual.debug_bounds("bib-locate-source").unwrap();
+        assert_eq!(locate_zh.size.height, px(26.));
+        assert!(locate_zh.size.width > px(52.));
+        assert!(visual.debug_bounds("bib-open-source").is_none());
+        visual.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.settings.use_builtin_locale(true);
+                s.refresh_bib_settings(w, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(
+                manager.read(cx).diagnostic_message().unwrap(),
+                "BibTeX format issues: 2 · Line 3, column 20: This citation key already exists."
+            );
+        });
+        let locate_en = visual.debug_bounds("bib-locate-source").unwrap();
+        assert!(locate_en.size.width > px(80.));
+        visual.simulate_click(locate_en.center(), Default::default());
+        visual.run_until_parked();
+        let assert_source = |visual: &mut VisualTestContext, offset| {
+            visual.update(|w, cx| {
+                assert_eq!(shell.read(cx).active().unwrap().bib_view, BibView::Source);
+                assert!(editor.focus_handle(cx).is_focused(w));
+                let selection = editor.read(cx).selection();
+                assert_eq!(
+                    (selection.anchor_utf8, selection.head_utf8),
+                    (offset, offset)
+                );
+            });
+        };
+        assert_source(&mut visual, source.rfind('书').unwrap());
+
+        let malformed = "% 文献\r\n@article";
+        visual.update(|w, cx| {
+            editor.update(cx, |view, cx| {
+                assert!(view.insert_text(Some(0..source.len()), malformed, w, cx));
+            });
+            shell.update(cx, |s, cx| s.set_bib_view(BibView::Entries, w, cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let view = manager.read(cx);
+            assert_eq!(
+                view.diagnostic_message().unwrap(),
+                "BibTeX format issues: 1 · Line 2, column 9: Expected an opening brace or parenthesis"
+            );
+        });
+        let open = visual.debug_bounds("bib-open-source").unwrap();
+        assert_eq!(open.size.height, px(26.));
+        assert!(open.size.width > px(70.));
+        visual.simulate_click(open.center(), Default::default());
+        visual.run_until_parked();
+        assert_source(&mut visual, malformed.len());
+        app.quit();
+    }
+
+    #[test]
+    fn diagnostics_suppress_stale_navigation_and_distinguish_empty_and_filtered_states() {
+        let _lane = WORKFLOW.lock();
+        let (temp, app, mut visual, shell) = project_window("Hello");
+        let main = visual.update(|_, cx| shell.read(cx).active().unwrap().id);
+        let malformed = "@article";
+        let reloaded = "@chapter";
+        let bib = open_bib(&temp, &mut visual, &shell, malformed);
+        let (editor, manager, stamp) = visual.update(|_, cx| {
+            let tab = shell.read(cx).active().unwrap();
+            let manager = tab.bib_entries().unwrap();
+            (tab.view.clone(), manager.clone(), manager.read(cx).stamp())
+        });
+        assert!(visual.debug_bounds("bib-open-source").is_some());
+        visual.update(|w, cx| {
+            shell.update(cx, |s, cx| s.activate(main, w, cx));
+            manager.update(cx, |view, cx| view.open_diagnostic_source(stamp, w, cx));
+            assert_eq!(shell.read(cx).active().unwrap().id, main);
+            shell.update(cx, |s, cx| s.activate(bib, w, cx));
+            assert_eq!(shell.read(cx).active().unwrap().bib_view, BibView::Entries);
+            let path = shell.read(cx).active().unwrap().path.clone();
+            editor.update(cx, |view, cx| {
+                let replacement = EditorDocument::from_source(
+                    &path,
+                    stamp.1,
+                    BuildId::default(),
+                    typst_syntax::Source::detached(reloaded),
+                );
+                view.reload_document(replacement, cx);
+            });
+            manager.update(cx, |view, cx| {
+                view.reloaded(cx);
+                assert!(view.diagnostic_banner(cx).is_none());
+                view.open_diagnostic_source(stamp, w, cx);
+            });
+            assert_eq!(shell.read(cx).active().unwrap().bib_view, BibView::Entries);
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            let current_stamp = manager.update(cx, |view, cx| {
+                assert!(view.is_current(cx));
+                assert_eq!(view.stamp().1, stamp.1);
+                assert_ne!(view.stamp().0, stamp.0);
+                view.open_diagnostic_source(stamp, w, cx);
+                view.stamp()
+            });
+            assert_eq!(shell.read(cx).active().unwrap().bib_view, BibView::Entries);
+            editor.update(cx, |view, cx| {
+                assert!(view.insert_text(Some(0..reloaded.len()), "", w, cx));
+            });
+            manager.update(cx, |view, cx| {
+                assert!(view.diagnostic_banner(cx).is_none());
+                view.open_diagnostic_source(current_stamp, w, cx);
+            });
+            assert_eq!(shell.read(cx).active().unwrap().bib_view, BibView::Entries);
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("bib-locate-source").is_none());
+        assert!(visual.debug_bounds("bib-open-source").is_none());
+        assert!(visual.debug_bounds("bib-card-viewport").is_none());
+
+        visual.update(|w, cx| {
+            editor.update(cx, |view, cx| {
+                assert!(view.insert_text(Some(0..0), BIB, w, cx));
+            });
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("bib-card-viewport").is_some());
+        let search = visual.debug_bounds("bib-search").unwrap();
+        visual.simulate_click(search.center(), Default::default());
+        visual.simulate_input("no matching entry");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("bib-card-viewport").is_none());
+        assert!(visual.debug_bounds("bib-locate-source").is_none());
+        assert!(visual.debug_bounds("bib-open-source").is_none());
         app.quit();
     }
 }

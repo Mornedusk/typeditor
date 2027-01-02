@@ -5,10 +5,53 @@ use similar::{Algorithm, DiffOp, DiffTag, capture_diff_deadline, capture_diff_sl
 use super::Token;
 
 pub(super) fn align_fingerprints(old: &[u128], new: &[u128], deadline: Instant) -> Vec<DiffOp> {
-    if old == new || old.is_empty() || new.is_empty() {
-        return myers(old, new, deadline);
+    // Anchor equal physical neighbors before removing unmatchable keys. With
+    // repeated page hashes, projecting first can slide an entire equal suffix
+    // and make a single replacement look like an insertion and a deletion.
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let prefix_match = (prefix != 0).then_some((0, 0, prefix));
+    if prefix == old.len().min(new.len()) {
+        return ops_from_matches(old.len(), new.len(), prefix_match);
     }
-    align_shared_keys(old, new, deadline, myers)
+
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix == 0 && suffix == 0 {
+        return align_shared_keys(old, new, deadline, myers);
+    }
+
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    let middle = if prefix == old_end || prefix == new_end {
+        Vec::new()
+    } else {
+        align_shared_keys(
+            &old[prefix..old_end],
+            &new[prefix..new_end],
+            deadline,
+            myers,
+        )
+    };
+    let middle_matches = middle.into_iter().filter_map(|op| match op {
+        DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } => Some((old_index + prefix, new_index + prefix, len)),
+        _ => None,
+    });
+    let suffix_match = (suffix != 0).then_some((old_end, new_end, suffix));
+    ops_from_matches(
+        old.len(),
+        new.len(),
+        prefix_match
+            .into_iter()
+            .chain(middle_matches)
+            .chain(suffix_match),
+    )
 }
 
 fn align_shared_keys(

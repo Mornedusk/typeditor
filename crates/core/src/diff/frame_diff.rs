@@ -10,12 +10,14 @@ mod tests;
 use std::{
     ops::Range,
     path::PathBuf,
+    ptr,
     time::{Duration, Instant},
     vec::IntoIter,
 };
 
 use geometry::GeometryCache;
 use similar::DiffTag;
+use typst::layout::Frame;
 use typst_layout::{Page, PagedDocument};
 use typst_syntax::Span;
 
@@ -166,14 +168,8 @@ pub fn frame_diff(
     let before_pages = before.pages();
     let after_pages = after.pages();
     let mut geometry = GeometryCache::default();
-    let old_hashes: Vec<_> = before_pages
-        .iter()
-        .map(|page| geometry.fingerprint(&page.frame))
-        .collect();
-    let new_hashes: Vec<_> = after_pages
-        .iter()
-        .map(|page| geometry.fingerprint(&page.frame))
-        .collect();
+    let old_hashes = page_fingerprints(before_pages);
+    let new_hashes = page_fingerprints(after_pages);
     // Share the existing exact line patch search budget across all alignments.
     let deadline = Instant::now() + Duration::from_millis(250);
     let ops = alignment::align_fingerprints(&old_hashes, &new_hashes, deadline);
@@ -216,6 +212,58 @@ pub fn frame_diff(
     )
 }
 
+fn shares_frame(previous: &Frame, current: &Frame) -> bool {
+    let items = current.items().as_slice();
+    // Empty slices need not have distinct addresses. For nonempty slices, the
+    // borrowed frames keep both allocations alive throughout the comparison.
+    !items.is_empty()
+        && ptr::eq(previous.items().as_slice(), items)
+        && previous.size() == current.size()
+        && previous.kind() == current.kind()
+}
+
+fn page_fingerprints(pages: &[Page]) -> Vec<u128> {
+    let mut previous = None;
+    pages
+        .iter()
+        .map(|page| {
+            let frame = &page.frame;
+            let hash = match previous {
+                Some((last, hash)) if shares_frame(last, frame) => hash,
+                _ => geometry::fingerprint(frame),
+            };
+            previous = Some((frame, hash));
+            hash
+        })
+        .collect()
+}
+
+fn extract_window(
+    geometry: &mut GeometryCache,
+    pages: &[Page],
+    range: Range<usize>,
+) -> (Vec<Token>, Vec<usize>) {
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut ends = Vec::with_capacity(range.len());
+    let mut previous = None;
+    for physical_page in range {
+        let frame = &pages[physical_page].frame;
+        let start = tokens.len();
+        match previous {
+            Some((last, last_start)) if shares_frame(last, frame) => {
+                tokens.extend_from_within(last_start..start);
+                for token in &mut tokens[start..] {
+                    token.page = physical_page;
+                }
+            }
+            _ => geometry.extract(frame, physical_page, &mut tokens),
+        }
+        previous = Some((frame, start));
+        ends.push(tokens.len());
+    }
+    (tokens, ends)
+}
+
 fn align_window(
     geometry: &mut GeometryCache,
     before_pages: &[Page],
@@ -225,21 +273,12 @@ fn align_window(
     rows: &mut [Row],
     page_geometry: &mut DiffGeometry,
 ) {
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    let mut before_page_ends = Vec::with_capacity(old.len());
-    let mut after_page_ends = Vec::with_capacity(new.len());
-    for (index, page) in before_pages[old.clone()].iter().enumerate() {
-        let physical_page = old.start + index;
-        geometry.extract(&page.frame, physical_page, &mut before);
-        before_page_ends.push(before.len());
-    }
-    for (index, page) in after_pages[new.clone()].iter().enumerate() {
-        let start = after.len();
-        let physical_page = new.start + index;
-        geometry.extract(&page.frame, physical_page, &mut after);
-        after_page_ends.push(after.len());
-        rows[index].added_blank = rows[index].before.is_none() && after.len() == start;
+    let (before, before_page_ends) = extract_window(geometry, before_pages, old.clone());
+    let (after, after_page_ends) = extract_window(geometry, after_pages, new.clone());
+    let mut start = 0;
+    for (row, &end) in rows.iter_mut().zip(&after_page_ends) {
+        row.added_blank = row.before.is_none() && start == end;
+        start = end;
     }
 
     let ops = alignment::align_tokens(
@@ -404,7 +443,7 @@ mod alignment_tests {
     use std::cell::Cell;
     use typst::{
         foundations::{Content, Smart},
-        layout::{Abs, Frame, FrameItem, Point, Size},
+        layout::{Abs, FrameItem, FrameKind, Point, Size},
         visualize::{Color, Geometry},
     };
     use typst_syntax::Source;
@@ -436,6 +475,101 @@ mod alignment_tests {
                 .collect(),
             Default::default(),
         )
+    }
+
+    #[test]
+    fn shared_items_with_different_frame_bounds_or_kind_use_distinct_hashes() {
+        let original = page(&[8.0], Span::detached());
+        let mut resized = original.clone();
+        resized
+            .frame
+            .set_size(Size::new(Abs::pt(6.0), Abs::pt(100.0)));
+        let mut softened = resized.clone();
+        softened.frame.set_kind(FrameKind::Soft);
+        assert!(ptr::eq(
+            original.frame.items().as_slice(),
+            softened.frame.items().as_slice()
+        ));
+        let pages = [original.clone(), original, resized, softened];
+        let hashes = page_fingerprints(&pages);
+        assert_eq!(hashes[0], hashes[1]);
+        assert_ne!(hashes[1], hashes[2]);
+        assert_ne!(hashes[2], hashes[3]);
+
+        let (tokens, ends) = extract_window(&mut GeometryCache::default(), &pages, 0..4);
+        assert_eq!(ends, [1, 2, 3, 4]);
+        assert_eq!(tokens[0].mark.rect_pt.width, 8.0);
+        assert_eq!(tokens[2].mark.rect_pt.width, 4.0);
+        assert_eq!(tokens[3].mark, tokens[2].mark);
+    }
+
+    #[test]
+    fn equal_drawings_keep_distinct_spans_and_skip_untouched_pages() {
+        let source = Source::detached("A shape");
+        let first_span = source.root().span();
+        let second_span = source.root().children().next().expect("text node").span();
+        assert_ne!(first_span, second_span);
+        let first = page(&[8.0], first_span);
+        let second = page(&[8.0], second_span);
+        let before = PagedDocument::new(
+            vec![second.clone(), first.clone(), second.clone(), second].into(),
+            Default::default(),
+        );
+        let changed = page(&[12.0], Span::detached());
+        let after = PagedDocument::new(
+            vec![first.clone(), changed.clone(), changed.clone(), changed].into(),
+            Default::default(),
+        );
+        assert!(
+            page_fingerprints(before.pages())
+                .windows(2)
+                .all(|pair| pair[0] == pair[1])
+        );
+        assert!(!shares_frame(
+            &before.pages()[1].frame,
+            &before.pages()[2].frame
+        ));
+
+        let path = PathBuf::from("main.typ");
+        let resolve_before = |span| {
+            let range = if span == first_span { 0..1 } else { 2..3 };
+            Some((path.clone(), range))
+        };
+        let hunks = [(1, 0..1), (2, 2..3)].map(|(hunk_id, baseline_utf8)| SourceHunkRef {
+            path: path.clone(),
+            hunk_id,
+            baseline_utf8,
+            current_utf8: 0..0,
+        });
+        let plan = frame_diff(&before, &after, &hunks, &resolve_before, &|_| None);
+        assert_eq!(
+            (plan.change_count, plan.deleted_marks, plan.added_marks),
+            (3, 3, 3)
+        );
+        assert!(plan.side_by_side[0].before_marks.is_empty());
+        assert!(plan.side_by_side[0].after_marks.is_empty());
+        for (index, (row, expected_hunk)) in plan.pages.iter().skip(1).zip([1, 2, 2]).enumerate() {
+            let number = index as u32 + 2;
+            let changes: Vec<_> = row
+                .bands
+                .iter()
+                .filter_map(|band| match band {
+                    PageBand::Change {
+                        before: Some(old),
+                        after: Some(new),
+                        hunks,
+                        ..
+                    } => Some((old, new, hunks)),
+                    _ => None,
+                })
+                .collect();
+            let [(old, new, links)] = changes.as_slice() else {
+                panic!("expected a single replacement on page {number}");
+            };
+            assert_eq!((old.page_1based, new.page_1based), (number, number));
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].hunk_id, expected_hunk);
+        }
     }
 
     #[test]
@@ -498,6 +632,59 @@ mod alignment_tests {
                 (pair.before_marks.len(), pair.after_marks.len()),
                 (marks, marks)
             );
+        }
+    }
+
+    #[test]
+    fn a_middle_replacement_in_repeated_pages_keeps_every_page_paired() {
+        const PAGES: usize = 3_000;
+        const EDITED: usize = 1_499;
+        let original = page(&[8.0], Span::detached());
+        let edited = page(&[12.0], Span::detached());
+        let before = PagedDocument::new(
+            (0..PAGES).map(|_| original.clone()).collect(),
+            Default::default(),
+        );
+        let after = PagedDocument::new(
+            (0..PAGES)
+                .map(|index| if index == EDITED { &edited } else { &original })
+                .cloned()
+                .collect(),
+            Default::default(),
+        );
+
+        for (old, new) in [(&before, &after), (&after, &before)] {
+            let plan = frame_diff(old, new, &[], &|_| None, &|_| None);
+            assert_eq!((plan.pages.len(), plan.side_by_side.len()), (PAGES, PAGES));
+            assert_eq!(
+                (plan.change_count, plan.added_marks, plan.deleted_marks),
+                (1, 1, 1)
+            );
+            for (index, (row, pair)) in plan.pages.iter().zip(&plan.side_by_side).enumerate() {
+                let page = Some(index as u32 + 1);
+                assert_eq!(
+                    (pair.before_page_1based, pair.after_page_1based),
+                    (page, page)
+                );
+                let marks = usize::from(index == EDITED);
+                assert_eq!(
+                    (pair.before_marks.len(), pair.after_marks.len()),
+                    (marks, marks)
+                );
+                if index != EDITED {
+                    assert!(matches!(row.bands.as_slice(), [PageBand::Untouched { .. }]));
+                }
+            }
+            let replacement = plan.pages[EDITED].bands.iter().find_map(|band| match band {
+                PageBand::Change {
+                    before: Some(old),
+                    after: Some(new),
+                    ..
+                } => Some((old.page_1based, new.page_1based)),
+                _ => None,
+            });
+            let physical = EDITED as u32 + 1;
+            assert_eq!(replacement, Some((physical, physical)));
         }
     }
 
@@ -646,6 +833,18 @@ mod alignment_tests {
             .flat_map(|op| op.old_range().zip(op.new_range()))
             .collect();
         assert_eq!(equal, [(1, 2), (3, 3)]);
+    }
+
+    #[test]
+    fn anchored_fingerprints_keep_interior_matches_at_an_expired_deadline() {
+        let ops =
+            alignment::align_fingerprints(&[1, 1, 2, 3, 4, 1], &[1, 1, 5, 3, 6, 1], Instant::now());
+        let equal: Vec<_> = ops
+            .into_iter()
+            .filter(|op| op.tag() == DiffTag::Equal)
+            .flat_map(|op| op.old_range().zip(op.new_range()))
+            .collect();
+        assert_eq!(equal, [(0, 0), (1, 1), (3, 3), (5, 5)]);
     }
 
     #[test]

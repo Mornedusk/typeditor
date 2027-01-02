@@ -28,34 +28,71 @@ pub(super) struct GeometryCache {
     image_bytes: HashMap<(usize, usize), (Image, blake3::Hash)>,
 }
 
-impl GeometryCache {
-    pub(super) fn fingerprint(&mut self, frame: &Frame) -> u128 {
-        hash128(&Draw::Frame(frame))
-    }
+pub(super) fn fingerprint(frame: &Frame) -> u128 {
+    hash128(&Draw::Frame(frame))
 }
 
 // Visit groups and tiling frames with a continuation stack proportional to
 // nesting depth. Visit text runs in place without allocating glyph tokens.
 impl Hash for Draw<'_> {
     fn hash<H: Hasher>(&self, hash: &mut H) {
-        let mut pending = vec![self.clone()];
-        while let Some(command) = pending.pop() {
+        // Page, flow, block and line continuations, plus the current
+        // continuation, paint and stroke. Initialize the larger stack only
+        // if the frame actually nests farther than this.
+        let mut inline = [Self::Paint(None); 4 + 3];
+        inline[0] = *self;
+        Self::hash_pending(hash, &mut inline, 1, true);
+    }
+}
+
+impl<'a> Draw<'a> {
+    #[inline(never)]
+    fn hash_deep<H: Hasher>(hash: &mut H, pending: &[Self]) {
+        // Typst's Route::MAX_LAYOUT_DEPTH is 72. A nested tiling fill
+        // can leave both an item list and stroke pending at every level.
+        const LAYOUT_DEPTH: usize = 72;
+        let mut inline = [Self::Paint(None); 2 * LAYOUT_DEPTH + 3];
+        inline[..pending.len()].copy_from_slice(pending);
+        Self::hash_pending(hash, &mut inline, pending.len(), false);
+    }
+
+    fn hash_pending<H: Hasher>(hash: &mut H, inline: &mut [Self], mut len: usize, shallow: bool) {
+        let mut overflow = Vec::new();
+        while len != 0 || !overflow.is_empty() {
+            // Replacing an item command with its remainder, paint and
+            // stroke can add two entries. Promote before any heap spill.
+            if shallow && len + 2 > inline.len() {
+                Self::hash_deep(hash, &inline[..len]);
+                return;
+            }
+            let command = overflow.pop().unwrap_or_else(|| {
+                len -= 1;
+                inline[len]
+            });
+            let mut push = |draw| {
+                if len < inline.len() {
+                    inline[len] = draw;
+                    len += 1;
+                } else {
+                    overflow.push(draw);
+                }
+            };
             match command {
                 Draw::Frame(frame) => {
                     (frame.size(), frame.kind()).hash(hash);
-                    pending.push(Draw::Items(frame.items()));
+                    push(Draw::Items(frame.items().as_slice()));
                 }
-                Draw::Items(mut items) => {
-                    let Some((pos, item)) = items.next() else {
+                Draw::Items(items) => {
+                    let Some(((pos, item), rest)) = items.split_first() else {
                         hash.write_u8(0);
                         continue;
                     };
-                    pending.push(Draw::Items(items));
+                    push(Draw::Items(rest));
                     match item {
                         FrameItem::Group(group) => {
                             hash.write_u8(1);
                             (pos, group.transform, &group.clip).hash(hash);
-                            pending.push(Draw::Frame(&group.frame));
+                            push(Draw::Frame(&group.frame));
                         }
                         FrameItem::Text(text) => {
                             hash.write_u8(2);
@@ -71,8 +108,8 @@ impl Hash for Draw<'_> {
                                 )
                                     .hash(hash);
                             }
-                            pending.push(Draw::Stroke(text.stroke.as_ref()));
-                            pending.push(Draw::Paint(Some(&text.fill)));
+                            push(Draw::Stroke(text.stroke.as_ref()));
+                            push(Draw::Paint(Some(&text.fill)));
                         }
                         FrameItem::Image(image, size, _) => {
                             hash.write_u8(3);
@@ -81,8 +118,8 @@ impl Hash for Draw<'_> {
                         FrameItem::Shape(shape, _) => {
                             hash.write_u8(4);
                             (pos, &shape.geometry, shape.fill_rule).hash(hash);
-                            pending.push(Draw::Stroke(shape.stroke.as_ref()));
-                            pending.push(Draw::Paint(shape.fill.as_ref()));
+                            push(Draw::Stroke(shape.stroke.as_ref()));
+                            push(Draw::Paint(shape.fill.as_ref()));
                         }
                         FrameItem::Link(..) | FrameItem::Tag(_) => {}
                     }
@@ -98,7 +135,7 @@ impl Hash for Draw<'_> {
                             tiling.relative(),
                         )
                             .hash(hash);
-                        pending.push(Draw::Frame(tiling.frame()));
+                        push(Draw::Frame(tiling.frame()));
                     }
                     Some(paint) => {
                         hash.write_u8(2);
@@ -116,7 +153,7 @@ impl Hash for Draw<'_> {
                             stroke.miter_limit,
                         )
                             .hash(hash);
-                        pending.push(Draw::Paint(Some(&stroke.paint)));
+                        push(Draw::Paint(Some(&stroke.paint)));
                     }
                 }
             }
@@ -185,7 +222,7 @@ impl GeometryCache {
                     {
                         let equation = content.is::<EquationElem>();
                         if equation || content.is::<TableElem>() || content.is::<FigureElem>() {
-                            paragraphs = paragraph::Paragraphs::default();
+                            paragraphs.interrupt();
                             generation += 1;
                             block = Some(AtomicBlock {
                                 location,
@@ -208,9 +245,10 @@ impl GeometryCache {
                 state.placed(*position)
             });
             if let FrameItem::Group(group) = item {
-                let track_paragraphs = visit.track_paragraphs && group.transform.is_identity();
+                let track_paragraphs =
+                    visit.track_paragraphs && group.transform.is_identity() && group.clip.is_none();
                 if visit.track_paragraphs && !track_paragraphs {
-                    paragraphs = paragraph::Paragraphs::default();
+                    paragraphs.interrupt();
                 }
                 let state = state.and_then(|state| state.enter(group, &mut masks));
                 let bounds = state
@@ -246,9 +284,18 @@ impl GeometryCache {
                                 .group
                                 .is_none_or(|group| group.generation != generation)
                     });
-                    self.text(text, state, &mut masks, page, out, flattened);
+                    let start = out.len();
+                    let complete = self.text(text, state, &mut masks, page, out, flattened);
+                    if visit.track_paragraphs && block.is_none() {
+                        if complete {
+                            paragraphs.text(text, state.transform.ty, start..out.len());
+                        } else {
+                            paragraphs.interrupt();
+                        }
+                    }
                 }
                 FrameItem::Image(image, size, span) => {
+                    paragraphs.interrupt();
                     if let Some((bounds, clipping)) = Bounds::from_size(*size)
                         .filter(|bounds| bounds.positive())
                         .and_then(|bounds| bounds.transformed(state.transform))
@@ -271,6 +318,7 @@ impl GeometryCache {
                     }
                 }
                 FrameItem::Shape(shape, span) => {
+                    paragraphs.interrupt();
                     let Some((bounds, clipping)) = shape_bounds(shape, state.transform)
                         .and_then(|bounds| state.visible(bounds, &mut masks, true))
                     else {
@@ -329,10 +377,10 @@ impl GeometryCache {
         page: usize,
         out: &mut Vec<Token>,
         mut flattened: Option<&mut AtomicBlock>,
-    ) {
+    ) -> bool {
         let size = text.size;
         if !size.is_finite() || size <= Abs::zero() {
-            return;
+            return false;
         }
         let metrics = text.font.metrics();
         let ascender = metrics.ascender.at(size).to_pt();
@@ -346,6 +394,7 @@ impl GeometryCache {
             style,
             linear(state.transform),
         ));
+        let mut complete = true;
         let (mut x, mut y) = (0., 0.);
         for glyph in &text.glyphs {
             let baseline_x = x + glyph.x_offset.at(size).to_pt();
@@ -354,6 +403,7 @@ impl GeometryCache {
             x += advance;
             y -= glyph.y_advance.at(size).to_pt();
             let Some(slice) = text.text.get(glyph.range()) else {
+                complete = false;
                 continue;
             };
             if !slice.is_empty() && slice.chars().all(char::is_whitespace) {
@@ -371,12 +421,14 @@ impl GeometryCache {
                 baseline_x.max(end_x),
                 baseline_y - descender,
             ) else {
+                complete = false;
                 continue;
             };
             if let Some((bounds, clipping)) = local
                 .transformed(state.transform)
                 .and_then(|bounds| state.visible(bounds, masks, false))
             {
+                complete &= clipping == 0;
                 let start = usize::from(glyph.span.1);
                 out.push(Token {
                     key: hash128(&(run, glyph.id, slice, clipping)),
@@ -386,6 +438,8 @@ impl GeometryCache {
                     cluster: Some(start..start + slice.len()),
                     atomic_block_y: None,
                 });
+            } else {
+                complete = false;
             }
             if let Some(block) = &mut flattened
                 && let Some((top, bottom)) = vertical_variant(text, glyph, slice, baseline_y)
@@ -398,6 +452,7 @@ impl GeometryCache {
                 block.include(visible.top, visible.bottom);
             }
         }
+        complete
     }
 }
 
@@ -471,10 +526,10 @@ struct BlockGroup {
     bounds: Bounds,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Draw<'a> {
     Frame(&'a Frame),
-    Items(slice::Iter<'a, (Point, FrameItem)>),
+    Items(&'a [(Point, FrameItem)]),
     Paint(Option<&'a Paint>),
     Stroke(Option<&'a FixedStroke>),
 }
@@ -906,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn transformed_paragraphs_keep_overlapping_logical_margins() {
+    fn transformed_and_clipped_paragraphs_keep_overlapping_logical_margins() {
         let (font, _) = typst_kit::fonts::embedded()
             .next()
             .expect("an embedded font");
@@ -914,6 +969,7 @@ mod tests {
         let font = font.instantiate(Default::default(), size, &FontVariations::default());
         let metrics = font.metrics();
         let height = (metrics.ascender - metrics.descender).at(size).to_pt();
+        let id = font.ttf().glyph_index('A').expect("capital A").0;
         let text = TextItem {
             font,
             size,
@@ -923,7 +979,7 @@ mod tests {
             region: None,
             text: "A".into(),
             glyphs: vec![Glyph {
-                id: 0,
+                id,
                 range: 0..1,
                 x_advance: Em::new(1.),
                 y_advance: Em::zero(),
@@ -932,10 +988,11 @@ mod tests {
                 span: (Span::detached(), 0),
             }],
         };
-        let make = |transform| {
+        let make = |transform, clip| {
             let mut frame = page();
             let mut group = GroupItem::new(page());
             group.transform = transform;
+            group.clip = clip;
             for index in 0..3 {
                 let location = Location::new(index);
                 let position = point(10., 20. + index as f64 * height * 0.8);
@@ -955,20 +1012,30 @@ mod tests {
             frame
         };
         let mut cache = GeometryCache::default();
-        let plain = tokens(&mut cache, &make(Transform::identity()));
+        let plain = tokens(&mut cache, &make(Transform::identity(), None));
         let scaled = tokens(
             &mut cache,
-            &make(Transform::scale(Ratio::new(2.), Ratio::new(1.))),
+            &make(Transform::scale(Ratio::new(2.), Ratio::new(1.)), None),
+        );
+        let clipped = tokens(
+            &mut cache,
+            &make(
+                Transform::identity(),
+                Some(Curve::rect(point(80., 80.).to_size())),
+            ),
         );
         assert_eq!(plain.len(), 3);
         assert_eq!(scaled.len(), 3);
+        assert_eq!(clipped.len(), 3);
         for pair in plain.windows(2) {
             let [upper, lower] = [pair[0].mark.rect_pt, pair[1].mark.rect_pt];
             assert!(upper.y + upper.height <= lower.y);
         }
-        for pair in scaled.windows(2) {
-            let [upper, lower] = [pair[0].mark.rect_pt, pair[1].mark.rect_pt];
-            assert!(upper.y + upper.height > lower.y);
+        for result in [scaled, clipped] {
+            for pair in result.windows(2) {
+                let [upper, lower] = [pair[0].mark.rect_pt, pair[1].mark.rect_pt];
+                assert!(upper.y + upper.height > lower.y);
+            }
         }
     }
 
@@ -1160,15 +1227,58 @@ mod tests {
                 size(100., 100.),
             ),
         );
-        let mut cache = GeometryCache::default();
-        assert_eq!(cache.fingerprint(&first), cache.fingerprint(&second));
+        assert_eq!(fingerprint(&first), fingerprint(&second));
         let dark = FrameItem::Shape(
             Geometry::Rect(size(20., 20.)).filled(Color::BLACK),
             Span::detached(),
         );
         first.push(point(3., 4.), dark.clone());
         second.prepend(point(3., 4.), dark);
-        assert_ne!(cache.fingerprint(&first), cache.fingerprint(&second));
+        assert_ne!(fingerprint(&first), fingerprint(&second));
+    }
+
+    #[test]
+    fn fingerprint_keeps_deep_group_transforms_clips_and_strokes() {
+        fn drawing(transform: Transform, clip: Option<Curve>, thickness: f64) -> Frame {
+            let mut leaf = page();
+            leaf.push(
+                point(3., 4.),
+                FrameItem::Shape(
+                    Geometry::Rect(size(20., 20.))
+                        .stroked(FixedStroke::from_pair(Color::BLACK, Abs::pt(thickness))),
+                    Span::detached(),
+                ),
+            );
+            let mut group = GroupItem::new(leaf);
+            group.transform = transform;
+            group.clip = clip;
+            let mut nested = page();
+            nested.push(Point::zero(), FrameItem::Group(group));
+            // Group-only nesting beyond the inline continuation capacity.
+            for _ in 0..256 {
+                let mut parent = page();
+                parent.push(Point::zero(), FrameItem::Group(GroupItem::new(nested)));
+                nested = parent;
+            }
+            nested
+        }
+
+        let identity = Transform::identity();
+        let baseline = fingerprint(&drawing(identity, None, 1.));
+        assert_eq!(baseline, fingerprint(&drawing(identity, None, 1.)));
+        assert_ne!(baseline, fingerprint(&drawing(identity, None, 2.)));
+        assert_ne!(
+            baseline,
+            fingerprint(&drawing(identity, Some(Curve::rect(size(21., 21.))), 1.))
+        );
+        assert_ne!(
+            baseline,
+            fingerprint(&drawing(
+                Transform::scale(Ratio::new(2.), Ratio::new(1.)),
+                None,
+                1.
+            ))
+        );
     }
 
     #[test]

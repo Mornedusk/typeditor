@@ -1070,64 +1070,163 @@ fn second_line_edit_keeps_the_gap_before_the_next_paragraph() {
 
 #[test]
 fn compact_paragraph_edit_leaves_the_second_paragraph_untouched() {
+    assert_compact_paragraph_upper_edit(
+        "leading: 2pt, spacing: 2.5pt",
+        ["First1", "First2"],
+        "Second",
+    );
+}
+
+#[test]
+fn compact_paragraph_descender_edit_preserves_the_next_paragraph() {
+    assert_compact_paragraph_upper_edit("spacing: 2.5pt", ["Tap", "Tan"], "Next");
+}
+
+fn assert_compact_paragraph_upper_edit(par: &str, upper: [&str; 2], following: &str) {
     let project = Project::new(&[]);
-    let setup = format!("{PAGE}#set par(leading: 2pt, spacing: 2.5pt)\n");
-    let before = project.compile(&format!("{setup}First1\n\nSecond"));
-    let after = project.compile(&format!("{setup}First2\n\nSecond"));
+    let [before, after] =
+        upper.map(|text| project.compile(&format!("{PAGE}#set par({par})\n{text}\n\n{following}")));
     let plan = compare(&before, &after, &[]);
     let [old, new] = replacement_slices(&plan);
     let Some(PageBand::Untouched { y0_pt, y1_pt, .. }) = plan.pages[0].bands.last() else {
         panic!("expected an untouched band after the edited paragraph");
     };
+    assert_eq!(*y0_pt, new.y1_pt);
 
-    for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
+    for (document, slice, text) in [(&before, old, upper[0]), (&after, new, upper[1])] {
         let probes = glyphs(&document.doc.pages()[0].frame);
-        let [first, ..] = probes.as_slice() else {
-            panic!("expected visible fixture text");
-        };
-        let (edited, following) =
-            probes.split_at(probes.partition_point(|g| g.line_y == first.line_y));
-        assert_eq!(
-            edited.iter().map(|g| g.text).collect::<String>(),
-            format!("First{changed}")
-        );
-        assert_eq!(
-            following.iter().map(|g| g.text).collect::<String>(),
-            "Second"
-        );
-
-        let old_logical_bottom = vertical_extents(edited, |g| g.logical).end;
-        let next_logical_top = vertical_extents(following, |g| g.logical).start;
-        assert!(
-            next_logical_top < old_logical_bottom,
-            "logical lines overlap"
-        );
-        let seam = old_logical_bottom.midpoint(next_logical_top);
-        let old_ink = vertical_extents(edited, |g| g.ink);
-        let next_ink = vertical_extents(following, |g| g.ink);
-        assert!(slice.y0_pt <= old_ink.start && old_ink.end <= slice.y1_pt);
-        assert!(slice.y1_pt < next_ink.start);
-        assert!(*y0_pt <= next_ink.start && next_ink.end <= *y1_pt);
-        near(slice.y1_pt, seam);
-        near(*y0_pt, seam);
-
-        let [mark] = slice.marks.as_slice() else {
-            panic!("expected one digit mark");
-        };
-        let digit = edited.last().expect("changed digit");
-        assert_eq!(digit.text, changed);
-        assert_eq!(mark.kind, VisualMarkKind::Glyph);
-        for glyph in &probes {
-            assert_eq!(contains(mark, glyph.center()), std::ptr::eq(glyph, digit));
+        let (edited, following) = compact_paragraph_lines(&probes, text, following);
+        let changed = edited
+            .last()
+            .expect("changed glyph at the end of the paragraph");
+        let (upper_ink, lower_ink, seam) = compact_paragraph_gap(edited, following);
+        if changed.text == "p" {
+            let old_seam = vertical_extents(edited, |g| g.logical)
+                .end
+                .midpoint(vertical_extents(following, |g| g.logical).start);
+            assert!(old_seam < changed.ink.max.y.to_pt(), "logical seam clips p");
         }
-        near(mark.rect_pt.x, digit.logical.min.x.to_pt());
-        near(
-            mark.rect_pt.width,
-            (digit.logical.max.x - digit.logical.min.x).to_pt(),
-        );
-        near(mark.rect_pt.y, digit.logical.min.y.to_pt());
+        assert!(slice.y0_pt <= upper_ink.start && upper_ink.end <= slice.y1_pt);
+        assert!(slice.y1_pt < lower_ink.start);
+        assert_eq!(slice.y1_pt, seam);
+        assert!(*y0_pt <= lower_ink.start && lower_ink.end <= *y1_pt);
+
+        let mark = assert_compact_paragraph_mark(slice, &probes, changed);
+        near(mark.rect_pt.y, changed.logical.min.y.to_pt());
         near(bottom(mark), seam);
     }
+}
+
+#[test]
+fn compact_paragraph_lower_edit_starts_in_the_gap_after_descenders() {
+    let project = Project::new(&[]);
+    let setup = format!("{PAGE}#set par(spacing: 4.5pt)\n");
+    let lower = ["ÉÄ1", "ÉÄ2"];
+    let [before, after] = lower.map(|text| project.compile(&format!("{setup}pgyq\n\n{text}")));
+    let plan = compare(&before, &after, &[]);
+    let [old, new] = replacement_slices(&plan);
+    let Some(PageBand::Untouched { y0_pt, y1_pt, .. }) = plan.pages[0].bands.first() else {
+        panic!("expected an untouched band for pgyq");
+    };
+    assert_eq!(*y1_pt, new.y0_pt);
+
+    for (document, slice, text) in [(&before, old, lower[0]), (&after, new, lower[1])] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let (upper, edited) = compact_paragraph_lines(&probes, "pgyq", text);
+        let (upper_ink, lower_ink, seam) = compact_paragraph_gap(upper, edited);
+        assert!(upper_ink.end <= slice.y0_pt && slice.y0_pt <= lower_ink.start);
+        assert!(lower_ink.end <= slice.y1_pt);
+        assert_eq!(slice.y0_pt, seam);
+        assert!(*y0_pt <= upper_ink.start && upper_ink.end <= *y1_pt);
+
+        let changed = edited.last().expect("changed digit");
+        let mark = assert_compact_paragraph_mark(slice, &probes, changed);
+        near(mark.rect_pt.y, seam);
+        near(bottom(mark), changed.logical.max.y.to_pt());
+    }
+}
+
+#[test]
+fn compact_paragraph_overlapping_ink_stays_in_one_band() {
+    let project = Project::new(&[]);
+    let setup = format!("{PAGE}#set par(spacing: 2.5pt)\n");
+    let upper = ["pgyq1", "pgyq2"];
+    let [before, after] = upper.map(|text| project.compile(&format!("{setup}{text}\n\nÉÄ")));
+    let plan = compare(&before, &after, &[]);
+    let [old, new] = replacement_slices(&plan);
+
+    for (document, slice, text) in [(&before, old, upper[0]), (&after, new, upper[1])] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let (edited, lower) = compact_paragraph_lines(&probes, text, "ÉÄ");
+        let upper_ink = vertical_extents(edited, |g| g.ink);
+        let lower_ink = vertical_extents(lower, |g| g.ink);
+        assert!(
+            lower_ink.start < upper_ink.end,
+            "accented ink overlaps descenders"
+        );
+        let all_ink = vertical_extents(&probes, |g| g.ink);
+        assert!(slice.y0_pt <= all_ink.start && all_ink.end <= slice.y1_pt);
+        let changed = edited.last().expect("changed digit");
+        assert_glyph_boxes(
+            &slice.marks.iter().collect::<Vec<_>>(),
+            &probes,
+            |glyph| std::ptr::eq(glyph, changed),
+            1,
+        );
+    }
+}
+
+fn compact_paragraph_lines<'a, 'text>(
+    probes: &'a [GlyphProbe<'text>],
+    upper_text: &str,
+    lower_text: &str,
+) -> (&'a [GlyphProbe<'text>], &'a [GlyphProbe<'text>]) {
+    let [first, ..] = probes else {
+        panic!("expected visible fixture text");
+    };
+    let (upper, lower) = probes.split_at(probes.partition_point(|g| g.line_y == first.line_y));
+    assert_eq!(upper.iter().map(|g| g.text).collect::<String>(), upper_text);
+    assert_eq!(lower.iter().map(|g| g.text).collect::<String>(), lower_text);
+    assert!(first.line_y < lower[0].line_y);
+    assert!(lower.iter().all(|g| g.line_y == lower[0].line_y));
+    (upper, lower)
+}
+
+fn compact_paragraph_gap(
+    upper: &[GlyphProbe<'_>],
+    lower: &[GlyphProbe<'_>],
+) -> (Range<f64>, Range<f64>, f64) {
+    assert!(
+        vertical_extents(lower, |g| g.logical).start < vertical_extents(upper, |g| g.logical).end,
+        "logical lines overlap"
+    );
+    let upper_ink = vertical_extents(upper, |g| g.ink);
+    let lower_ink = vertical_extents(lower, |g| g.ink);
+    assert!(upper_ink.end < lower_ink.start, "ink has a genuine gap");
+    let seam = upper_ink.end.midpoint(lower_ink.start);
+    (upper_ink, lower_ink, seam)
+}
+
+fn assert_compact_paragraph_mark<'a>(
+    slice: &'a BandSlice,
+    probes: &[GlyphProbe<'_>],
+    changed: &GlyphProbe<'_>,
+) -> &'a VisualMark {
+    let [mark] = slice.marks.as_slice() else {
+        panic!("expected one changed glyph mark");
+    };
+    assert_eq!(mark.kind, VisualMarkKind::Glyph);
+    for glyph in probes {
+        assert_eq!(contains(mark, glyph.center()), std::ptr::eq(glyph, changed));
+    }
+    near(mark.rect_pt.x, changed.logical.min.x.to_pt());
+    near(
+        mark.rect_pt.width,
+        (changed.logical.max.x - changed.logical.min.x).to_pt(),
+    );
+    assert!(mark.rect_pt.y <= changed.ink.min.y.to_pt());
+    assert!(changed.ink.max.y.to_pt() <= bottom(mark));
+    mark
 }
 
 #[test]

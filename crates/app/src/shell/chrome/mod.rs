@@ -966,9 +966,7 @@ impl Workbench {
                 .size_0(),
             );
         }
-        let anchored = self.motion.selection_pill.mounted()
-            || self.motion.selection.track.mounted()
-            || self.motion.comment.track.mounted();
+        let anchored = self.motion.selection_pill.mounted() || self.review_overlay_mounted();
         if !anchored && (self.motion.loading.value() > 0. || self.session.loading) {
             root = root.child(
                 surface::popover(
@@ -1054,6 +1052,7 @@ impl Render for Workbench {
         self.layout.scale_factor = w.scale_factor();
         let width = f32::from(size.width);
         self.sync_chat(w, cx);
+        self.sync_editor_comment();
         self.solve_grid(w, cx);
         self.refresh_tabs(w, cx);
         let pane_grid::PaneGrid {
@@ -1127,7 +1126,7 @@ impl Render for Workbench {
         } else {
             self.activity.hud = None;
         }
-        if self.assistant.open {
+        if self.review_overlay_mounted() {
             root = root.children(self.review_overlays(w, cx));
         }
         self.overlays(root, w, cx)

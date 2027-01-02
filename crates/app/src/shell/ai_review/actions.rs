@@ -133,7 +133,7 @@ impl Workbench {
                     return;
                 };
                 let excerpt = hunk_excerpt(self.ai_comment_path(&path), hunk, added);
-                self.begin_ai_diff_comment(self.session.ai_changes.turn, excerpt, w, cx);
+                self.begin_ai_hunk_comment(view, hunk.id, excerpt, w, cx);
             }
         }
     }

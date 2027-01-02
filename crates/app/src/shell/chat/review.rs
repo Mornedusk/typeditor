@@ -31,9 +31,54 @@ impl Excerpt {
 #[derive(Clone)]
 pub(in crate::shell) struct CommentEditor {
     excerpt: Excerpt,
+    anchor: CommentAnchor,
     id: Option<u64>,
     restore: Option<WeakFocusHandle>,
     draft: Entity<TextareaState>,
+}
+#[derive(Clone)]
+enum CommentAnchor {
+    ChatTranscript,
+    EditorHunk {
+        view: WeakEntity<EditorView>,
+        hunk_id: u64,
+        fallback_at: Point<Pixels>,
+        fallback_bounds: Bounds<Pixels>,
+        _redraw: std::rc::Rc<Subscription>,
+    },
+}
+
+impl CommentAnchor {
+    fn editor_area(&self, cx: &App) -> Option<surface::AnchorArea> {
+        let Self::EditorHunk {
+            view,
+            hunk_id,
+            fallback_at,
+            fallback_bounds,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let view = view.upgrade()?;
+        let editor = view.read(cx);
+        let (row, bounds) = editor.hunk_comment_anchor(*hunk_id).unwrap_or_else(|| {
+            let mut bounds = editor.hunk_comment_viewport();
+            if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                bounds = *fallback_bounds;
+            }
+            let at = point(
+                fallback_at.x.clamp(bounds.left(), bounds.right()),
+                fallback_at.y.clamp(bounds.top(), bounds.bottom()),
+            );
+            (Bounds::new(at, Default::default()), bounds)
+        });
+        Some(surface::AnchorArea {
+            first: row,
+            last: row,
+            bounds,
+        })
+    }
 }
 #[derive(Clone)]
 pub(in crate::shell) struct Comment {
@@ -82,28 +127,74 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        if self.assistant.review.editor.is_some() || self.assistant.draft.read(cx).is_composing() {
+        if !self.assistant.open || self.assistant.draft.read(cx).is_composing() {
             return;
         }
-        if !self.assistant.open {
-            self.menu_command(&title::MenuCommand::Assistant, w, cx);
-        }
-        self.annotate(
-            Excerpt {
-                anchor: QuoteAnchor {
-                    turn_index,
-                    role: QuoteRole::Diff,
-                    excerpt,
-                    comment: None,
-                },
-                at: w.mouse_position(),
-                rows: None,
-            },
-            true,
+        self.open_comment(
+            Self::diff_excerpt(turn_index, excerpt, w.mouse_position()),
+            CommentAnchor::ChatTranscript,
+            w.focused(cx).map(|f| f.downgrade()),
             None,
             w,
             cx,
         );
+    }
+
+    pub(in crate::shell) fn begin_ai_hunk_comment(
+        &mut self,
+        view: &Editor,
+        hunk_id: u64,
+        excerpt: String,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.editor().as_ref() != Some(view) || self.assistant.draft.read(cx).is_composing() {
+            return;
+        }
+        let editor = view.read(cx);
+        let (fallback_at, fallback_bounds) = editor.hunk_comment_anchor(hunk_id).map_or_else(
+            || {
+                let bounds = editor.hunk_comment_viewport();
+                let at = w.mouse_position();
+                (
+                    if bounds.contains(&at) {
+                        at
+                    } else {
+                        bounds.center()
+                    },
+                    bounds,
+                )
+            },
+            |(row, bounds)| (row.center(), bounds),
+        );
+        let redraw = cx.observe(view, |_, _, cx| cx.notify());
+        self.open_comment(
+            Self::diff_excerpt(self.session.ai_changes.turn, excerpt, fallback_at),
+            CommentAnchor::EditorHunk {
+                view: view.downgrade(),
+                hunk_id,
+                fallback_at,
+                fallback_bounds,
+                _redraw: std::rc::Rc::new(redraw),
+            },
+            Some(view.focus_handle(cx).downgrade()),
+            None,
+            w,
+            cx,
+        );
+    }
+
+    fn diff_excerpt(turn_index: usize, excerpt: String, at: Point<Pixels>) -> Excerpt {
+        Excerpt {
+            anchor: QuoteAnchor {
+                turn_index,
+                role: QuoteRole::Diff,
+                excerpt,
+                comment: None,
+            },
+            at,
+            rows: None,
+        }
     }
 
     pub(super) fn footer_actions(&self, i: usize, cx: &mut Cx) -> [Stateful<Div>; 3] {
@@ -149,23 +240,17 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        self.assistant.review.selection = None;
         if comment {
-            let draft = cx.new(|cx| TextareaState::new(w, cx).auto_grow(1, 5));
-            if let Some(t) = &x.anchor.comment {
-                draft.update(cx, |d, cx| d.set_value(t.clone(), w, cx))
-            }
-            cx.observe(&draft, |s, _, cx| s.notify_assistant(cx))
-                .detach();
-            let restore = w.focused(cx).map(|f| f.downgrade());
-            w.focus(&draft.focus_handle(cx), cx);
-            self.assistant.review.editor = Some(CommentEditor {
-                excerpt: x,
-                restore,
+            self.open_comment(
+                x,
+                CommentAnchor::ChatTranscript,
+                w.focused(cx).map(|f| f.downgrade()),
                 id,
-                draft,
-            });
+                w,
+                cx,
+            );
         } else {
+            self.assistant.review.selection = None;
             let id = self.assistant.token_serial;
             let key = format!("quote:{id}");
             let label = quote_preview(&x.anchor.excerpt);
@@ -183,8 +268,40 @@ impl Workbench {
                 self.assistant.review.quotes.insert(id, x.anchor);
                 w.focus(&self.assistant.draft.focus_handle(cx), cx)
             }
+            cx.notify()
         }
-        cx.notify()
+    }
+
+    fn open_comment(
+        &mut self,
+        excerpt: Excerpt,
+        anchor: CommentAnchor,
+        restore: Option<WeakFocusHandle>,
+        id: Option<u64>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.overlay.modal.is_some()
+            || self.motion.exiting_modal.is_some()
+            || self.assistant.review.editor.is_some()
+        {
+            return;
+        }
+        self.assistant.review.selection = None;
+        let draft = cx.new(|cx| TextareaState::new(w, cx).auto_grow(1, 5));
+        if let Some(t) = &excerpt.anchor.comment {
+            draft.update(cx, |d, cx| d.set_value(t.clone(), w, cx));
+        }
+        cx.observe(&draft, |_, _, cx| cx.notify()).detach();
+        w.focus(&draft.focus_handle(cx), cx);
+        self.assistant.review.editor = Some(CommentEditor {
+            excerpt,
+            anchor,
+            id,
+            restore,
+            draft,
+        });
+        cx.notify();
     }
     pub(in crate::shell) fn review_key(
         &mut self,
@@ -193,15 +310,19 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) -> bool {
-        let review = &mut self.assistant.review;
-        let Some(ed) = review.editor.as_ref() else {
-            return key == "escape"
-                && review.selection.take().is_some_and(|_| {
+        if self.motion.exiting_modal.is_some() {
+            return false;
+        }
+        let Some(ed) = self.assistant.review.editor.as_ref() else {
+            return self.assistant.open
+                && key == "escape"
+                && self.assistant.review.selection.take().is_some_and(|_| {
                     cx.notify();
                     true
                 });
         };
-        if !ed.draft.focus_handle(cx).is_focused(w)
+        if !self.comment_visible(&ed.anchor)
+            || !ed.draft.focus_handle(cx).is_focused(w)
             || ed.draft.read(cx).is_composing()
             || mods != Modifiers::default()
         {
@@ -212,19 +333,29 @@ impl Workbench {
             "enter" => self.save_comment(w, cx),
             _ => return false,
         }
-        cx.notify();
         true
     }
     fn cancel_comment(&mut self, w: &mut Window, cx: &mut Cx) {
-        let focus = self
-            .assistant
-            .review
-            .editor
-            .take()
-            .and_then(|ed| ed.restore?.upgrade())
-            .filter(|f| f.is_rendered(w))
-            .unwrap_or_else(|| self.assistant.draft.focus_handle(cx));
-        w.focus(&focus, cx);
+        self.finish_comment(false, w, cx);
+    }
+    fn finish_comment(&mut self, saved: bool, w: &mut Window, cx: &mut Cx) {
+        let Some(ed) = self.assistant.review.editor.take() else {
+            return;
+        };
+        let chat = matches!(ed.anchor, CommentAnchor::ChatTranscript);
+        let restore = if chat && saved {
+            None
+        } else {
+            ed.restore
+                .and_then(|f| f.upgrade())
+                .filter(|f| f.is_rendered(w))
+        };
+        if let Some(focus) = restore.or_else(|| {
+            (chat && self.assistant.open).then(|| self.assistant.draft.focus_handle(cx))
+        }) {
+            w.focus(&focus, cx);
+        }
+        cx.notify();
     }
     fn save_comment(&mut self, w: &mut Window, cx: &mut Cx) {
         let review = &mut self.assistant.review;
@@ -249,10 +380,52 @@ impl Workbench {
             comments.push(comment)
         }
         review.expanded = true;
-        review.editor = None;
-        w.focus(&self.assistant.draft.focus_handle(cx), cx);
-        cx.notify()
+        self.finish_comment(true, w, cx);
+        self.notify_assistant(cx);
     }
+
+    pub(in crate::shell) fn sync_editor_comment(&mut self) {
+        if let Some(ed) = &self.assistant.review.editor
+            && let CommentAnchor::EditorHunk { view, .. } = &ed.anchor
+            && !self.comment_source_active(view)
+        {
+            self.assistant.review.editor = None;
+        }
+    }
+
+    fn comment_source_active(&self, view: &WeakEntity<EditorView>) -> bool {
+        view.upgrade()
+            .is_some_and(|view| self.editor().as_ref() == Some(&view))
+    }
+
+    fn comment_visible(&self, anchor: &CommentAnchor) -> bool {
+        use pane_grid::Center;
+        match anchor {
+            CommentAnchor::ChatTranscript => self.assistant.open,
+            CommentAnchor::EditorHunk { view, .. } => {
+                let source_mounted = match self.layout.grid.panes {
+                    Center::Preview | Center::Write(None) => false,
+                    Center::Switcher => !self.layout.temporary,
+                    Center::Editor | Center::Pair(_) | Center::Write(Some(_)) => true,
+                };
+                source_mounted
+                    && self.comment_source_active(view)
+                    && self.active().is_some_and(|tab| tab.bib_entries().is_none())
+            }
+        }
+    }
+
+    pub(in crate::shell) fn review_overlay_mounted(&self) -> bool {
+        self.overlay.modal.is_none()
+            && self.motion.exiting_modal.is_none()
+            && ((self.assistant.open && self.motion.selection.track.mounted())
+                || self
+                    .motion
+                    .comment
+                    .visible()
+                    .is_some_and(|ed| self.comment_visible(&ed.anchor)))
+    }
+
     pub(in crate::shell) fn review_overlays(&self, w: &Window, cx: &mut Cx) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let review = &self.assistant.review;
@@ -286,7 +459,8 @@ impl Workbench {
                 })
             }
         };
-        if let Some(x) = self.motion.selection.visible()
+        if self.assistant.open
+            && let Some(x) = self.motion.selection.visible()
             && let Some(area) = area(x)
         {
             let generation = self.live.generation;
@@ -316,9 +490,38 @@ impl Workbench {
                 cx,
             ));
         }
-        if let Some(ed) = self.motion.comment.visible() {
-            let area = area(&ed.excerpt)
-                .unwrap_or_else(|| {
+        if let Some(ed) = self.motion.comment.visible()
+            && self.comment_visible(&ed.anchor)
+        {
+            let area = if matches!(ed.anchor, CommentAnchor::EditorHunk { .. }) {
+                let Some(area) = ed.anchor.editor_area(cx) else {
+                    return out;
+                };
+                // The editor commits projection in prepaint. Repaint once if that
+                // pass changed the geometry used to build this card.
+                let before = (area.first, area.bounds);
+                let anchor = ed.anchor.clone();
+                let owner = cx.weak_entity();
+                out.push(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, (), w, cx| {
+                            if anchor.editor_area(cx).map(|a| (a.first, a.bounds)) != Some(before) {
+                                w.defer(cx, move |_, cx| {
+                                    if let Some(owner) = owner.upgrade() {
+                                        cx.notify(owner.entity_id());
+                                    }
+                                });
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_0()
+                    .into_any_element(),
+                );
+                area
+            } else {
+                area(&ed.excerpt).unwrap_or_else(|| {
                     let row = Bounds::new(ed.excerpt.at, Default::default());
                     surface::AnchorArea {
                         first: row,
@@ -326,7 +529,8 @@ impl Workbench {
                         bounds,
                     }
                 })
-                .inset(w);
+            }
+            .inset(w);
             let ui = self.ui();
             let track = self.motion.comment.track;
             let width = area.bounds.size.width.min(px(360.)).max(px(0.));
@@ -367,10 +571,13 @@ impl Workbench {
             let max_input = line * (available / line).floor().clamp(1., 5.);
             let can_send = !ed.draft.read(cx).value().trim().is_empty();
             let cancel = self
-                .outlined_action("cancel-comment", Some("x"), cancel_label, cx, |s, w, cx| {
-                    s.cancel_comment(w, cx);
-                    cx.notify();
-                })
+                .outlined_action(
+                    "cancel-comment",
+                    Some("x"),
+                    cancel_label,
+                    cx,
+                    Self::cancel_comment,
+                )
                 .debug_selector(|| "cancel-comment".into())
                 .h(button_height)
                 .px(button_pad - px(1.))
@@ -588,5 +795,174 @@ impl Workbench {
                     review.expanded,
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    mod desktop {
+        use super::super::*;
+        use crate::shell::tests::{WORKFLOW, project_window};
+        use typeditor_editor::view::AppliedInlineHunk;
+
+        const SOURCE: &str = "New alpha\n\nMiddle\n\nNew omega\n";
+        const BASELINE: &str = "Old alpha\n\nMiddle\n\nOld omega\n";
+
+        fn publish_changes(v: &mut VisualTestContext, shell: &Entity<Workbench>) -> Editor {
+            let hunks = typeditor_core::diff::applied_hunks(BASELINE, SOURCE)
+                .into_iter()
+                .enumerate()
+                .map(|(i, hunk)| AppliedInlineHunk {
+                    id: i as u64 + 1,
+                    current_utf8: hunk.current_utf8,
+                    baseline_removed: hunk.baseline_removed,
+                    removed_emphasis: hunk.removed_emphasis,
+                    added_emphasis: hunk.added_emphasis,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(hunks.len(), 2);
+            let editor = v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    let tab = s.active().unwrap();
+                    let path = tab.path.clone();
+                    let id = tab.id;
+                    let editor = tab.view.clone();
+                    s.session.ai_changes.files.insert(
+                        path,
+                        ai_review::ChangedFile {
+                            baseline: Some(BASELINE.into()),
+                            current: SOURCE.into(),
+                            deleted: false,
+                            hunks,
+                            added: 2,
+                            removed: 2,
+                            stamp: project::DiskStamp::new(SOURCE),
+                        },
+                    );
+                    s.project_ai_tab(id, w, cx);
+                    s.notify_assistant(cx);
+                    cx.notify();
+                    editor
+                })
+            });
+            v.run_until_parked();
+            editor
+        }
+
+        fn click(v: &mut VisualTestContext, id: &'static str) {
+            let bounds = v.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+            v.simulate_click(bounds.center(), Modifiers::default());
+            v.run_until_parked();
+        }
+
+        fn assert_inside(card: Bounds<Pixels>, viewport: Bounds<Pixels>) {
+            assert_eq!(
+                card.intersect(&viewport),
+                card,
+                "{card:?} outside {viewport:?}"
+            );
+        }
+
+        #[::core::prelude::v1::test]
+        fn inline_comment_with_preview_and_closed_assistant_restores_editor_focus() {
+            let _lane = WORKFLOW.lock();
+            let (_dir, app, mut v, shell) = project_window(SOURCE);
+            let editor = publish_changes(&mut v, &shell);
+            assert!(v.debug_bounds("preview-pane").is_some());
+            assert!(v.debug_bounds("assistant-panel").is_none());
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| s.focus_preview(w, cx));
+                assert!(!editor.focus_handle(cx).is_focused(w));
+            });
+            v.run_until_parked();
+
+            for (id, trigger, action) in [
+                (1, "review-comment-1", "submit-comment"),
+                (2, "review-comment-2", "cancel-comment"),
+            ] {
+                click(&mut v, trigger);
+                assert!(v.debug_bounds("assistant-panel").is_none());
+                let viewport = v.update(|w, cx| {
+                    let s = shell.read(cx);
+                    let ed = s.assistant.review.editor.as_ref().unwrap();
+                    assert!(ed.draft.focus_handle(cx).is_focused(w));
+                    editor.read(cx).hunk_comment_anchor(id).unwrap().1
+                });
+                assert_inside(v.debug_bounds("comment-entry").unwrap(), viewport);
+                v.simulate_keystrokes("o k");
+                v.run_until_parked();
+                if id == 2 {
+                    v.update(|w, cx| {
+                        shell.update(cx, |s, cx| s.command(K::LayoutReview, w, cx));
+                    });
+                    v.run_until_parked();
+                    assert!(v.debug_bounds("editor-viewport").is_none());
+                    assert!(v.debug_bounds("comment-entry").is_none());
+                    v.update(|w, cx| {
+                        shell.update(cx, |s, cx| s.command(K::LayoutSplit, w, cx));
+                    });
+                    v.run_until_parked();
+                    let viewport = v.update(|_, cx| {
+                        let ed = shell.read(cx).assistant.review.editor.as_ref().unwrap();
+                        assert_eq!(ed.draft.read(cx).value().as_str(), "ok");
+                        editor.read(cx).hunk_comment_viewport()
+                    });
+                    assert_inside(v.debug_bounds("comment-entry").unwrap(), viewport);
+                }
+                click(&mut v, action);
+                assert!(v.debug_bounds("comment-entry").is_none());
+                assert!(v.debug_bounds("assistant-panel").is_none());
+                v.update(|w, cx| {
+                    let s = shell.read(cx);
+                    assert!(editor.focus_handle(cx).is_focused(w));
+                    assert!(!s.assistant.draft.focus_handle(cx).is_focused(w));
+                    let review = &s.assistant.review;
+                    let [comment] = review.comments.as_slice() else {
+                        panic!("expected only the saved comment");
+                    };
+                    assert_eq!(comment.anchor.comment.as_deref(), Some("ok"));
+                    assert!(comment.anchor.excerpt.contains("New alpha"));
+                    assert!(review.expanded);
+                    assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+                });
+            }
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.menu_command(&title::MenuCommand::Assistant, w, cx)
+                });
+            });
+            v.run_until_parked();
+            assert!(v.debug_bounds("submit-review").is_some());
+            assert!(v.debug_bounds("comment-entry").is_none());
+            app.quit();
+        }
+
+        #[::core::prelude::v1::test]
+        fn file_row_comment_stays_in_assistant_transcript_viewport() {
+            let _lane = WORKFLOW.lock();
+            let (_dir, app, mut v, shell) = project_window(SOURCE);
+            let editor = publish_changes(&mut v, &shell);
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.menu_command(&title::MenuCommand::Assistant, w, cx)
+                });
+            });
+            v.run_until_parked();
+            click(&mut v, "ai-comment-0");
+            let card = v.debug_bounds("comment-entry").unwrap();
+            v.update(|_, cx| {
+                let s = shell.read(cx);
+                let ed = s.assistant.review.editor.as_ref().unwrap();
+                assert!(matches!(ed.anchor, CommentAnchor::ChatTranscript));
+                assert_inside(card, s.assistant.chat.scroll.viewport_bounds());
+                let editor_bounds = editor.read(cx).hunk_comment_viewport();
+                assert!(card.left() >= editor_bounds.right());
+            });
+            v.simulate_keystrokes("escape");
+            v.run_until_parked();
+            assert!(v.debug_bounds("comment-entry").is_none());
+            app.quit();
+        }
     }
 }

@@ -374,6 +374,30 @@ impl EditorView {
         })
     }
 
+    /// Return the visible hunk action row and the editor text viewport in window coordinates.
+    pub fn hunk_comment_anchor(&self, hunk_id: u64) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        if self.ime.composing {
+            return None;
+        }
+        self.review.applied_by_id(hunk_id)?;
+        let viewport = self.hunk_comment_viewport();
+        let (row, top) = self
+            .projection
+            .rows()
+            .find(|(row, _)| row.kind == RowKind::Actions(hunk_id))?;
+        let bounds = Bounds::new(
+            point(viewport.left(), top),
+            size(viewport.size.width, px(row.height)),
+        )
+        .intersect(&viewport);
+        (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some((bounds, viewport))
+    }
+
+    /// Return the editor text viewport in window coordinates for hunk comment placement.
+    pub fn hunk_comment_viewport(&self) -> Bounds<Pixels> {
+        self.projection.viewport
+    }
+
     fn paint_viewport(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -1094,6 +1118,76 @@ mod tests {
             Error,
         ]
     };
+
+    #[test]
+    fn hunk_comment_anchor_tracks_the_visible_action_row() {
+        use crate::view::{
+            ReviewHunkAction,
+            tests::{applied_hunk, mounted},
+        };
+
+        let source = "new\nnext\n";
+        let (_app, mut visual, editor) = mounted(source);
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                assert_eq!(v.hunk_comment_anchor(7), None);
+                v.set_applied_diff(
+                    vec![
+                        applied_hunk(source, 7, 0..3, "old"),
+                        applied_hunk(source, 9, 4..8, "previous"),
+                    ],
+                    w,
+                    cx,
+                );
+                assert_eq!(v.hunk_comment_anchor(7), None);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                let (row, top) = v
+                    .projection
+                    .rows()
+                    .find(|(row, _)| row.kind == RowKind::Actions(7))
+                    .expect("visible action row");
+                let viewport = v.projection.viewport;
+                let origin = point(viewport.left(), top);
+                let row_bounds = Bounds::new(origin, size(viewport.size.width, px(row.height)));
+                assert_eq!(v.hunk_comment_anchor(7), Some((row_bounds, viewport)));
+                assert_eq!(v.hunk_comment_anchor(8), None);
+
+                v.ime.composing = true;
+                assert_eq!(v.hunk_comment_anchor(7), None);
+                v.ime.composing = false;
+
+                v.projection.viewport.size.height = top - viewport.top() + px(5.);
+                let clipped = Bounds::new(origin, size(viewport.size.width, px(5.)));
+                assert_eq!(
+                    v.hunk_comment_anchor(7),
+                    Some((clipped, v.projection.viewport))
+                );
+                v.projection.viewport.size.height = top - viewport.top();
+                assert_eq!(v.hunk_comment_anchor(7), None);
+                assert_eq!(v.hunk_comment_viewport(), v.projection.viewport);
+
+                v.projection.viewport = viewport;
+                v.projection.viewport.size.width = px(0.);
+                assert_eq!(v.hunk_comment_anchor(7), None);
+                v.projection.viewport = viewport;
+
+                // Keep the old frame while a full projection rebuild is pending.
+                v.projection.invalidate();
+                assert!(v.review_hunk_action(ReviewHunkAction::Keep(7), w, cx));
+                assert!(
+                    v.projection
+                        .rows()
+                        .any(|(row, _)| row.kind == RowKind::Actions(7))
+                );
+                assert_eq!(v.hunk_comment_anchor(7), None);
+                assert!(v.hunk_comment_anchor(9).is_some());
+            });
+        });
+    }
 
     #[test]
     fn deleted_text_strike_span_uses_trimmed_utf8_boundaries() {

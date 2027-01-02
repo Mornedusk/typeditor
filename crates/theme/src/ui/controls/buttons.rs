@@ -21,7 +21,7 @@ fn button_focus<T: Styled + InteractiveElement>(
     mode: ThemeMode,
     host: Rgb,
 ) -> T {
-    if variant == ButtonVariant::Primary {
+    if matches!(variant, ButtonVariant::Primary | ButtonVariant::DangerSolid) {
         frame
             .border(px(METRICS.focus_ring_width))
             .border_color(transparent_black())
@@ -52,6 +52,7 @@ pub enum ButtonVariant {
     Outlined,
     Primary,
     Danger,
+    DangerSolid,
 }
 
 impl ButtonVariant {
@@ -59,11 +60,16 @@ impl ButtonVariant {
     pub fn fills(self, mode: ThemeMode, host: Rgb) -> [Rgb; 3] {
         let theme = Theme::new(mode);
         let s = mode.surfaces();
-        if self == Self::Primary {
-            return [s.primary, s.primary_hover, s.primary_pressed];
-        }
-        if self == Self::Danger {
-            return [host, s.diff_deleted, s.diff_deleted_emphasis];
+        match self {
+            Self::Primary => return [s.primary, s.primary_hover, s.primary_pressed],
+            Self::Danger => return [host, s.diff_deleted, s.diff_deleted_emphasis],
+            Self::DangerSolid => {
+                return match mode {
+                    ThemeMode::Dark => [0xC9434E, 0xCD454F, 0xC44149],
+                    ThemeMode::Light => [0xBA3740, 0xC53E47, 0xB0303A],
+                };
+            }
+            Self::Ghost | Self::Outlined => {}
         }
         let pressed = if mode == ThemeMode::Dark && host == theme.ui().bg_elevated {
             theme.selected_bg()
@@ -86,14 +92,16 @@ impl ButtonVariant {
                     paint.border = Some(s.control_border);
                     paint.hover_border = Some(s.control_border_hover);
                 }
-                Self::Primary => {
+                Self::Primary | Self::DangerSolid => {
                     paint.background = Some(rest);
-                    paint.border = s.primary_border;
+                    if self == Self::Primary {
+                        paint.border = s.primary_border;
+                    }
                     paint.foreground = s.primary_button_fg;
                 }
                 Self::Danger => paint.foreground = s.crimson,
             }
-        } else if matches!(self, Self::Outlined | Self::Primary) {
+        } else if matches!(self, Self::Outlined | Self::Primary | Self::DangerSolid) {
             paint.border = Some(s.control_border);
         }
         paint
@@ -220,7 +228,10 @@ impl UiButton {
         let button = match self.variant {
             ButtonVariant::Ghost | ButtonVariant::Danger => button.ghost(),
             ButtonVariant::Outlined => button.outline(),
-            ButtonVariant::Primary => button.primary(),
+            ButtonVariant::DangerSolid if control.enabled() => button
+                .danger()
+                .when_some(paint.background, |d, color| d.bg(rgb(color))),
+            ButtonVariant::Primary | ButtonVariant::DangerSolid => button.primary(),
         };
         let button = if let Some(reason) = control.disabled.clone() {
             button.disabled(true).tab_stop(false).tooltip(reason)

@@ -36,6 +36,7 @@ fn button_variants_use_accessible_ink_in_all_pointer_states() {
                 ButtonVariant::Outlined,
                 ButtonVariant::Primary,
                 ButtonVariant::Danger,
+                ButtonVariant::DangerSolid,
             ] {
                 let button = UiButton::new("button", mode, host, "Run").variant(variant);
                 let paint = button.paint();
@@ -50,7 +51,7 @@ fn button_variants_use_accessible_ink_in_all_pointer_states() {
                 );
                 for fill in fills {
                     check_ink(mode, paint.foreground, fill);
-                    if variant == ButtonVariant::Primary {
+                    if matches!(variant, ButtonVariant::Primary | ButtonVariant::DangerSolid) {
                         assert!(
                             contrast(fill, host) >= 3.0,
                             "{mode:?} #{fill:06X} on #{host:06X}"
@@ -95,7 +96,47 @@ fn dark_primary_uses_the_cobalt_palette_without_an_outline() {
 }
 
 #[test]
-fn primary_keyboard_focus_separates_the_cobalt_stroke_from_the_fill() {
+fn danger_solid_uses_red_fills_white_ink_and_neutral_disabled_paint() {
+    for (mode, fills) in [
+        (ThemeMode::Dark, [0xC9434E, 0xCD454F, 0xC44149]),
+        (ThemeMode::Light, [0xBA3740, 0xC53E47, 0xB0303A]),
+    ] {
+        let theme = Theme::new(mode);
+        let ui = theme.ui();
+        let host = ui.bg_elevated;
+        let button =
+            || UiButton::new("stop", mode, host, "Stop").variant(ButtonVariant::DangerSolid);
+        let paint = button().paint();
+        assert_eq!(
+            [paint.background.unwrap_or(host), paint.hover, paint.pressed],
+            fills
+        );
+        assert_eq!(paint.foreground, 0xFFFFFF);
+        assert_eq!(paint.border, None);
+        let rest = Some(rgb(fills[0]).into());
+        assert_eq!(button().build().style().background, rest);
+        assert_eq!(button().trigger().style().background, rest);
+
+        let disabled = button().disabled("Unavailable");
+        let paint = disabled.paint();
+        assert_eq!(paint.background, None);
+        assert_eq!(paint.foreground, ui.text_muted);
+        assert_eq!(paint.border, Some(mode.surfaces().control_border));
+        let mut disabled_trigger = disabled.trigger();
+        let mut primary_trigger = UiButton::new("primary", mode, host, "Apply")
+            .variant(ButtonVariant::Primary)
+            .disabled("Unavailable")
+            .trigger();
+        let disabled_style = disabled_trigger.style();
+        let primary_style = primary_trigger.style();
+        assert_eq!(disabled_style.background, primary_style.background);
+        assert_eq!(disabled_style.border_color, primary_style.border_color);
+        assert_eq!(disabled_style.text.color, primary_style.text.color);
+    }
+}
+
+#[test]
+fn solid_button_keyboard_focus_separates_the_stroke_from_the_fill() {
     use super::buttons::primary_focus_style;
     use crate::tokens::{METRICS, focus_ring_shadow};
 
@@ -110,14 +151,18 @@ fn primary_keyboard_focus_separates_the_cobalt_stroke_from_the_fill() {
             ui.bg_elevated,
             ui.bg_canvas,
         ] {
-            let mut button = UiButton::new("primary", mode, host, "Apply")
-                .variant(ButtonVariant::Primary)
-                .build();
-            assert_eq!(
-                button.style().border_color,
-                Some(::gpui::transparent_black())
-            );
-            assert_eq!(button.style().box_shadow, None);
+            for variant in [ButtonVariant::Primary, ButtonVariant::DangerSolid] {
+                let button = || UiButton::new("button", mode, host, "Run").variant(variant);
+                let mut frame = button().build();
+                assert_eq!(
+                    frame.style().border_color,
+                    Some(::gpui::transparent_black())
+                );
+                assert_eq!(frame.style().box_shadow, None);
+                let mut trigger = button().trigger();
+                assert_eq!(trigger.style().border_color, frame.style().border_color);
+                assert_eq!(trigger.style().box_shadow, None);
+            }
             let focused = primary_focus_style(StyleRefinement::default(), mode, host);
             assert_eq!(focused.border_color, Some(rgb(host).into()));
             let shadows = focused.box_shadow.expect("focus shadows");

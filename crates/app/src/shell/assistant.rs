@@ -1028,7 +1028,7 @@ impl Workbench {
         cx: &mut Cx,
     ) -> Stateful<Div> {
         let (glyph, variant) = if matches!(action, ComposerAction::Stop) {
-            ("stop", ButtonVariant::Danger)
+            ("stop", ButtonVariant::DangerSolid)
         } else {
             ("send", ButtonVariant::Primary)
         };
@@ -1872,6 +1872,22 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
         v.run_until_parked();
         let host = ui.bg_elevated;
         let colors = mode.surfaces();
+        let assert_stop_ink = |v: &mut VisualTestContext, expected: u32| {
+            v.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    let action = s.composer_action(cx);
+                    assert!(matches!(action, ComposerAction::Stop));
+                    let mut button = s.composer_button(
+                        "primary-stop-chat",
+                        s.t(K::StopGenerating),
+                        action,
+                        s.can_send_or_stop(cx),
+                        cx,
+                    );
+                    assert_eq!(button.style().text.color, Some(rgb(expected).into()));
+                });
+            });
+        };
         let send = assert_paint(&mut v, None, Some(colors.control_border));
         assert!(tests::contrast(ui.text_muted, host) >= 4.5);
         assert!(tests::contrast(colors.focus, host) >= 3.2);
@@ -1918,14 +1934,19 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
             });
         });
         v.run_until_parked();
-        let [rest, hover, pressed] = ButtonVariant::Danger.fills(mode, host);
+        let stop_ink = 0xffffff;
+        let [rest, hover, pressed] = ButtonVariant::DangerSolid.fills(mode, host);
         for fill in [rest, hover, pressed] {
+            let [_, red, green, blue] = fill.to_be_bytes();
+            assert!(red > green && red > blue, "{mode:?} Stop fill #{fill:06x}");
             assert!(
-                tests::contrast(colors.crimson, fill) >= 4.5,
+                tests::contrast(stop_ink, fill) >= 4.5,
                 "{mode:?} Stop on #{fill:06x}"
             );
+            assert!(tests::contrast(fill, host) >= 3.);
         }
-        assert_paint(&mut v, None, None);
+        assert_stop_ink(&mut v, stop_ink);
+        assert_paint(&mut v, Some(rest), None);
         v.simulate_mouse_move(send.center(), None, Default::default());
         v.run_until_parked();
         assert_paint(&mut v, Some(hover), None);
@@ -1933,8 +1954,9 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
         v.run_until_parked();
         assert_paint(&mut v, Some(pressed), None);
         release_outside(&mut v);
-        tab_to_painted_focus(&mut v, "send-chat", colors.focus, "tab");
-        assert_paint(&mut v, None, Some(colors.focus));
+        assert_paint(&mut v, Some(rest), None);
+        tab_to_painted_focus(&mut v, "send-chat", host, "tab");
+        assert_paint(&mut v, Some(rest), Some(host));
         activate(&mut v);
         v.update(|_, cx| {
             let s = shell.read(cx);
@@ -1944,6 +1966,8 @@ fn composer_paints_accessible_send_and_stop_in_both_themes() {
                 Ok(SessionCommand::CancelTurn)
             );
         });
+        assert_paint(&mut v, None, Some(colors.control_border));
+        assert_stop_ink(&mut v, ui.text_muted);
         app.quit();
     }
 }

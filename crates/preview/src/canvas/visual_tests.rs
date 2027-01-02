@@ -349,17 +349,46 @@ fn publish_live_at_width(
 
 #[cfg(debug_assertions)]
 fn assert_diff_chrome(visual: &mut VisualTestContext, stacked: bool) -> Bounds<Pixels> {
-    let toolbar = visual.debug_bounds("preview-toolbar").unwrap();
-    let banner = visual.debug_bounds("preview-overlay-banner").unwrap();
-    let switch = visual.debug_bounds("preview-diff-layout").unwrap();
-    let export = visual.debug_bounds("preview-overlay-export").unwrap();
-    assert!(toolbar.bottom() <= banner.top());
-    assert!(banner.top() <= switch.top() && switch.bottom() <= banner.bottom());
+    use typeditor_theme::{contracts::PANE_PADDING_X, tokens::FOCUS_CLEARANCE};
+
+    let mut bounds = |id| {
+        visual
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    let toolbar = bounds("preview-toolbar");
+    let banner = bounds("preview-overlay-banner");
+    let title = bounds("preview-overlay-title");
+    let switch = bounds("preview-diff-layout");
+    let in_place = bounds("preview-diff-in-place");
+    let side_by_side = bounds("preview-diff-side-by-side");
+    let export = bounds("preview-overlay-export");
+    let exit = bounds("preview-overlay-exit");
+    let rail = gpui::px(PANE_PADDING_X);
+    let clearance = gpui::px(FOCUS_CLEARANCE);
+    let bottom_rule = gpui::px(1.);
+
+    assert_eq!(banner.top(), toolbar.bottom());
+    assert_eq!(banner.left(), toolbar.left());
+    assert_eq!(banner.right(), toolbar.right());
+    assert_eq!(title.left() - banner.left(), rail);
+    assert_eq!(banner.right() - exit.right(), rail);
+    for control in [switch, in_place, side_by_side, export, exit] {
+        assert!(control.left() - banner.left() >= clearance);
+        assert!(banner.right() - control.right() >= clearance);
+        assert!(control.top() - banner.top() >= clearance);
+        assert!(banner.bottom() - bottom_rule - control.bottom() >= clearance);
+    }
+    assert!(side_by_side.left() - in_place.right() >= clearance);
+    assert!(exit.left() - export.right() >= clearance);
+    assert_eq!(export.center().y, exit.center().y);
     if stacked {
-        assert!(export.bottom() <= switch.top());
+        assert_eq!(switch.left() - banner.left(), rail);
+        assert!(switch.top() - export.bottom() >= clearance);
+        assert!(switch.top() - exit.bottom() >= clearance);
     } else {
         assert_eq!(switch.center().y, export.center().y);
-        assert!(switch.right() <= export.left());
+        assert!(export.left() - switch.right() >= clearance);
     }
     banner
 }
@@ -401,7 +430,7 @@ fn diff_at_live_top_keeps_first_papers_below_the_localized_banner() {
                     let diff = view.visual.as_ref().unwrap();
                     assert_eq!(diff.mode, mode);
                     assert_eq!(view.viewport().scroll_y, 0., "{locale:?} {width} {mode:?}");
-                    assert!(banner.bottom() <= view.area.body.top());
+                    assert_eq!(banner.bottom(), view.area.body.top());
                     assert!(banner.bottom() <= view.area.paper.top());
                     let cards = diff
                         .index
@@ -431,6 +460,22 @@ fn diff_at_live_top_keeps_first_papers_below_the_localized_banner() {
                     }
                 });
             }
+
+            let geometry = |cx: &App| {
+                let view = canvas.read(cx);
+                (view.area.body, view.area.paper, view.viewport())
+            };
+            let before_zoom = app.read(geometry);
+            let banner = visual.debug_bounds("preview-overlay-banner").unwrap();
+            click_control(&mut visual, "preview-zoom-trigger");
+            assert!(visual.debug_bounds("preview-zoom-surface").is_some());
+            assert!(visual.debug_bounds("preview-overlay-banner").is_none());
+            assert_eq!(app.read(geometry), before_zoom);
+            visual.simulate_keystrokes("escape");
+            frame(&mut visual);
+            assert!(visual.debug_bounds("preview-zoom-surface").is_none());
+            assert_eq!(visual.debug_bounds("preview-overlay-banner"), Some(banner));
+            assert_eq!(app.read(geometry), before_zoom);
         }
     }
 }

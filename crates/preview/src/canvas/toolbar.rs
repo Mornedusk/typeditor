@@ -14,7 +14,7 @@ use gpui_component::{
 };
 use smallvec::SmallVec;
 use typeditor_theme::{
-    contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH},
+    contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS},
     tokens::{
         FOCUS_CLEARANCE, IconHint, METRICS, SEGMENT_TRACK_PADDING, field_border, focus_ring_shadow,
         keyboard_focus, popup_frame, toggle_frame,
@@ -1061,14 +1061,11 @@ impl PreviewCanvas {
         hidden: bool,
         cx: &Context<Self>,
     ) -> (gpui::Div, f32) {
-        let left = self.area.strip.size.width + px(PANE_PADDING_X);
-        let right = self.area.body.right() - self.area.paper.right()
-            + px(SCROLLBAR_TRACK_WIDTH + PANE_PADDING_X);
-        let available = self.area.body.size.width - left - right;
+        let available = self.area.body.size.width - px(2. * PANE_PADDING_X);
         let button_chrome = BANNER_ICON + BANNER_GAP + 2. * (BANNER_GAP + BANNER_STROKE);
         let badge_chrome = 2. * BANNER_GAP;
         // Leave at least two icon slots' worth of title alongside the labels.
-        let fixed_width = 2. * (BANNER_INSET + button_chrome + badge_chrome + BANNER_ICON)
+        let fixed_width = 2. * (button_chrome + badge_chrome + BANNER_ICON)
             + 4. * BANNER_GAP
             + if banner.compiling {
                 BANNER_ICON + BANNER_GAP
@@ -1092,20 +1089,10 @@ impl PreviewCanvas {
             (true, false) => BANNER_INLINE_LAYOUT_HEIGHT,
             (false, false) => BANNER_HEIGHT,
         };
-        let dock_height = height + PANE_PADDING_X;
-        let dock = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .h(px(dock_height))
-            .pt(px(PANE_PADDING_X))
-            .pl(left)
-            .pr(right)
-            .bg(rgb(self.ui.bg_editor));
+        let dock = div().flex_none().w_full().h(px(height));
         // Keep the paper viewport fixed while the zoom menu owns focus.
         if hidden {
-            return (dock, dock_height);
+            return (dock.bg(rgb(self.ui.bg_editor)), height);
         }
         let mut layout =
             layout_labels.map(|labels| self.diff_layout_toggle(labels, label_widths.layout, cx));
@@ -1126,7 +1113,7 @@ impl PreviewCanvas {
                 .bg(rgb(fill))
                 .child(label.clone())
         };
-        let hover = Theme::new(self.mode).hover_surface(self.surfaces.popup_bg);
+        let hover = Theme::new(self.mode).hover_surface(self.ui.bg_sidebar);
         let action = |id: &'static str, icon: &'static str, label: &SharedString| {
             let button = keyboard_focus(div().id(id), self.mode)
                 .debug_selector(move || id.into())
@@ -1226,16 +1213,13 @@ impl PreviewCanvas {
                     this.exit_overlay(cx);
                 })),
             );
-        let element = div()
-            .id("preview-overlay-banner")
+        let element = dock
             .debug_selector(|| "preview-overlay-banner".into())
-            .bg(rgb(self.surfaces.popup_bg))
+            .bg(rgb(self.ui.bg_sidebar))
             .border_b_1()
             .border_color(rgb(self.ui.border_subtle))
-            .flex_none()
-            .h(px(height))
-            .p(px(BANNER_INSET))
-            .pb(px(FOCUS_CLEARANCE))
+            .px(px(PANE_PADDING_X))
+            .py(px(FOCUS_CLEARANCE))
             .flex()
             .flex_col()
             .gap(px(BANNER_GAP))
@@ -1244,7 +1228,7 @@ impl PreviewCanvas {
             .block_mouse_except_scroll()
             .child(content)
             .children(layout);
-        (dock.child(element), dock_height)
+        (element, height)
     }
 
     fn diff_layout_toggle(
@@ -1672,6 +1656,7 @@ mod tests {
 
             for (width, scale, compact) in [
                 (600., 1., false),
+                (400., 1., false),
                 (METRICS.preview_min_width, 1.25, true),
                 (METRICS.preview_min_width, 1.5, true),
             ] {
@@ -1696,20 +1681,40 @@ mod tests {
                 let deleted = visual.debug_bounds("preview-overlay-deleted").unwrap();
                 let export = visual.debug_bounds("preview-overlay-export").unwrap();
                 let exit = visual.debug_bounds("preview-overlay-exit").unwrap();
-                assert_eq!(banner.top(), toolbar.bottom() + px(PANE_PADDING_X));
-                visual.update(|_, cx| {
-                    let area = canvas.read(cx).area;
+                assert_eq!(banner.left(), toolbar.left());
+                assert_eq!(banner.right(), toolbar.right());
+                assert_eq!(banner.top(), toolbar.bottom());
+                assert_eq!(banner.size.height, px(BANNER_HEIGHT));
+                visual.update(|window, cx| {
+                    let view = canvas.read(cx);
+                    let area = view.area;
                     assert!(area.strip.size.width > px(0.));
-                    assert_eq!(banner.left(), area.strip.right() + px(PANE_PADDING_X));
-                    assert!(banner.right() <= area.paper.right() - px(SCROLLBAR_TRACK_WIDTH));
                     assert_eq!(banner.bottom(), area.body.top());
                     assert!((area.paper.top() - banner.bottom()).abs() <= px(0.5));
+                    if scale == 1. {
+                        let painted = window.pixel_snap_bounds(banner).scale(scale);
+                        let bottom = gpui::Bounds::from_corners(
+                            gpui::point(painted.left(), painted.bottom() - px(1.).scale(scale)),
+                            painted.bottom_right(),
+                        );
+                        let quads = window.painted_quads();
+                        for (color, bounds) in [
+                            (view.ui.bg_sidebar, painted),
+                            (view.ui.border_subtle, bottom),
+                        ] {
+                            assert!(quads.iter().any(|quad| {
+                                quad.background == rgb(color).into()
+                                    && quad.bounds.intersect(&quad.content_mask.bounds) == bounds
+                            }));
+                        }
+                    }
                 });
                 assert!(title.right() <= added.left() && added.right() <= deleted.left());
                 assert!(deleted.right() <= export.left());
                 assert!(added.size.width > px(2. * BANNER_GAP));
                 assert!(deleted.size.width > px(2. * BANNER_GAP));
-                assert!(export.right() <= exit.left() && exit.right() < banner.right());
+                assert!(export.right() <= exit.left());
+                assert_eq!(banner.right() - exit.right(), px(PANE_PADDING_X));
                 for button in [export, exit] {
                     assert_control_span(button.size.height);
                     assert!(button.top() > banner.top() && button.bottom() < banner.bottom());

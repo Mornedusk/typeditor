@@ -207,17 +207,24 @@ fn codex_compaction_queued_cancel_targets_only_the_authoritative_turn() -> io::R
 
 #[test]
 fn codex_compaction_recovers_only_when_interrupt_reports_an_unknown_turn() -> io::Result<()> {
+    let stale_then_confirmed = format!(
+        r#"{STALE_COMPACT_START}
+{COMPACT_EMPTY_ACK}
+{{"method":"turn/started","params":{{"threadId":"thread","turn":{{"id":"compact"}}}}}}"#
+    );
     for binding in [
         r#"{"id":6,"result":{"turn":{"id":"compact"}}}"#,
         r#"{"id":6,"result":{}}
 {"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}"#,
         r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}
 {"id":6,"result":{}}"#,
+        &stale_then_confirmed,
     ] {
         let dir = TempDir::new()?;
         let mut steps = format!("{CODEX_AUDIT_THREAD}>\n{binding}\n");
         steps.push_str(
-            r#">
+            r#"{"method":"thread/name/updated","params":{"threadId":"thread","threadName":"Bound"}}
+>
 {"id":7,"error":{"code":-32603,"message":"interrupt failed"}}
 >
 {"id":8,"error":{"code":-32600,"message":"Unknown turn: compact"}}
@@ -230,6 +237,7 @@ fn codex_compaction_recovers_only_when_interrupt_reports_an_unknown_turn() -> io
 
         send(&s, C::CompactSession)?;
         compact_started(&s)?;
+        assert_eq!(next(&s)?, E::TitleUpdated("Bound".into()));
         send(&s, C::CancelTurn)?;
         assert_eq!(next(&s)?, status("interrupt failed", false, false));
         assert_eq!(next(&s)?, E::InterruptRejected(AiError::RequestFailed));
@@ -285,7 +293,7 @@ fn codex_compaction_establishes_the_turn_over_a_missing_or_provisional_binding()
 {"method":"turn/completed","params":{"threadId":"other","turn":{"id":"correct","status":"failed"}}}
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"foreign","status":"failed"}}}
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"provisional","status":"failed"}}}"#;
-    let cases: [(&str, &[&str], Option<&str>); 5] = [
+    let cases: [(&str, &[&str], Option<&str>); 6] = [
         (
             "item creates binding",
             &[empty_ack, items, completed],
@@ -304,6 +312,11 @@ fn codex_compaction_establishes_the_turn_over_a_missing_or_provisional_binding()
         (
             "completion precedes empty acknowledgment",
             &[completed, empty_ack],
+            None,
+        ),
+        (
+            "completion corrects provisional binding before empty acknowledgment",
+            &[started, completed, empty_ack],
             None,
         ),
         (
@@ -683,10 +696,131 @@ const COMPACT_START: &str =
 const COMPACT_DONE: &str = r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"correct","status":"completed"}}}"#;
 const COMPACT_FAILURE: &str = r#"{"method":"error","params":{"threadId":"thread","turnId":"correct","willRetry":false,"error":{"message":"Compaction failed"}}}"#;
 
+const STALE_COMPACT_START: &str =
+    r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"stale"}}}"#;
+
+#[test]
+fn codex_compaction_queued_cancel_waits_for_post_ack_turn_identity() -> io::Result<()> {
+    let item_start = r#"{"method":"item/started","params":{"threadId":"thread","turnId":"correct","item":{"type":"contextCompaction","id":"summary"}}}"#;
+    for (case, early_start, confirmation) in [
+        ("compaction item", STALE_COMPACT_START, item_start),
+        ("turn start", STALE_COMPACT_START, COMPACT_START),
+        ("same-ID confirmation", COMPACT_START, COMPACT_START),
+    ] {
+        let dir = TempDir::new()?;
+        // Drain the early start before cancel and the empty ACK before confirmation.
+        let steps = format!(
+            r#"{CODEX_AUDIT_THREAD}>
+{early_start}
+{}{}{COMPACT_EMPTY_ACK}
+{}{confirmation}
+>
+{{"id":10,"result":{{}}}}
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"correct","status":"interrupted"}}}}}}
+{}{}"#,
+            audit_list_steps(7),
+            audit_list_steps(8),
+            audit_list_steps(9),
+            audit_finish_steps(11, "next"),
+            audit_list_steps(12),
+        );
+        let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+        audit_connected(&s, "thread")?;
+        let pid = s.pid().expect("live Codex peer");
+        send(&s, C::CompactSession)?;
+        compact_started(&s)?;
+        audit_list(&s)?;
+        send(&s, C::CancelTurn)?;
+        audit_list(&s)?;
+        audit_list(&s).map_err(|error| io::Error::other(format!("{case}: {error}")))?;
+        assert_eq!(next(&s)?, E::CompactionInterrupted, "{case}");
+        assert_eq!(next(&s)?, E::TurnCancelled, "{case}");
+        audit_finish_turn(&s, "next")?;
+        audit_list(&s)?;
+        assert_eq!(s.pid(), Some(pid), "{case}");
+        let frames = trace(&dir, &s)?;
+        assert_rpc_methods(
+            &frames[6..],
+            &[
+                "thread/compact/start",
+                "thread/list",
+                "thread/list",
+                "thread/list",
+                "turn/interrupt",
+                "turn/start",
+                "thread/list",
+            ],
+        );
+        assert_eq!(
+            frames[10]["params"],
+            json!({"threadId":"thread","turnId":"correct"}),
+            "{case}"
+        );
+        shutdown_compaction_peer(&dir, s)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_compaction_replays_scoped_error_after_stale_start_and_empty_ack() -> io::Result<()> {
+    assert_compaction_replays_error(STALE_COMPACT_START, COMPACT_EMPTY_ACK)
+}
+
+#[test]
+fn codex_compaction_replays_scoped_error_after_full_buffer_and_bound_ack() -> io::Result<()> {
+    // MAX_PENDING_REQUESTS (128) terminal errors fill the replay buffer.
+    let stale_errors = (0..128)
+        .map(|index| {
+            json!({
+                "method": "error",
+                "params": {
+                    "threadId": "thread",
+                    "turnId": format!("stale-{index}"),
+                    "willRetry": false,
+                    "error": {"message": "Stale failure"},
+                },
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_compaction_replays_error(&stale_errors, COMPACT_BOUND_ACK)
+}
+
+fn assert_compaction_replays_error(early_events: &str, ack: &str) -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let steps = format!(
+        "{CODEX_AUDIT_THREAD}>\n{early_events}\n{}{COMPACT_FAILURE}\n{ack}\n{}{}",
+        audit_list_steps(7),
+        audit_finish_steps(8, "next"),
+        audit_list_steps(9),
+    );
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+    let pid = s.pid().expect("live Codex peer");
+    send(&s, C::CompactSession)?;
+    compact_started(&s)?;
+    audit_list(&s)?;
+    assert_eq!(next(&s)?, E::CompactionInterrupted);
+    assert_eq!(next(&s)?, status("Compaction failed", false, false));
+    assert_eq!(next(&s)?, E::Error(AiError::PeerError));
+    audit_finish_turn(&s, "next")?;
+    audit_list(&s)?;
+    assert_eq!(s.pid(), Some(pid));
+    assert_rpc_methods(
+        &trace(&dir, &s)?[6..],
+        &[
+            "thread/compact/start",
+            "thread/list",
+            "turn/start",
+            "thread/list",
+        ],
+    );
+    shutdown_compaction_peer(&dir, s)
+}
+
 #[test]
 fn codex_compaction_discards_unretired_stale_events_before_authoritative_ack() -> io::Result<()> {
-    let stale_start =
-        r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"stale"}}}"#;
     let stale_error = r#"{"method":"error","params":{"threadId":"thread","turnId":"stale","error":{"message":"Stale failure"}}}"#;
     let stale_completions = r#"{"method":"item/started","params":{"threadId":"thread","turnId":"stale","item":{"type":"contextCompaction","id":"stale-summary"}}}
 {"method":"item/completed","params":{"threadId":"thread","turnId":"stale","item":{"type":"contextCompaction","id":"stale-summary","summary":"Stale item summary"}}}
@@ -694,23 +828,28 @@ fn codex_compaction_discards_unretired_stale_events_before_authoritative_ack() -
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"stale","status":"completed"}}}"#;
     let thread_retry = r#"{"method":"error","params":{"threadId":"thread","willRetry":true,"error":{"message":"Compaction retry"}}}"#;
     for (case, pre_ack, cancel, expects_retry) in [
-        ("start, then cancel", stale_start.to_owned(), true, false),
+        (
+            "start, then cancel",
+            STALE_COMPACT_START.to_owned(),
+            true,
+            false,
+        ),
         (
             "error, then start and cancel",
-            format!("{stale_error}\n{stale_start}"),
+            format!("{stale_error}\n{STALE_COMPACT_START}"),
             true,
             false,
         ),
         ("error only", stale_error.to_owned(), false, false),
         (
             "stale starts exceed replay capacity before cancel",
-            [stale_start; 129].join("\n"), // MAX_PENDING_REQUESTS (128) plus one.
+            [STALE_COMPACT_START; 129].join("\n"), // MAX_PENDING_REQUESTS (128) plus one.
             true,
             false,
         ),
         (
             "start, error, completions, and thread-scoped retry",
-            format!("{stale_start}\n{stale_error}\n{stale_completions}\n{thread_retry}"),
+            format!("{STALE_COMPACT_START}\n{stale_error}\n{stale_completions}\n{thread_retry}"),
             false,
             true,
         ),

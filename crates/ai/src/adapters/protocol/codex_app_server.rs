@@ -23,6 +23,7 @@ struct EarlyFrame {
     bytes: usize,
     terminal: bool,
     approval_turn: Option<Box<str>>,
+    received_during_cancel: bool,
 }
 
 #[derive(Default)]
@@ -59,11 +60,12 @@ impl EarlyFrames {
             bytes,
             terminal: id.is_none() && is_terminal(method, params),
             approval_turn: approval_turn.map(Into::into),
+            received_during_cancel: false,
         });
         Ok(())
     }
 
-    fn push_compaction(&mut self, method: &str, params: &Value) -> Result<()> {
+    fn push_compaction(&mut self, method: &str, params: &Value, cancelling: bool) -> Result<()> {
         let terminal = method == "thread/compacted" || is_terminal(method, params);
         if !terminal && self.frames.len() == MAX_PENDING_REQUESTS {
             return Ok(());
@@ -79,26 +81,16 @@ impl EarlyFrames {
         {
             return Ok(());
         }
-        if terminal
-            && bytes > MAX_FRAME_BYTES - self.bytes
-            && self
-                .frames
-                .iter()
-                .filter(|frame| frame.terminal)
-                .map(|frame| frame.bytes)
-                .sum::<usize>()
-                > MAX_FRAME_BYTES - bytes
-        {
-            return Ok(());
-        }
         while self.frames.len() == MAX_PENDING_REQUESTS || bytes > MAX_FRAME_BYTES - self.bytes {
             if !terminal {
                 return Ok(());
             }
-            // Keep earlier evidence and terminal events in their original wire order.
-            let Some(index) = self.frames.iter().rposition(|frame| !frame.terminal) else {
-                return Ok(());
-            };
+            // Prefer evicting the latest nonterminal, then the oldest terminal.
+            let index = self
+                .frames
+                .iter()
+                .rposition(|frame| !frame.terminal)
+                .unwrap_or(0);
             self.bytes -= self.frames.remove(index).bytes;
         }
         self.bytes += bytes;
@@ -108,6 +100,7 @@ impl EarlyFrames {
             bytes,
             terminal,
             approval_turn: None,
+            received_during_cancel: cancelling,
         });
         Ok(())
     }
@@ -240,7 +233,15 @@ enum CompactionState {
 
 struct CompactionTarget {
     id: String,
-    provisional: bool,
+    binding: CompactionBinding,
+}
+
+#[derive(Clone, Copy)]
+enum CompactionBinding {
+    EarlyStart,
+    EarlyStartAwaitingConfirmation,
+    LiveStart,
+    Confirmed,
 }
 
 fn compaction_item_update(method: &str, params: &Value) -> bool {
@@ -255,12 +256,18 @@ fn notification_turn_id(params: &Value) -> Option<&str> {
 impl CodexTurn {
     fn target(&self) -> Option<(&str, bool)> {
         match self {
-            Self::Active { id, cancelling }
-            | Self::Compacting {
-                state: CompactionState::Bound(CompactionTarget { id, .. }),
+            Self::Active { id, cancelling } => Some((id, *cancelling)),
+            Self::Compacting {
+                state: CompactionState::Bound(target),
                 cancelling,
                 ..
-            } => Some((id, *cancelling)),
+            } if !matches!(
+                target.binding,
+                CompactionBinding::EarlyStartAwaitingConfirmation
+            ) =>
+            {
+                Some((&target.id, *cancelling))
+            }
             _ => None,
         }
     }
@@ -729,7 +736,10 @@ impl Codex {
     }
 
     fn compact_response(&mut self, r: &mut Wire, result: &Value) -> Result<()> {
-        let CodexTurn::Compacting { state, .. } = &mut self.turn else {
+        let CodexTurn::Compacting {
+            state, cancelling, ..
+        } = &mut self.turn
+        else {
             return Ok(());
         };
         let CompactionState::AwaitingAck(early) = state else {
@@ -751,11 +761,12 @@ impl Codex {
             return self.response(r, Pending::Compact, None);
         }
 
+        let cancelling = *cancelling;
         let early = std::mem::take(early);
         *state = id.map_or(CompactionState::UnboundAfterEmptyAck, |id| {
             CompactionState::Bound(CompactionTarget {
                 id: id.into(),
-                provisional: false,
+                binding: CompactionBinding::Confirmed,
             })
         });
         for frame in early.frames {
@@ -764,7 +775,19 @@ impl Codex {
             }
             let (method, params): (String, Value) =
                 serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-            self.compaction_update(r, &method, &params, notification_turn_id(&params))?;
+            // Legacy peers can send their first start after cancellation and before ACK.
+            let start_binding = if cancelling && !frame.received_during_cancel {
+                CompactionBinding::EarlyStartAwaitingConfirmation
+            } else {
+                CompactionBinding::EarlyStart
+            };
+            self.compaction_update(
+                r,
+                &method,
+                &params,
+                notification_turn_id(&params),
+                start_binding,
+            )?;
         }
         if self.turn_active() && terminal_turn(turn) {
             self.compaction_summary(turn);
@@ -783,6 +806,7 @@ impl Codex {
         method: &str,
         params: &Value,
         id: Option<&str>,
+        start_binding: CompactionBinding,
     ) -> Result<bool> {
         let CodexTurn::Compacting {
             state, cancelling, ..
@@ -790,11 +814,18 @@ impl Codex {
         else {
             return Ok(false);
         };
-        let retry = method == "error" && !is_terminal(method, params);
+        let terminal = is_terminal(method, params);
+        let retry = method == "error" && !terminal;
         if retry && (*cancelling || !matches!(state, CompactionState::Bound(_))) {
             return Ok(false);
         }
         let definitive = method == "thread/compacted" || compaction_item_update(method, params);
+        let binding = if method == "turn/started" {
+            start_binding
+        } else {
+            CompactionBinding::Confirmed
+        };
+        let live_start = matches!(binding, CompactionBinding::LiveStart);
         let mut bound = false;
         if let Some(id) = id {
             match state {
@@ -802,19 +833,42 @@ impl Codex {
                 CompactionState::UnboundAfterEmptyAck => {
                     *state = CompactionState::Bound(CompactionTarget {
                         id: id.into(),
-                        provisional: method == "turn/started",
+                        binding,
                     });
                     bound = true;
                 }
                 CompactionState::Bound(target) if target.id == id => {
-                    if definitive {
-                        target.provisional = false;
+                    if definitive
+                        || (live_start
+                            && matches!(
+                                target.binding,
+                                CompactionBinding::EarlyStart
+                                    | CompactionBinding::EarlyStartAwaitingConfirmation
+                            ))
+                    {
+                        bound = matches!(
+                            target.binding,
+                            CompactionBinding::EarlyStartAwaitingConfirmation
+                        );
+                        target.binding = binding;
                     }
                 }
-                CompactionState::Bound(target) if target.provisional && definitive => {
+                CompactionState::Bound(target)
+                    if match target.binding {
+                        CompactionBinding::EarlyStart => {
+                            // A bare start cannot redirect an interrupt already sent.
+                            definitive || terminal || (live_start && !*cancelling)
+                        }
+                        CompactionBinding::EarlyStartAwaitingConfirmation => {
+                            definitive || terminal || live_start
+                        }
+                        CompactionBinding::LiveStart => definitive,
+                        CompactionBinding::Confirmed => false,
+                    } =>
+                {
                     self.finished_turns
                         .remember(std::mem::replace(&mut target.id, id.into()));
-                    target.provisional = false;
+                    target.binding = binding;
                     r.discard_pending(|pending| matches!(pending, Pending::Interrupt(_)));
                     bound = true;
                 }
@@ -1516,7 +1570,9 @@ impl Client for Codex {
             && thread_matches
             && p["turnId"].is_null()
             && nested_id.is_none();
-        if let CodexTurn::Compacting { state, .. } = &mut self.turn
+        if let CodexTurn::Compacting {
+            state, cancelling, ..
+        } = &mut self.turn
             && id.is_none()
             && (matches!(
                 method,
@@ -1543,9 +1599,9 @@ impl Client for Codex {
                 return Ok(());
             }
             if let CompactionState::AwaitingAck(early) = state {
-                return early.push_compaction(method, p);
+                return early.push_compaction(method, p, *cancelling);
             }
-            if self.compaction_update(r, method, p, turn_id)?
+            if self.compaction_update(r, method, p, turn_id, CompactionBinding::LiveStart)?
                 && self.turn.target().is_some_and(|(_, cancelling)| cancelling)
             {
                 self.interrupt(r)?;
@@ -2406,7 +2462,15 @@ mod tests {
         };
         *state = CompactionState::Bound(CompactionTarget {
             id: "run".into(),
-            provisional: true,
+            binding: CompactionBinding::EarlyStartAwaitingConfirmation,
+        });
+        assert!(!codex.interrupt_is_current(2));
+        let CodexTurn::Compacting { state, .. } = &mut codex.turn else {
+            panic!("expected compaction");
+        };
+        *state = CompactionState::Bound(CompactionTarget {
+            id: "run".into(),
+            binding: CompactionBinding::LiveStart,
         });
         assert!(!codex.interrupt_is_current(1));
         assert!(codex.interrupt_is_current(2));
@@ -2550,23 +2614,27 @@ mod tests {
         let mut early = EarlyFrames::default();
         let stale = json!({"threadId":"thread","turn":{"id":"stale"}});
         for _ in 0..=MAX_PENDING_REQUESTS {
-            early.push_compaction("turn/started", &stale)?;
+            early.push_compaction("turn/started", &stale, false)?;
         }
         assert_eq!(early.frames.len(), 1);
 
         for index in 1..MAX_PENDING_REQUESTS {
-            early.push_compaction("turn/started", &json!({"turn":{"id":index.to_string()}}))?;
+            early.push_compaction(
+                "turn/started",
+                &json!({"turn":{"id":index.to_string()}}),
+                false,
+            )?;
         }
         assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
         let bytes_before_overflow = early.bytes;
-        early.push_compaction("turn/started", &json!({"turn":{"id":"extra"}}))?;
+        early.push_compaction("turn/started", &json!({"turn":{"id":"extra"}}), false)?;
         assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
         assert_eq!(early.bytes, bytes_before_overflow);
 
         let completed = json!({"turn":{"id":"correct","status":"completed"}});
         let compacted = json!({"turnId":"correct","summary":"Retained"});
-        early.push_compaction("turn/completed", &completed)?;
-        early.push_compaction("thread/compacted", &compacted)?;
+        early.push_compaction("turn/completed", &completed, false)?;
+        early.push_compaction("thread/compacted", &compacted, false)?;
         assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
         assert_eq!(
             early.bytes,
@@ -2574,57 +2642,100 @@ mod tests {
         );
         assert!(early.bytes <= MAX_FRAME_BYTES);
         for (frame, expected) in early.frames[MAX_PENDING_REQUESTS - 2..].iter().zip([
-            ("turn/completed", completed),
-            ("thread/compacted", compacted),
+            ("turn/completed", &completed),
+            ("thread/compacted", &compacted),
         ]) {
             let (method, params): (String, Value) =
                 serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-            assert_eq!((method.as_str(), params), expected);
+            assert_eq!((method.as_str(), &params), expected);
+            assert!(frame.terminal);
+        }
+
+        for index in 1..MAX_PENDING_REQUESTS {
+            early.push_compaction(
+                "thread/compacted",
+                &json!({"turnId":index.to_string()}),
+                false,
+            )?;
+        }
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(
+            early.bytes,
+            early
+                .frames
+                .iter()
+                .map(|frame| frame.payload.len())
+                .sum::<usize>()
+        );
+        for (index, frame) in early.frames.iter().enumerate() {
+            let (method, params): (String, Value) =
+                serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
+            assert_eq!(method, "thread/compacted");
+            if index == 0 {
+                assert_eq!(params, compacted);
+            } else {
+                assert_eq!(params, json!({"turnId":index.to_string()}));
+            }
             assert!(frame.terminal);
         }
         Ok(())
     }
 
     #[test]
-    fn compaction_buffer_keeps_existing_frames_when_terminal_cannot_fit() -> Result<()> {
+    fn compaction_buffer_evicts_nonterminals_then_oldest_terminal_at_byte_limit() -> Result<()> {
         let mut early = EarlyFrames::default();
         let method = "thread/compacted";
+        early.push_compaction(method, &json!({"turnId":"oldest"}), false)?;
+        let oldest_bytes = early.bytes;
         early.push_compaction(
-            method,
-            &json!({"turnId":"first","summary":"x".repeat(MAX_FRAME_BYTES / 2)}),
+            "turn/started",
+            &json!({"threadId":"thread","turn":{"id":"pending"}}),
+            false,
         )?;
-        let terminal_bytes = early.bytes;
-        early.push_compaction("turn/started", &json!({"turn":{"id":"next"}}))?;
-        let original_bytes = early.bytes;
+        let pending_bytes = early.bytes - oldest_bytes;
+        let assert_buffer =
+            |early: &EarlyFrames, expected_bytes, expected: &[(&str, bool)]| -> Result<()> {
+                assert_eq!(early.bytes, expected_bytes);
+                assert_eq!(early.frames.len(), expected.len());
+                assert_eq!(
+                    early.bytes,
+                    early.frames.iter().map(|frame| frame.bytes).sum::<usize>()
+                );
+                for (frame, (expected_id, terminal)) in early.frames.iter().zip(expected) {
+                    let (_, params): (String, Value) =
+                        serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
+                    assert_eq!(notification_turn_id(&params), Some(*expected_id));
+                    assert_eq!(frame.terminal, *terminal);
+                    assert_eq!(frame.bytes, frame.payload.len());
+                }
+                Ok(())
+            };
 
-        let mut incoming = json!({"turnId":"next","summary":""});
-        let overhead = serde_json::to_vec(&(method, &incoming))
+        let mut fill = json!({"turnId":"fill","summary":""});
+        let overhead = serde_json::to_vec(&(method, &fill))
             .map_err(|_| INVALID)?
             .len();
-        let remaining_summary_bytes = MAX_FRAME_BYTES - terminal_bytes - overhead;
-        incoming["summary"] = Value::String("x".repeat(remaining_summary_bytes + 1));
-        early.push_compaction(method, &incoming)?;
+        fill["summary"] = Value::String("x".repeat(MAX_FRAME_BYTES - early.bytes - overhead));
+        early.push_compaction(method, &fill, false)?;
+        let full = [("oldest", true), ("pending", false), ("fill", true)];
+        assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
 
-        assert_eq!(early.bytes, original_bytes);
-        assert!(
-            early
-                .frames
-                .iter()
-                .map(|frame| frame.terminal)
-                .eq([true, false])
-        );
+        fill["turnId"] = json!("skip");
+        fill["summary"] = Value::String("x".repeat(MAX_FRAME_BYTES - overhead + 1));
+        early.push_compaction(method, &fill, false)?;
+        assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
 
-        incoming["summary"] = Value::String("x".repeat(remaining_summary_bytes));
-        early.push_compaction(method, &incoming)?;
-        assert_eq!(early.bytes, MAX_FRAME_BYTES);
-        assert!(
-            early
-                .frames
-                .iter()
-                .map(|frame| frame.terminal)
-                .eq([true, true])
-        );
-        Ok(())
+        let mut newest = json!({"turnId":"newest","summary":""});
+        let overhead = serde_json::to_vec(&(method, &newest))
+            .map_err(|_| INVALID)?
+            .len();
+        newest["summary"] = Value::String("x".repeat(pending_bytes + 1 - overhead));
+        early.push_compaction(method, &newest, false)?;
+        assert_buffer(
+            &early,
+            MAX_FRAME_BYTES - oldest_bytes + 1,
+            &[("fill", true), ("newest", true)],
+        )
     }
 
     #[test]

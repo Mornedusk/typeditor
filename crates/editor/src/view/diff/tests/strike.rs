@@ -5,6 +5,77 @@ const BEFORE: &str = "Unchanged before.\n";
 const AFTER: &str = "Unchanged after.\n";
 const REPLACEMENT: &str = "#let updated = 1\nUpdated source.\n";
 
+#[test]
+fn wrapped_deletion_strikes_have_uniform_device_pixel_thickness() {
+    let source = "Updated source.\n";
+    let deleted = "螺旋波等离子体模式转化与光谱测量数据分析".repeat(12);
+    let (_app, mut visual, editor) = mounted(source);
+    visual.simulate_resize(size(px(360.), px(650.)));
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            // An odd row step alternates between half-pixel phases at 150%.
+            v.palette.metrics.editor_line_height = 21.;
+            v.set_soft_wrap(true, w, cx);
+            v.set_applied_diff(vec![applied_hunk(source, 1, 0..0, &deleted)], w, cx);
+        });
+    });
+
+    for (scale, thickness) in [(1., 1.), (1.25, 1.), (1.5, 1.), (1.75, 1.), (2., 2.)] {
+        visual.simulate_scale_factor_change(scale);
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            assert_eq!(w.scale_factor(), scale);
+            let v = editor.read(cx);
+            let viewport = v.projection.viewport;
+            let mut projected_text = String::new();
+            let mut expected_tops = Vec::new();
+            for (row, top) in v
+                .projection
+                .rows()
+                .take_while(|(row, _)| row.kind == RowKind::Deleted(1))
+            {
+                assert_eq!(row.height, 21., "row step at {scale}x");
+                assert!(top >= viewport.top() && top + px(row.height) <= viewport.bottom());
+                for piece in &row.pieces {
+                    let Ink::Text(line, _) = &piece.ink else {
+                        panic!("expected shaped deleted text at {scale}x");
+                    };
+                    projected_text.push_str(line.text.as_str());
+                }
+                let y = top + px(row.baseline) - px(v.palette.metrics.editor_font_size) * 0.33;
+                expected_tops.push((f32::from(y) * scale).round());
+            }
+            assert_eq!(projected_text, deleted, "deleted line at {scale}x");
+            assert!(expected_tops.len() >= 6, "wrapped rows at {scale}x");
+
+            let red = gpui::solid_background(rgb(v.palette.ui.diagnostic_error));
+            let viewport_left = viewport.scale(scale).left().0.floor();
+            let strikes: Vec<_> = w
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background == red && quad.bounds.right().0 > viewport_left)
+                .collect();
+            assert_eq!(
+                strikes.len(),
+                expected_tops.len(),
+                "strike count at {scale}x"
+            );
+            for (index, (strike, expected_top)) in strikes.iter().zip(expected_tops).enumerate() {
+                let top = strike.bounds.top().0;
+                let bottom = strike.bounds.bottom().0;
+                assert_eq!(bottom - top, thickness, "row {index} at {scale}x");
+                assert!(
+                    (top - expected_top).abs() <= 1e-4
+                        && (bottom - (expected_top + thickness)).abs() <= 1e-4,
+                    "row {index} at {scale}x: device edges {top}..{bottom}, expected {}..{}",
+                    expected_top,
+                    expected_top + thickness,
+                );
+            }
+        });
+    }
+}
+
 struct Fixture<'a> {
     name: &'a str,
     deleted: &'a str,

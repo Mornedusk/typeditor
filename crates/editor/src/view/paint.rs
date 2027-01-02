@@ -905,9 +905,14 @@ impl<'a> ContentPaint<'a> {
     }
 
     fn paint_strike(&self, left: Pixels, width: Pixels, baseline: Pixels, window: &mut Window) {
-        let y = baseline - self.frame.font_size * 0.33;
+        let scale = window.scale_factor().max(1.0);
+        let thickness_dev = scale.floor().max(1.0);
+        let y_dev = (f32::from(baseline - self.frame.font_size * 0.33) * scale).round();
         window.paint_quad(fill(
-            Bounds::new(point(left, y), size(width, px(1.))),
+            Bounds::new(
+                point(left, px(y_dev / scale)),
+                size(width, px(thickness_dev / scale)),
+            ),
             rgb(self.palette.ui.diagnostic_error),
         ));
     }

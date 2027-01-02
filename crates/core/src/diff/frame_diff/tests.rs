@@ -14,6 +14,11 @@ use typst_syntax::{Source, Span};
 const PAGE: &str = "#set page(width: 240pt, height: 180pt, margin: 20pt)\n\
     #set text(font: \"Libertinus Serif\", fallback: false, size: 11pt)\n";
 
+const MATH_PAGE: &str = "#set page(width: 720pt, height: 960pt, margin: 24pt)\n\
+    #set text(font: \"Libertinus Serif\", fallback: false)\n";
+const SUM_BEFORE: &str = "$ sum_(i=1)^N E_i $";
+const SUM_AFTER: &str = "$ sum_(i=1)^M E_i $";
+
 struct Project {
     vfs: Vfs,
     _dir: tempfile::TempDir,
@@ -620,6 +625,8 @@ fn cases_keep_separate_marks_for_each_branch_and_a_clear_gap() {
         let selected = |glyph: &GlyphProbe<'_>| {
             source_selects(glyph, document, &exponent) || source_selects(glyph, document, &variable)
         };
+        let slice = replacement_slices(&plan)[usize::from(!old_side)];
+        assert_math_enclosed("cases", slice, &probes, None);
         assert_eq!(probes.iter().filter(|g| selected(g)).count(), 2);
         let mut boxes = marks(&plan, old_side);
         assert_glyph_boxes(&boxes, &probes, selected, 2);
@@ -652,6 +659,16 @@ fn retained_letter_keeps_deletions_and_insertions_separate() {
     }
 }
 
+fn repeat_page(document: &PagedDocument, count: usize) -> PagedDocument {
+    let [page] = document.pages() else {
+        panic!("expected one fixture page");
+    };
+    PagedDocument::new(
+        std::iter::repeat_n(page.clone(), count).collect(),
+        Default::default(),
+    )
+}
+
 #[test]
 fn bulk_deletions_preserve_retained_letter_on_all_3000_pages() {
     const PAGE_COUNT: u32 = 3000;
@@ -659,17 +676,8 @@ fn bulk_deletions_preserve_retained_letter_on_all_3000_pages() {
     let project = Project::new(&[]);
     let before = project.compile(&format!("{PAGE}ABCDE#linebreak()ABCDE#linebreak()ABCDE"));
     let after = project.compile(&format!("{PAGE}ACE#linebreak()ACE#linebreak()ACE"));
-    let repeat_page = |document: &PagedDocument| {
-        let [page] = document.pages() else {
-            panic!("expected one fixture page");
-        };
-        PagedDocument::new(
-            (0..PAGE_COUNT).map(|_| page.clone()).collect(),
-            Default::default(),
-        )
-    };
-    let before_doc = repeat_page(&before.doc);
-    let after_doc = repeat_page(&after.doc);
+    let before_doc = repeat_page(&before.doc, PAGE_COUNT as usize);
+    let after_doc = repeat_page(&after.doc, PAGE_COUNT as usize);
     let plan = frame_diff(
         &before_doc,
         &after_doc,
@@ -778,41 +786,120 @@ fn reflowed_deletions_use_retained_glyphs_from_the_original_page() {
 #[test]
 fn summation_marks_only_the_upper_limit() {
     let project = Project::new(&[]);
-    let old = format!("{PAGE}$ sum_(i=1)^N E_i $");
-    let new = old.replace("^N", "^M");
-    let before = project.compile(&old);
-    let after = project.compile(&new);
-    let plan = compare(&before, &after, &[]);
-    let [old_slice, new_slice] = replacement_slices(&plan);
-    for (document, slice, source, limit, changed) in [
-        (&before, old_slice, &old, "^N", "𝑁"),
-        (&after, new_slice, &new, "^M", "𝑀"),
-    ] {
-        let limit = byte_range(source, limit);
-        let bytes = limit.start + 1..limit.end;
-        let probes = glyphs(&document.doc.pages()[0].frame);
-        assert_math_enclosed(slice, &probes, None);
-        let mut rendered = probes.iter().map(|glyph| glyph.text).collect::<Vec<_>>();
-        rendered.sort_unstable();
-        let mut expected = ["∑", "𝑖", "=", "1", "𝐸", "𝑖", changed];
-        expected.sort_unstable();
-        assert_eq!(rendered, expected);
-        let selected = |glyph: &GlyphProbe<'_>| source_selects(glyph, document, &bytes);
-        assert_eq!(
-            probes
-                .iter()
-                .filter(|g| selected(g))
-                .map(|g| g.text)
-                .collect::<Vec<_>>(),
-            [changed]
-        );
-        assert_glyph_boxes(
-            &slice.marks.iter().collect::<Vec<_>>(),
-            &probes,
-            selected,
-            1,
-        );
+    for size in [6, 11, 60, 120] {
+        let setup = math_setup(size);
+        let old = format!("{setup}{SUM_BEFORE}");
+        let new = format!("{setup}{SUM_AFTER}");
+        let before = project.compile(&old);
+        let after = project.compile(&new);
+        let plan = compare(&before, &after, &[]);
+        let [old_slice, new_slice] = replacement_slices(&plan);
+        for (document, slice, source, limit, changed) in [
+            (&before, old_slice, &old, "^N", "𝑁"),
+            (&after, new_slice, &new, "^M", "𝑀"),
+        ] {
+            let limit = byte_range(source, limit);
+            let bytes = limit.start + 1..limit.end;
+            let probes = glyphs(&document.doc.pages()[0].frame);
+            assert_math_enclosed(
+                &format!("summation {size}pt {changed}"),
+                slice,
+                &probes,
+                None,
+            );
+            let mut rendered = probes.iter().map(|glyph| glyph.text).collect::<Vec<_>>();
+            rendered.sort_unstable();
+            let mut expected = ["∑", "𝑖", "=", "1", "𝐸", "𝑖", changed];
+            expected.sort_unstable();
+            assert_eq!(rendered, expected);
+            let selected = |glyph: &GlyphProbe<'_>| source_selects(glyph, document, &bytes);
+            assert_eq!(
+                probes
+                    .iter()
+                    .filter(|g| selected(g))
+                    .map(|g| g.text)
+                    .collect::<Vec<_>>(),
+                [changed]
+            );
+            assert_glyph_boxes(
+                &slice.marks.iter().collect::<Vec<_>>(),
+                &probes,
+                selected,
+                1,
+            );
+        }
     }
+}
+
+// cargo test --release --locked -p typeditor-core --all-features --lib bench_frame_diff_3000_summations -- --ignored --nocapture
+#[test]
+#[ignore = "release timing probe"]
+fn bench_frame_diff_3000_summations() {
+    use std::{hint::black_box, time::Instant};
+
+    const PAGES: usize = 3000;
+    const WARMUPS: usize = 2;
+    const RUNS: usize = 12;
+
+    let project = Project::new(&[]);
+    let before = project.compile(&format!("{PAGE}{SUM_BEFORE}"));
+    let after = project.compile(&format!("{PAGE}{SUM_AFTER}"));
+    let before_doc = repeat_page(&before.doc, PAGES);
+    let after_doc = repeat_page(&after.doc, PAGES);
+    let run = || {
+        let (before, after) = black_box((&before_doc, &after_doc));
+        black_box(frame_diff(before, after, &[], &|_| None, &|_| None))
+    };
+
+    for _ in 0..WARMUPS {
+        drop(run());
+    }
+    let samples_ms: [_; RUNS] = std::array::from_fn(|_| {
+        let start = Instant::now();
+        drop(run());
+        start.elapsed().as_secs_f64() * 1000.0
+    });
+
+    // Verify every page separately so the assertions stay outside the samples.
+    let plan = run();
+    assert_eq!((plan.pages.len(), plan.side_by_side.len()), (PAGES, PAGES));
+    assert_eq!(
+        (plan.change_count, plan.deleted_marks, plan.added_marks),
+        (PAGES, PAGES, PAGES)
+    );
+    for (index, (page, pair)) in plan.pages.iter().zip(&plan.side_by_side).enumerate() {
+        let number = index as u32 + 1;
+        let [
+            PageBand::Untouched { .. },
+            PageBand::Change {
+                before: Some(old),
+                after: Some(new),
+                ..
+            },
+            PageBand::Untouched { .. },
+        ] = page.bands.as_slice()
+        else {
+            panic!("expected one replacement band on page {number}");
+        };
+        assert_eq!(page.after_page_1based, Some(number));
+        assert_eq!(pair.before_page_1based, Some(number));
+        assert_eq!(pair.after_page_1based, Some(number));
+        assert_eq!((old.page_1based, new.page_1based), (number, number));
+        assert_eq!((old.marks.len(), new.marks.len()), (1, 1));
+        assert_eq!(pair.before_marks, old.marks);
+        assert_eq!(pair.after_marks, new.marks);
+        assert_eq!(old.marks[0].kind, VisualMarkKind::Glyph);
+        assert_eq!(new.marks[0].kind, VisualMarkKind::Glyph);
+    }
+    drop(plan);
+
+    let mut sorted = samples_ms;
+    sorted.sort_unstable_by(f64::total_cmp);
+    let median = sorted[(RUNS - 1) / 2].midpoint(sorted[RUNS / 2]);
+    eprintln!(
+        "frame_diff on {PAGES} repeated summation edits: median {median:.3} ms \
+         ({RUNS} runs, {WARMUPS} warmups), samples {samples_ms:.3?} ms"
+    );
 }
 
 fn replacement_slices(plan: &FrameDiffPlan) -> [&BandSlice; 2] {
@@ -838,24 +925,48 @@ fn replacement_slices(plan: &FrameDiffPlan) -> [&BandSlice; 2] {
     [before, after]
 }
 
-fn assert_math_enclosed(slice: &BandSlice, probes: &[GlyphProbe<'_>], bar: Option<Rect>) {
-    for (label, bounds) in probes
+fn math_setup(size: u32) -> String {
+    if size == 11 {
+        PAGE.to_owned()
+    } else {
+        format!("{MATH_PAGE}#set text(size: {size}pt)\n")
+    }
+}
+
+fn vertical_extents(
+    probes: &[GlyphProbe<'_>],
+    bounds: impl Fn(&GlyphProbe<'_>) -> Rect,
+) -> Range<f64> {
+    assert!(!probes.is_empty(), "expected visible fixture glyphs");
+    let mut top = f64::INFINITY;
+    let mut bottom = f64::NEG_INFINITY;
+    for rect in probes.iter().map(bounds) {
+        top = top.min(rect.min.y.to_pt());
+        bottom = bottom.max(rect.max.y.to_pt());
+    }
+    top..bottom
+}
+
+fn assert_math_enclosed(
+    fixture: &str,
+    slice: &BandSlice,
+    probes: &[GlyphProbe<'_>],
+    bar: Option<Rect>,
+) {
+    for (kind, text, bounds) in probes
         .iter()
-        .map(|glyph| {
-            (
-                glyph.text,
-                Rect::new(
-                    glyph.ink.min.min(glyph.logical.min),
-                    glyph.ink.max.max(glyph.logical.max),
-                ),
-            )
+        .flat_map(|glyph| {
+            [
+                ("ink", glyph.text, glyph.ink),
+                ("logical", glyph.text, glyph.logical),
+            ]
         })
-        .chain(bar.map(|bounds| ("fraction bar", bounds)))
+        .chain(bar.map(|bounds| ("stroke", "fraction bar", bounds)))
     {
         let (top, bottom) = (bounds.min.y.to_pt(), bounds.max.y.to_pt());
         assert!(
             slice.y0_pt <= top + 0.01 && bottom <= slice.y1_pt + 0.01,
-            "{label:?} spans {top}..{bottom}, outside band {}..{}",
+            "{fixture}: {text:?} {kind} spans {top}..{bottom}, outside band {}..{}",
             slice.y0_pt,
             slice.y1_pt
         );
@@ -867,77 +978,186 @@ fn fraction_band_encloses_the_numerator_bar_and_denominator() {
     use typst::visualize::Geometry;
 
     let project = Project::new(&[]);
-    let before = project.compile(&format!("{PAGE}$ (a + 1) / b $"));
-    let after = project.compile(&format!("{PAGE}$ (a + 2) / b $"));
-    let plan = compare(&before, &after, &[]);
-    let [old, new] = replacement_slices(&plan);
-    for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
-        let frame = &document.doc.pages()[0].frame;
-        let probes = glyphs(frame);
-        let mut bars = Vec::new();
-        positioned(frame, Point::zero(), &mut |origin, item| {
-            if let FrameItem::Shape(shape, _) = item {
-                let Geometry::Line(end) = &shape.geometry else {
-                    panic!("expected the fraction bar to be a line");
-                };
-                let stroke = shape.stroke.as_ref().expect("visible fraction bar");
-                assert!(end.x.to_pt() > 0.0 && end.y.to_pt() == 0.0);
-                assert!(stroke.thickness.to_pt() > 0.0);
-                let bounds = shape.geometry.bbox(Some(stroke));
-                bars.push(Rect::new(origin + bounds.min, origin + bounds.max));
-            }
-        });
-        let [bar] = bars.as_slice() else {
-            panic!("expected exactly one fraction bar");
-        };
-        let [a, plus, digit, b] = probes.as_slice() else {
-            panic!("expected three numerator glyphs and one denominator glyph");
-        };
-        assert_eq!(
-            [a.text, plus.text, digit.text, b.text],
-            ["𝑎", "+", changed, "𝑏"]
-        );
-        assert!(probes[..3].iter().all(|glyph| glyph.ink.max.y < bar.min.y));
-        assert!(bar.max.y < b.ink.min.y);
-        assert_math_enclosed(slice, &probes, Some(*bar));
-        assert_glyph_boxes(
-            &slice.marks.iter().collect::<Vec<_>>(),
-            &probes,
-            |g| g.text == changed,
-            1,
-        );
+    for size in [6, 11, 20, 120] {
+        let setup = math_setup(size);
+        let before = project.compile(&format!("{setup}$ (a + 1) / b $"));
+        let after = project.compile(&format!("{setup}$ (a + 2) / b $"));
+        let plan = compare(&before, &after, &[]);
+        let [old, new] = replacement_slices(&plan);
+        for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
+            let frame = &document.doc.pages()[0].frame;
+            let probes = glyphs(frame);
+            let mut bars = Vec::new();
+            positioned(frame, Point::zero(), &mut |origin, item| {
+                if let FrameItem::Shape(shape, _) = item {
+                    let Geometry::Line(end) = &shape.geometry else {
+                        panic!("expected the fraction bar to be a line");
+                    };
+                    let stroke = shape.stroke.as_ref().expect("visible fraction bar");
+                    assert!(end.x.to_pt() > 0.0 && end.y.to_pt() == 0.0);
+                    assert!(stroke.thickness.to_pt() > 0.0);
+                    let bounds = shape.geometry.bbox(Some(stroke));
+                    bars.push(Rect::new(origin + bounds.min, origin + bounds.max));
+                }
+            });
+            let [bar] = bars.as_slice() else {
+                panic!("expected exactly one fraction bar");
+            };
+            let [a, plus, digit, b] = probes.as_slice() else {
+                panic!("expected three numerator glyphs and one denominator glyph");
+            };
+            assert_eq!(
+                [a.text, plus.text, digit.text, b.text],
+                ["𝑎", "+", changed, "𝑏"]
+            );
+            assert!(probes[..3].iter().all(|glyph| glyph.ink.max.y < bar.min.y));
+            assert!(bar.max.y < b.ink.min.y);
+            assert_math_enclosed(
+                &format!("fraction {size}pt {changed}"),
+                slice,
+                &probes,
+                Some(*bar),
+            );
+            assert_glyph_boxes(
+                &slice.marks.iter().collect::<Vec<_>>(),
+                &probes,
+                |g| g.text == changed,
+                1,
+            );
+        }
     }
 }
 
 #[test]
 fn second_line_edit_keeps_the_gap_before_the_next_paragraph() {
     let project = Project::new(&[]);
-    let old = format!("{PAGE}A#linebreak()1\n\nZ");
-    let before = project.compile(&old);
-    let after = project.compile(&old.replace("linebreak()1", "linebreak()2"));
+    for spacing in ["", "#set par(spacing: 0.6em)\n"] {
+        let old = format!("{PAGE}{spacing}A#linebreak()1\n\nZ");
+        let before = project.compile(&old);
+        let after = project.compile(&old.replace("linebreak()1", "linebreak()2"));
+        let plan = compare(&before, &after, &[]);
+        let [old, new] = replacement_slices(&plan);
+        for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
+            let probes = glyphs(&document.doc.pages()[0].frame);
+            let [first, digit, following] = probes.as_slice() else {
+                panic!("expected a two-line paragraph followed by one more paragraph");
+            };
+            assert_eq!(
+                [first.text, digit.text, following.text],
+                ["A", changed, "Z"]
+            );
+            assert!(first.line_y < digit.line_y && digit.line_y < following.line_y);
+            let edited_bottom = digit.logical.max.y.to_pt();
+            let next_top = following.logical.min.y.to_pt();
+            assert!(
+                edited_bottom < next_top,
+                "fixture must have a genuine paragraph gap"
+            );
+            assert!(edited_bottom <= slice.y1_pt + 0.01);
+            assert!(
+                slice.y1_pt < next_top,
+                "the next paragraph must remain untouched"
+            );
+            assert_glyph_boxes(
+                &slice.marks.iter().collect::<Vec<_>>(),
+                &probes,
+                |g| g.text == changed,
+                1,
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_paragraph_edit_leaves_the_second_paragraph_untouched() {
+    let project = Project::new(&[]);
+    let setup = format!("{PAGE}#set par(leading: 2pt, spacing: 2.5pt)\n");
+    let before = project.compile(&format!("{setup}First1\n\nSecond"));
+    let after = project.compile(&format!("{setup}First2\n\nSecond"));
+    let plan = compare(&before, &after, &[]);
+    let [old, new] = replacement_slices(&plan);
+    let Some(PageBand::Untouched { y0_pt, y1_pt, .. }) = plan.pages[0].bands.last() else {
+        panic!("expected an untouched band after the edited paragraph");
+    };
+
+    for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let [first, ..] = probes.as_slice() else {
+            panic!("expected visible fixture text");
+        };
+        let (edited, following) =
+            probes.split_at(probes.partition_point(|g| g.line_y == first.line_y));
+        assert_eq!(
+            edited.iter().map(|g| g.text).collect::<String>(),
+            format!("First{changed}")
+        );
+        assert_eq!(
+            following.iter().map(|g| g.text).collect::<String>(),
+            "Second"
+        );
+
+        let old_logical_bottom = vertical_extents(edited, |g| g.logical).end;
+        let next_logical_top = vertical_extents(following, |g| g.logical).start;
+        assert!(
+            next_logical_top < old_logical_bottom,
+            "logical lines overlap"
+        );
+        let seam = old_logical_bottom.midpoint(next_logical_top);
+        let old_ink = vertical_extents(edited, |g| g.ink);
+        let next_ink = vertical_extents(following, |g| g.ink);
+        assert!(slice.y0_pt <= old_ink.start && old_ink.end <= slice.y1_pt);
+        assert!(slice.y1_pt < next_ink.start);
+        assert!(*y0_pt <= next_ink.start && next_ink.end <= *y1_pt);
+        near(slice.y1_pt, seam);
+        near(*y0_pt, seam);
+
+        let [mark] = slice.marks.as_slice() else {
+            panic!("expected one digit mark");
+        };
+        let digit = edited.last().expect("changed digit");
+        assert_eq!(digit.text, changed);
+        assert_eq!(mark.kind, VisualMarkKind::Glyph);
+        for glyph in &probes {
+            assert_eq!(contains(mark, glyph.center()), std::ptr::eq(glyph, digit));
+        }
+        near(mark.rect_pt.x, digit.logical.min.x.to_pt());
+        near(
+            mark.rect_pt.width,
+            (digit.logical.max.x - digit.logical.min.x).to_pt(),
+        );
+        near(mark.rect_pt.y, digit.logical.min.y.to_pt());
+        near(bottom(mark), seam);
+    }
+}
+
+#[test]
+fn adjacent_text_stays_outside_the_display_integral_band() {
+    let project = Project::new(&[]);
+    let setup = math_setup(40);
+    let before = project.compile(&format!("{setup}QQQ\n\n$ integral_0^1 x $\n\nZZZ"));
+    let after = project.compile(&format!("{setup}QQQ\n\n$ integral_0^2 x $\n\nZZZ"));
     let plan = compare(&before, &after, &[]);
     let [old, new] = replacement_slices(&plan);
     for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
         let probes = glyphs(&document.doc.pages()[0].frame);
-        let [first, digit, following] = probes.as_slice() else {
-            panic!("expected a two-line paragraph followed by one more paragraph");
+        let [q1, q2, q3, math @ .., z1, z2, z3] = probes.as_slice() else {
+            panic!("expected display math between two text paragraphs");
         };
-        assert_eq!(
-            [first.text, digit.text, following.text],
-            ["A", changed, "Z"]
-        );
-        assert!(first.line_y < digit.line_y && digit.line_y < following.line_y);
-        let edited_bottom = digit.logical.max.y.to_pt();
-        let next_top = following.logical.min.y.to_pt();
-        assert!(
-            edited_bottom < next_top,
-            "fixture must have a genuine paragraph gap"
-        );
-        assert!(edited_bottom <= slice.y1_pt + 0.01);
-        assert!(
-            slice.y1_pt < next_top,
-            "the next paragraph must remain untouched"
-        );
+        assert_eq!([q1.text, q2.text, q3.text], ["Q"; 3]);
+        assert_eq!([z1.text, z2.text, z3.text], ["Z"; 3]);
+        let mut rendered = math.iter().map(|g| g.text).collect::<Vec<_>>();
+        rendered.sort_unstable();
+        let mut expected = ["∫", "0", changed, "𝑥"];
+        expected.sort_unstable();
+        assert_eq!(rendered, expected);
+
+        let preceding = &probes[..3];
+        let following = &probes[probes.len() - 3..];
+        assert!(vertical_extents(preceding, |g| g.logical).end < slice.y0_pt);
+        assert!(vertical_extents(preceding, |g| g.ink).end < slice.y0_pt);
+        assert!(slice.y1_pt < vertical_extents(following, |g| g.logical).start);
+        assert!(slice.y1_pt < vertical_extents(following, |g| g.ink).start);
+        assert_math_enclosed("40pt integral", slice, math, None);
         assert_glyph_boxes(
             &slice.marks.iter().collect::<Vec<_>>(),
             &probes,
@@ -971,13 +1191,13 @@ fn retained_operator_connects_edits_to_both_summation_limits() {
             ["∑", changed[0], changed[1], "𝐸", "𝑖"]
         );
         // The edited limits alone exceed the old join distance of two 4 pt
-        // pads plus 10 pt. The retained operator's ink bridges both gaps.
+        // pads plus 10 pt. The operator remains separated from both limits.
         assert!(lower.logical.min.y.to_pt() - upper.logical.max.y.to_pt() > 18.0);
         let upper_gap = operator.ink.min.y.to_pt() - upper.logical.max.y.to_pt();
         let lower_gap = lower.logical.min.y.to_pt() - operator.ink.max.y.to_pt();
-        assert!((0.0..=3.5).contains(&upper_gap));
-        assert!((0.0..=3.5).contains(&lower_gap));
-        assert_math_enclosed(slice, &probes, None);
+        assert!(upper_gap > 0.0);
+        assert!(lower_gap > 0.0);
+        assert_math_enclosed("summation 40pt, both limits", slice, &probes, None);
         assert_glyph_boxes(
             &slice.marks.iter().collect::<Vec<_>>(),
             &probes,
@@ -990,16 +1210,41 @@ fn retained_operator_connects_edits_to_both_summation_limits() {
 #[test]
 fn tables_and_matrices_mark_only_the_changed_cell_glyph() {
     let project = Project::new(&[]);
-    for body in [
-        "#table(columns: (60pt, 60pt, 60pt), [Alpha], [Beta], [Gamma], [Delta], [R7Q], [Omega])",
-        "$ mat(1, 2; 7, 4) $",
+    for (size, body, fixture) in [
+        (
+            11,
+            "#table(columns: (60pt, 60pt, 60pt), [Alpha], [Beta], [Gamma], [Delta], [R7Q], [Omega])",
+            "table",
+        ),
+        (
+            11,
+            "#table(columns: 2, stroke: none, row-gutter: 40pt, [Alpha], [Beta], [R7Q], [Omega])",
+            "table without strokes",
+        ),
+        (11, "$ mat(1, 2; 7, 4) $", "matrix"),
+        (120, "$ cases(1, x) $", "120pt cases"),
     ] {
-        let before = project.compile(&format!("{PAGE}{body}"));
-        let after = project.compile(&format!("{PAGE}{}", body.replace('7', "8")));
+        let setup = math_setup(size);
+        let (old_digit, new_digit) = if size == 120 { ("1", "2") } else { ("7", "8") };
+        let before = project.compile(&format!("{setup}{body}"));
+        let after = project.compile(&format!("{setup}{}", body.replace(old_digit, new_digit)));
         let plan = compare(&before, &after, &[]);
-        for (document, old_side, expected) in [(&before, true, "7"), (&after, false, "8")] {
+        let [old, new] = replacement_slices(&plan);
+        for (document, slice, expected) in [(&before, old, old_digit), (&after, new, new_digit)] {
             let probes = glyphs(&document.doc.pages()[0].frame);
-            assert_glyph_boxes(&marks(&plan, old_side), &probes, |g| g.text == expected, 1);
+            if size == 120 {
+                assert!(
+                    probes.iter().any(|glyph| glyph.text == "{"),
+                    "visible cases brace"
+                );
+            }
+            assert_math_enclosed(fixture, slice, &probes, None);
+            assert_glyph_boxes(
+                &slice.marks.iter().collect::<Vec<_>>(),
+                &probes,
+                |g| g.text == expected,
+                1,
+            );
         }
     }
 }

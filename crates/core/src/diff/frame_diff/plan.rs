@@ -20,16 +20,19 @@ const SHAPE_GAP_PT: f64 = 4.0;
 const BAND_PAD_PT: f64 = 4.0;
 const BAND_GAP_PT: f64 = 10.0;
 const UNPADDED_BAND_GAP_PT: f64 = BAND_GAP_PT + 2.0 * BAND_PAD_PT;
-const ATTACHMENT_GAP_PT: f64 = 3.5;
 
 pub(super) fn build_vertical_components(ranges: &mut Vec<Range<f64>>, tokens: &[Token]) {
     ranges.extend(tokens.iter().map(|token| {
         let rect = token.mark.rect_pt;
-        rect.y..bottom(rect)
+        let mark = rect.y..bottom(rect);
+        match token.atomic_block_y {
+            Some((start, end)) => mark.start.min(start)..mark.end.max(end),
+            None => mark,
+        }
     }));
     ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
     ranges.dedup_by(|next, current| {
-        if next.start > current.end + ATTACHMENT_GAP_PT {
+        if next.start >= current.end {
             return false;
         }
         current.end = current.end.max(next.end);
@@ -280,23 +283,28 @@ fn groups(
     let components = &geometry[first.page].vertical_components;
     // An edit side is split by physical page before reaching the planner.
     // Geometry has already discarded empty marks and clipped to page bounds.
-    tokens.sort_by(|a, b| a.mark.rect_pt.y.total_cmp(&b.mark.rect_pt.y));
-    let mut result: Vec<Group> = Vec::new();
-    for token in tokens {
-        let rect = token.mark.rect_pt;
-        if let Some(last) = result
-            .last_mut()
-            .filter(|last| rect.y <= last.edit_range.end + UNPADDED_BAND_GAP_PT)
-        {
-            last.edit_range.end = last.edit_range.end.max(bottom(rect));
-            last.tokens.push(token);
-        } else {
-            result.push(Group {
-                page: page_number,
-                range: rect.y..bottom(rect),
-                edit_range: rect.y..bottom(rect),
-                tokens: vec![token],
-            });
+    let new_group = |rect: RectPt, tokens| Group {
+        page: page_number,
+        range: rect.y..bottom(rect),
+        edit_range: rect.y..bottom(rect),
+        tokens,
+    };
+    let mut result = Vec::new();
+    if tokens.len() == 1 {
+        result.push(new_group(first.mark.rect_pt, tokens));
+    } else {
+        tokens.sort_by(|a, b| a.mark.rect_pt.y.total_cmp(&b.mark.rect_pt.y));
+        for token in tokens {
+            let rect = token.mark.rect_pt;
+            if let Some(last) = result
+                .last_mut()
+                .filter(|last| rect.y <= last.edit_range.end + UNPADDED_BAND_GAP_PT)
+            {
+                last.edit_range.end = last.edit_range.end.max(bottom(rect));
+                last.tokens.push(token);
+            } else {
+                result.push(new_group(rect, vec![token]));
+            }
         }
     }
     // Keep the original groups for ordinal pairing. The two components at a
@@ -472,6 +480,9 @@ fn retained_in_gap(retained: &[RectPt], left: RectPt, right_glyph: RectPt) -> bo
 }
 
 fn merge_marks(tokens: &[Token], retained: &[RectPt]) -> Vec<VisualMark> {
+    if let [token] = tokens {
+        return vec![token.mark.clone()];
+    }
     let (mut glyphs, mut shapes, mut result) = (Vec::new(), Vec::new(), Vec::new());
     for token in tokens {
         match token.mark.kind {
@@ -703,6 +714,7 @@ mod tests {
             key: 0,
             page,
             mark: VisualMark { rect_pt, kind },
+            atomic_block_y: None,
             span: Span::detached(),
             cluster: None,
         }
@@ -732,22 +744,42 @@ mod tests {
     fn vertical_components_close_transitively_in_reverse_paint_order() {
         let changed = token(0, VisualMarkKind::Glyph, rect(0.0, 10.0, 4.0, 2.0));
         let tokens = [
-            token(0, VisualMarkKind::Shape, rect(0.0, 26.001, 4.0, 2.0)),
-            token(0, VisualMarkKind::Image, rect(80.0, 21.0, 4.0, 1.5)),
-            token(0, VisualMarkKind::Shape, rect(60.0, 15.5, 4.0, 2.0)),
+            token(0, VisualMarkKind::Shape, rect(0.0, 20.0, 4.0, 2.0)),
+            token(0, VisualMarkKind::Image, rect(80.0, 15.0, 4.0, 3.0)),
+            token(0, VisualMarkKind::Shape, rect(60.0, 11.0, 4.0, 5.0)),
             changed.clone(),
         ];
         let components = vertical_components(&tokens);
-        assert_eq!(components, [10.0..22.5, 26.001..28.001]);
+        assert_eq!(components, [10.0..18.0, 20.0..22.0]);
         let geometry = [PageGeometry {
             vertical_components: components,
             ..PageGeometry::default()
         }];
         let groups = groups(vec![changed.clone()], &document(1), &geometry);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].range, 6.0..22.5_f64.midpoint(26.001));
+        assert_eq!(groups[0].range, 6.0..19.0);
         assert_eq!(groups[0].tokens.len(), 1);
         assert_eq!(groups[0].tokens[0].mark, changed.mark);
+    }
+
+    #[test]
+    fn vertical_components_keep_touching_ranges_and_tiny_gaps_separate() {
+        let next = 14.0_f64.next_up();
+        let tokens = [
+            token(0, VisualMarkKind::Glyph, rect(0.0, 10.0, 4.0, 2.0)),
+            token(0, VisualMarkKind::Shape, rect(0.0, 12.0, 4.0, 2.0)),
+            token(0, VisualMarkKind::Image, rect(0.0, next, 4.0, 2.0)),
+        ];
+        assert_eq!(
+            vertical_components(&tokens),
+            [10.0..12.0, 12.0..14.0, next..next + 2.0]
+        );
+        let geometry = [PageGeometry {
+            vertical_components: vertical_components(&tokens),
+            ..PageGeometry::default()
+        }];
+        let groups = groups(vec![tokens[1].clone()], &document(1), &geometry);
+        assert_eq!(groups[0].range, 12.0..14.0_f64.midpoint(next));
     }
 
     #[test]
@@ -773,18 +805,34 @@ mod tests {
             token(0, VisualMarkKind::Glyph, rect(0.0, 10.0, 4.0, 2.0)),
             token(0, VisualMarkKind::Glyph, rect(0.0, 36.0, 4.0, 2.0)),
         ];
-        let tokens = [
+        let mut tokens = [
             changed[0].clone(),
             token(0, VisualMarkKind::Image, rect(80.0, 14.0, 4.0, 20.0)),
             changed[1].clone(),
         ];
+        assert_eq!(
+            vertical_components(&tokens),
+            [10.0..12.0, 14.0..34.0, 36.0..38.0]
+        );
+        tokens[0].atomic_block_y = Some((11.0, 37.0));
+        assert_eq!(vertical_components(&tokens), [10.0..38.0]);
         let geometry = [PageGeometry {
             vertical_components: vertical_components(&tokens),
             ..PageGeometry::default()
         }];
-        let groups = groups(changed.to_vec(), &document(1), &geometry);
+        let groups = groups(
+            vec![tokens[2].clone(), tokens[0].clone()],
+            &document(1),
+            &geometry,
+        );
         assert_eq!(groups.len(), 2);
-        assert!(groups.iter().all(|group| group.range == (6.0..42.0)));
+        for (group, token) in groups.iter().zip(&changed) {
+            let rect = token.mark.rect_pt;
+            assert_eq!(group.edit_range, rect.y..bottom(rect));
+            assert_eq!(group.range, 6.0..42.0);
+            assert_eq!(group.tokens.len(), 1);
+            assert_eq!(group.tokens[0].mark, token.mark);
+        }
         let visible = groups
             .into_iter()
             .map(|after| Change {
@@ -797,7 +845,10 @@ mod tests {
         assert_eq!(changes.len(), 1);
         let group = changes[0].after.as_ref().expect("visible crop");
         assert_eq!(group.range, 6.0..42.0);
-        assert_eq!(group.tokens.len(), 2);
+        assert_eq!(
+            merge_marks(&group.tokens, &[]),
+            changed.map(|token| token.mark)
+        );
     }
 
     #[test]

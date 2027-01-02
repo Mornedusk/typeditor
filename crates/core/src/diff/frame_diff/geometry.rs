@@ -1,16 +1,19 @@
 mod clip;
+mod paragraph;
 
 use super::{Token, VisualMark, VisualMarkKind};
 use clip::ClipStack;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    ops::Range,
     slice,
 };
 use typst::{
-    layout::{Abs, Frame, FrameItem, Point, Rect, Size, Transform},
-    text::{BottomEdge, BottomEdgeMetric, TextEdgeBounds, TextItem, TopEdge, TopEdgeMetric},
+    introspection::{Location, Tag},
+    layout::{Abs, Frame, FrameItem, GroupItem, Point, Rect, Size, Transform},
+    math::EquationElem,
+    model::{FigureElem, TableElem},
+    text::{Glyph, TextItem},
     utils::{Numeric, hash128},
     visualize::{Curve, CurveItem, FixedStroke, Geometry, Image, ImageKind, LineCap, Paint, Shape},
 };
@@ -137,74 +140,113 @@ impl GeometryCache {
         hash128(&(digest.as_bytes(), image.kind(), image.scaling()))
     }
 
-    pub(super) fn extract(
-        &mut self,
-        frame: &Frame,
-        page: usize,
-        out: &mut Vec<Token>,
-        ink_overflow: &mut Vec<Range<f64>>,
-    ) {
+    pub(super) fn extract(&mut self, frame: &Frame, page: usize, out: &mut Vec<Token>) {
         let Some(page_bounds) = Bounds::from_size(frame.size()).filter(|b| b.positive()) else {
             return;
         };
-        let mut stack = vec![(
-            frame.items(),
-            State {
+        let mut stack = vec![FrameVisit {
+            items: frame.items(),
+            state: Some(State {
                 transform: Transform::identity(),
                 clip: page_bounds,
                 masks: 0,
-            },
-        )];
+            }),
+            group: None,
+            track_paragraphs: true,
+        }];
         let mut masks = ClipStack::default();
-        while let Some((items, state)) = stack.last_mut() {
-            let Some((position, item)) = items.next() else {
+        let mut paragraphs = paragraph::Paragraphs::default();
+        let mut block: Option<AtomicBlock> = None;
+        let mut generation = 0;
+        while let Some(visit) = stack.last_mut() {
+            let Some((position, item)) = visit.items.next() else {
+                // The Start and End may straddle group boundaries. Only a group
+                // fully traversed in this block can contribute its frame size.
+                if let Some(group) = visit.group
+                    && let Some(block) = &mut block
+                    && generation == group.generation
+                    && group.first_token < out.len()
+                {
+                    block.include(group.bounds.top, group.bounds.bottom);
+                }
                 stack.pop();
                 continue;
             };
-            let mut state = *state;
-            masks.truncate(state.masks);
-            if !position.is_finite() {
-                continue;
-            }
-            state.transform = state
-                .transform
-                .pre_concat(Transform::translate(position.x, position.y));
-            if !valid_transform(state.transform) {
-                continue;
-            }
-            match item {
-                FrameItem::Group(group) => {
-                    if !valid_transform(group.transform) {
-                        continue;
+            if let FrameItem::Tag(tag) = item {
+                if block.is_some() {
+                    if let Tag::End(location, ..) = tag
+                        && let Some(active) = block.take_if(|block| block.location == *location)
+                    {
+                        active.finish(out);
                     }
-                    state.transform = state.transform.pre_concat(group.transform);
-                    if !valid_transform(state.transform) {
-                        continue;
-                    }
-                    if let Some(curve) = &group.clip {
-                        if !valid_curve(curve) {
+                } else {
+                    if let Tag::Start(content, _) = tag
+                        && let Some(location) = content.location()
+                    {
+                        let equation = content.is::<EquationElem>();
+                        if equation || content.is::<TableElem>() || content.is::<FigureElem>() {
+                            paragraphs = paragraph::Paragraphs::default();
+                            generation += 1;
+                            block = Some(AtomicBlock {
+                                location,
+                                equation,
+                                first_token: out.len(),
+                                y: None,
+                            });
                             continue;
                         }
-                        let Some(clip) = Bounds::from_rect(curve.bbox(None))
-                            .filter(|b| b.positive())
-                            .and_then(|bounds| bounds.transformed(state.transform))
-                            .and_then(|bounds| bounds.intersection(state.clip))
-                            .filter(|bounds| bounds.positive())
-                        else {
-                            continue;
-                        };
-                        state.clip = clip;
-                        if !axis_aligned(state.transform) || !rectangular_curve(curve) {
-                            let Some(depth) = masks.push(curve, state.transform) else {
-                                continue;
-                            };
-                            state.masks = depth;
-                        }
                     }
-                    stack.push((group.frame.items(), state));
+                    if visit.track_paragraphs {
+                        paragraphs.tag(tag, out);
+                    }
                 }
+                continue;
+            }
+
+            let state = visit.state.and_then(|state| {
+                masks.truncate(state.masks);
+                state.placed(*position)
+            });
+            if let FrameItem::Group(group) = item {
+                let track_paragraphs = visit.track_paragraphs && group.transform.is_identity();
+                if visit.track_paragraphs && !track_paragraphs {
+                    paragraphs = paragraph::Paragraphs::default();
+                }
+                let state = state.and_then(|state| state.enter(group, &mut masks));
+                let bounds = state
+                    .filter(|_| block.is_some())
+                    .and_then(|state| {
+                        Bounds::from_size(group.frame.size())?
+                            .transformed(state.transform)?
+                            .intersection(state.clip)
+                    })
+                    .filter(|bounds| bounds.positive());
+                // Keep reading tags in clipped frames so a hidden End can
+                // close the scope before traversal reaches visible siblings.
+                stack.push(FrameVisit {
+                    items: group.frame.items(),
+                    state,
+                    group: bounds.map(|bounds| BlockGroup {
+                        generation,
+                        first_token: out.len(),
+                        bounds,
+                    }),
+                    track_paragraphs,
+                });
+                continue;
+            }
+            let Some(state) = state else {
+                continue;
+            };
+            match item {
                 FrameItem::Text(text) => {
-                    self.text(text, state, &mut masks, page, out, ink_overflow)
+                    let flattened = block.as_mut().filter(|block| {
+                        block.equation
+                            && visit
+                                .group
+                                .is_none_or(|group| group.generation != generation)
+                    });
+                    self.text(text, state, &mut masks, page, out, flattened);
                 }
                 FrameItem::Image(image, size, span) => {
                     if let Some((bounds, clipping)) = Bounds::from_size(*size)
@@ -224,6 +266,7 @@ impl GeometryCache {
                             mark: bounds.mark(VisualMarkKind::Image),
                             span: *span,
                             cluster: None,
+                            atomic_block_y: None,
                         });
                     }
                 }
@@ -256,10 +299,14 @@ impl GeometryCache {
                         mark: bounds.mark(VisualMarkKind::Shape),
                         span: *span,
                         cluster: None,
+                        atomic_block_y: None,
                     });
                 }
-                FrameItem::Link(..) | FrameItem::Tag(_) => {}
+                FrameItem::Group(_) | FrameItem::Link(..) | FrameItem::Tag(_) => {}
             }
+        }
+        if let Some(block) = block {
+            block.finish(out);
         }
     }
 
@@ -281,7 +328,7 @@ impl GeometryCache {
         masks: &mut ClipStack,
         page: usize,
         out: &mut Vec<Token>,
-        ink_overflow: &mut Vec<Range<f64>>,
+        mut flattened: Option<&mut AtomicBlock>,
     ) {
         let size = text.size;
         if !size.is_finite() || size <= Abs::zero() {
@@ -291,7 +338,6 @@ impl GeometryCache {
         let ascender = metrics.ascender.at(size).to_pt();
         let descender = metrics.descender.at(size).to_pt();
         let cluster_width = metrics.x_height.at(size).to_pt().abs();
-        let has_math = text.font.ttf().tables().math.is_some();
         let style = self.style(Some(&text.fill), text.stroke.as_ref());
         let run = hash128(&(
             VisualMarkKind::Glyph as u8,
@@ -327,10 +373,10 @@ impl GeometryCache {
             ) else {
                 continue;
             };
-            let logical = local
+            if let Some((bounds, clipping)) = local
                 .transformed(state.transform)
-                .and_then(|bounds| state.visible(bounds, masks, false));
-            if let Some((bounds, clipping)) = logical {
+                .and_then(|bounds| state.visible(bounds, masks, false))
+            {
                 let start = usize::from(glyph.span.1);
                 out.push(Token {
                     key: hash128(&(run, glyph.id, slice, clipping)),
@@ -338,32 +384,91 @@ impl GeometryCache {
                     mark: bounds.mark(VisualMarkKind::Glyph),
                     span: glyph.span.0,
                     cluster: Some(start..start + slice.len()),
+                    atomic_block_y: None,
                 });
             }
-            if has_math {
-                // OpenType math variants can paint above or below the font's
-                // logical metrics. Use their visible height for cropping only.
-                let (ascent, descent) = text.font.edges(
-                    TopEdge::Metric(TopEdgeMetric::Bounds),
-                    BottomEdge::Metric(BottomEdgeMetric::Bounds),
-                    size,
-                    TextEdgeBounds::Glyph(glyph.id),
-                );
-                let top = baseline_y - ascent.to_pt();
-                let bottom = baseline_y + descent.to_pt();
-                if (top < local.top || bottom > local.bottom)
-                    && let Some((ink, _)) = Bounds::new(local.left, top, local.right, bottom)
-                        .and_then(|bounds| bounds.transformed(state.transform))
-                        .and_then(|bounds| state.visible(bounds, masks, false))
-                    && logical.is_none_or(|(bounds, _)| {
-                        ink.top < bounds.top || ink.bottom > bounds.bottom
-                    })
-                {
-                    ink_overflow.push(ink.top..ink.bottom);
-                }
+            if let Some(block) = &mut flattened
+                && let Some((top, bottom)) = vertical_variant(text, glyph, slice, baseline_y)
+                && (top < local.top || bottom > local.bottom)
+                && let Some(extent) = Bounds::new(local.left, top, local.right, bottom)
+                    .and_then(|extent| extent.transformed(state.transform))
+                && let Some(clipped) = extent.intersection(state.clip).filter(|b| b.positive())
+                && let Some((visible, _)) = masks.clip(clipped, extent)
+            {
+                block.include(visible.top, visible.bottom);
             }
         }
     }
+}
+
+fn vertical_variant(
+    text: &TextItem,
+    glyph: &Glyph,
+    slice: &str,
+    baseline: f64,
+) -> Option<(f64, f64)> {
+    // When the layout frame was flattened, the OpenType MATH advance still
+    // describes the size of the vertically stretched, axis-centered variant.
+    let font = &text.font;
+    let constructions = font.ttf().tables().math?.variants?.vertical_constructions;
+    let mut chars = slice.chars();
+    let base = font.ttf().glyph_index(chars.next()?)?;
+    if chars.next().is_some() || base.0 == glyph.id {
+        return None;
+    }
+    let variant = constructions
+        .get(base)?
+        .variants
+        .into_iter()
+        .find(|variant| variant.variant_glyph.0 == glyph.id)?;
+    let radius = font
+        .to_em(variant.advance_measurement)
+        .at(text.size)
+        .to_pt()
+        / 2.;
+    let center = baseline - font.math().axis_height.at(text.size).to_pt();
+    Some((center - radius, center + radius))
+}
+
+struct AtomicBlock {
+    location: Location,
+    equation: bool,
+    first_token: usize,
+    y: Option<(f64, f64)>,
+}
+
+impl AtomicBlock {
+    fn include(&mut self, top: f64, bottom: f64) {
+        self.y = Some(
+            self.y
+                .map_or((top, bottom), |(lo, hi)| (lo.min(top), hi.max(bottom))),
+        );
+    }
+
+    fn finish(mut self, out: &mut [Token]) {
+        let tokens = &mut out[self.first_token..];
+        for token in &*tokens {
+            let rect = token.mark.rect_pt;
+            self.include(rect.y, rect.y + rect.height);
+        }
+        for token in tokens {
+            token.atomic_block_y = self.y;
+        }
+    }
+}
+
+struct FrameVisit<'a> {
+    items: slice::Iter<'a, (Point, FrameItem)>,
+    state: Option<State>,
+    group: Option<BlockGroup>,
+    track_paragraphs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BlockGroup {
+    generation: usize,
+    first_token: usize,
+    bounds: Bounds,
 }
 
 #[derive(Clone)]
@@ -382,6 +487,40 @@ struct State {
 }
 
 impl State {
+    fn placed(mut self, position: Point) -> Option<Self> {
+        if !position.is_finite() {
+            return None;
+        }
+        self.transform = self
+            .transform
+            .pre_concat(Transform::translate(position.x, position.y));
+        valid_transform(self.transform).then_some(self)
+    }
+
+    fn enter(mut self, group: &GroupItem, masks: &mut ClipStack) -> Option<Self> {
+        if !valid_transform(group.transform) {
+            return None;
+        }
+        self.transform = self.transform.pre_concat(group.transform);
+        if !valid_transform(self.transform) {
+            return None;
+        }
+        if let Some(curve) = &group.clip {
+            if !valid_curve(curve) {
+                return None;
+            }
+            self.clip = Bounds::from_rect(curve.bbox(None))
+                .filter(|bounds| bounds.positive())?
+                .transformed(self.transform)?
+                .intersection(self.clip)
+                .filter(|bounds| bounds.positive())?;
+            if !axis_aligned(self.transform) || !rectangular_curve(curve) {
+                self.masks = masks.push(curve, self.transform)?;
+            }
+        }
+        Some(self)
+    }
+
     fn visible(self, bounds: Bounds, masks: &mut ClipStack, pad: bool) -> Option<(Bounds, u128)> {
         let clipped = bounds.intersection(self.clip).filter(|b| b.positive())?;
         let (clipped, polygon_key) = masks.clip(clipped, bounds)?;
@@ -624,9 +763,10 @@ mod tests {
     use super::*;
     use crate::diff::frame_diff::RectPt;
     use typst::{
-        foundations::{Bytes, Smart},
+        foundations::{Bytes, Content, Smart},
+        introspection::TagFlags,
         layout::{Em, GroupItem, Ratio},
-        model::{Destination, Url},
+        model::{Destination, ParElem, Url},
         text::{FontVariations, Glyph, Lang},
         visualize::{Color, ImageScaling, SvgImage},
     };
@@ -656,8 +796,180 @@ mod tests {
 
     fn tokens(cache: &mut GeometryCache, frame: &Frame) -> Vec<Token> {
         let mut out = vec![];
-        cache.extract(frame, 1, &mut out, &mut Vec::new());
+        cache.extract(frame, 1, &mut out);
         out
+    }
+
+    const TEST_TAG_FLAGS: TagFlags = TagFlags {
+        introspectable: true,
+        tagged: true,
+    };
+
+    fn start(mut content: Content, location: Location) -> FrameItem {
+        content.set_location(location);
+        FrameItem::Tag(Tag::Start(content, TEST_TAG_FLAGS))
+    }
+
+    fn end(location: Location) -> FrameItem {
+        FrameItem::Tag(Tag::End(location, 0, TEST_TAG_FLAGS))
+    }
+
+    #[test]
+    fn outer_compound_unions_transformed_clipped_groups_and_flattened_marks() {
+        let outer = Location::new(1);
+        let inner = Location::new(2);
+        let mut flow = Frame::hard(size(80., 90.));
+        rectangle(&mut flow, 0., 0., 3., 3.);
+        flow.push(
+            point(0., 81.),
+            start(Content::new(FigureElem::new(Content::empty())), outer),
+        );
+        flow.push(
+            Point::zero(),
+            start(Content::new(EquationElem::new(Content::empty())), inner),
+        );
+        let mut compound = GroupItem::new(Frame::soft(size(20., 30.)));
+        compound.transform = Transform::scale(Ratio::new(1.), Ratio::new(2.));
+        compound.clip = Some(Curve::rect(size(20., 12.)));
+        rectangle(&mut compound.frame, 2., 3., 4., 3.);
+        flow.push(point(5., 20.), FrameItem::Group(compound));
+        flow.push(point(0., 82.), end(inner));
+        rectangle(&mut flow, 5., 49., 4., 4.);
+        flow.push(point(0., 83.), end(outer));
+        rectangle(&mut flow, 0., 70., 3., 3.);
+        let mut frame = page();
+        frame.push(point(10., 10.), FrameItem::Group(GroupItem::new(flow)));
+
+        let result = tokens(&mut GeometryCache::default(), &frame);
+        let [before, grouped, flattened, after] = result.as_slice() else {
+            panic!("expected four visible rectangles");
+        };
+        assert_eq!(before.atomic_block_y, None);
+        assert_eq!(after.atomic_block_y, None);
+        assert_eq!(grouped.atomic_block_y, Some((30., 63.)));
+        assert_eq!(flattened.atomic_block_y, grouped.atomic_block_y);
+        assert_eq!(grouped.mark.rect_pt.y, 36.);
+        assert_eq!(grouped.mark.rect_pt.height, 6.);
+    }
+
+    #[test]
+    fn hidden_end_tag_closes_scope_inside_a_flow_wrapper() {
+        let location = Location::new(1);
+        let mut frame = page();
+        frame.push(
+            Point::zero(),
+            start(Content::new(EquationElem::new(Content::empty())), location),
+        );
+        let mut flow = Frame::soft(size(100., 100.));
+        rectangle(&mut flow, 0., 20., 4., 4.);
+        let mut hidden = GroupItem::new(Frame::soft(size(10., 10.)));
+        hidden.clip = Some(Curve::rect(size(10., 10.)));
+        hidden.frame.push(Point::zero(), end(location));
+        flow.push(point(0., 110.), FrameItem::Group(hidden));
+        rectangle(&mut flow, 0., 60., 4., 4.);
+        frame.push(Point::zero(), FrameItem::Group(GroupItem::new(flow)));
+
+        let result = tokens(&mut GeometryCache::default(), &frame);
+        let [inside, outside] = result.as_slice() else {
+            panic!("expected two visible rectangles");
+        };
+        assert_eq!(inside.atomic_block_y, Some((20., 24.)));
+        assert_eq!(outside.atomic_block_y, None);
+    }
+
+    #[test]
+    fn page_end_flushes_a_block_without_carrying_it_to_the_next_page() {
+        let location = Location::new(1);
+        let mut first = page();
+        rectangle(&mut first, 0., 4., 4., 4.);
+        first.push(
+            Point::zero(),
+            start(Content::new(EquationElem::new(Content::empty())), location),
+        );
+        rectangle(&mut first, 0., 20., 4., 4.);
+        rectangle(&mut first, 0., 80., 4., 4.);
+        let mut next = page();
+        rectangle(&mut next, 0., 4., 4., 4.);
+        next.push(Point::zero(), end(location));
+        rectangle(&mut next, 0., 20., 4., 4.);
+
+        let mut cache = GeometryCache::default();
+        let mut result = tokens(&mut cache, &first);
+        cache.extract(&next, 2, &mut result);
+        assert_eq!(
+            result
+                .iter()
+                .map(|token| token.atomic_block_y)
+                .collect::<Vec<_>>(),
+            [None, Some((20., 84.)), Some((20., 84.)), None, None]
+        );
+    }
+
+    #[test]
+    fn transformed_paragraphs_keep_overlapping_logical_margins() {
+        let (font, _) = typst_kit::fonts::embedded()
+            .next()
+            .expect("an embedded font");
+        let size = Abs::pt(10.);
+        let font = font.instantiate(Default::default(), size, &FontVariations::default());
+        let metrics = font.metrics();
+        let height = (metrics.ascender - metrics.descender).at(size).to_pt();
+        let text = TextItem {
+            font,
+            size,
+            fill: Color::BLACK.into(),
+            stroke: None,
+            lang: Lang::ENGLISH,
+            region: None,
+            text: "A".into(),
+            glyphs: vec![Glyph {
+                id: 0,
+                range: 0..1,
+                x_advance: Em::new(1.),
+                y_advance: Em::zero(),
+                x_offset: Em::zero(),
+                y_offset: Em::zero(),
+                span: (Span::detached(), 0),
+            }],
+        };
+        let make = |transform| {
+            let mut frame = page();
+            let mut group = GroupItem::new(page());
+            group.transform = transform;
+            for index in 0..3 {
+                let location = Location::new(index);
+                let position = point(10., 20. + index as f64 * height * 0.8);
+                let target = if index == 0 {
+                    &mut frame
+                } else {
+                    &mut group.frame
+                };
+                target.push(
+                    position,
+                    start(Content::new(ParElem::new(Content::empty())), location),
+                );
+                target.push(position, FrameItem::Text(text.clone()));
+                target.push(position, end(location));
+            }
+            frame.push(Point::zero(), FrameItem::Group(group));
+            frame
+        };
+        let mut cache = GeometryCache::default();
+        let plain = tokens(&mut cache, &make(Transform::identity()));
+        let scaled = tokens(
+            &mut cache,
+            &make(Transform::scale(Ratio::new(2.), Ratio::new(1.))),
+        );
+        assert_eq!(plain.len(), 3);
+        assert_eq!(scaled.len(), 3);
+        for pair in plain.windows(2) {
+            let [upper, lower] = [pair[0].mark.rect_pt, pair[1].mark.rect_pt];
+            assert!(upper.y + upper.height <= lower.y);
+        }
+        for pair in scaled.windows(2) {
+            let [upper, lower] = [pair[0].mark.rect_pt, pair[1].mark.rect_pt];
+            assert!(upper.y + upper.height > lower.y);
+        }
     }
 
     #[test]

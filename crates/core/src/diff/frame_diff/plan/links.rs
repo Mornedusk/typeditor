@@ -313,6 +313,7 @@ mod tests {
         let glyph = Token {
             key: 0,
             page: 0,
+            atomic_block_y: None,
             span: root,
             cluster: Some(4..7),
             mark: VisualMark {

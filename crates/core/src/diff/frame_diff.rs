@@ -124,6 +124,8 @@ struct Token {
     key: u128,
     page: usize,
     mark: VisualMark,
+    // Page-local, transformed and clipped bounds of the enclosing block.
+    atomic_block_y: Option<(f64, f64)>,
     span: Span,
     cluster: Option<Range<usize>>,
 }
@@ -229,23 +231,13 @@ fn align_window(
     let mut after_page_ends = Vec::with_capacity(new.len());
     for (index, page) in before_pages[old.clone()].iter().enumerate() {
         let physical_page = old.start + index;
-        geometry.extract(
-            &page.frame,
-            physical_page,
-            &mut before,
-            &mut page_geometry.before[physical_page].vertical_components,
-        );
+        geometry.extract(&page.frame, physical_page, &mut before);
         before_page_ends.push(before.len());
     }
     for (index, page) in after_pages[new.clone()].iter().enumerate() {
         let start = after.len();
         let physical_page = new.start + index;
-        geometry.extract(
-            &page.frame,
-            physical_page,
-            &mut after,
-            &mut page_geometry.after[physical_page].vertical_components,
-        );
+        geometry.extract(&page.frame, physical_page, &mut after);
         after_page_ends.push(after.len());
         rows[index].added_blank = rows[index].before.is_none() && after.len() == start;
     }
@@ -362,8 +354,6 @@ fn index_changed_pages(
     for ((&end, count), page) in page_ends.iter().zip(&counts).zip(pages) {
         if count.is_some() {
             plan::build_vertical_components(&mut page.vertical_components, &tokens[start..end]);
-        } else if !page.vertical_components.is_empty() {
-            page.vertical_components = Vec::new();
         }
         start = end;
     }

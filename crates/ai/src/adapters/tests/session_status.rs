@@ -217,7 +217,8 @@ fn codex_compaction_recovers_only_when_interrupt_reports_an_unknown_turn() -> io
         r#"{"id":6,"result":{}}
 {"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}"#,
         r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}
-{"id":6,"result":{}}"#,
+{"id":6,"result":{}}
+{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}"#,
         &stale_then_confirmed,
     ] {
         let dir = TempDir::new()?;
@@ -491,6 +492,7 @@ fn codex_manual_compaction_cancels_after_turn_binding_and_ignores_late_ack() -> 
 >
 {"id":7,"result":{"data":[]}}
 {"method":"turn/started","params":{"threadId":"thread","turn":{"id":"manual"}}}
+{"method":"item/started","params":{"threadId":"thread","turnId":"manual","item":{"type":"contextCompaction","id":"summary"}}}
 {"id":6,"result":{}}
 >
 {"id":8,"result":{}}
@@ -693,36 +695,85 @@ const COMPACT_BOUND_ACK: &str = r#"{"id":6,"result":{"turnId":"correct"}}"#;
 const COMPACT_EMPTY_ACK: &str = r#"{"id":6,"result":{}}"#;
 const COMPACT_START: &str =
     r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"correct"}}}"#;
+const COMPACT_ITEM_START: &str = r#"{"method":"item/started","params":{"threadId":"thread","turnId":"correct","item":{"type":"contextCompaction","id":"summary"}}}"#;
 const COMPACT_DONE: &str = r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"correct","status":"completed"}}}"#;
 const COMPACT_FAILURE: &str = r#"{"method":"error","params":{"threadId":"thread","turnId":"correct","willRetry":false,"error":{"message":"Compaction failed"}}}"#;
 
 const STALE_COMPACT_START: &str =
     r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"stale"}}}"#;
+const STALE_COMPACT_FAILURE: &str = r#"{"method":"error","params":{"threadId":"thread","turnId":"stale","error":{"message":"Stale failure"}}}"#;
 
 #[test]
-fn codex_compaction_queued_cancel_waits_for_post_ack_turn_identity() -> io::Result<()> {
-    let item_start = r#"{"method":"item/started","params":{"threadId":"thread","turnId":"correct","item":{"type":"contextCompaction","id":"summary"}}}"#;
-    for (case, early_start, confirmation) in [
-        ("compaction item", STALE_COMPACT_START, item_start),
-        ("turn start", STALE_COMPACT_START, COMPACT_START),
-        ("same-ID confirmation", COMPACT_START, COMPACT_START),
+fn codex_compaction_cancel_uses_post_ack_turn_identity() -> io::Result<()> {
+    for (case, start_before_cancel, start_after_cancel, confirmation, cancel_after_start) in [
+        (
+            "stale start before cancel, then compaction item",
+            STALE_COMPACT_START,
+            "",
+            COMPACT_ITEM_START,
+            false,
+        ),
+        (
+            "cancel before stale start, then compaction item",
+            "",
+            STALE_COMPACT_START,
+            COMPACT_ITEM_START,
+            false,
+        ),
+        (
+            "stale start before cancel, then correct start",
+            STALE_COMPACT_START,
+            "",
+            COMPACT_START,
+            false,
+        ),
+        (
+            "same-ID confirmation after cancel",
+            COMPACT_START,
+            "",
+            COMPACT_START,
+            false,
+        ),
+        (
+            "cancel before ACK and correct start",
+            "",
+            "",
+            COMPACT_START,
+            false,
+        ),
+        (
+            "cancel after ACK and correct start",
+            "",
+            "",
+            COMPACT_START,
+            true,
+        ),
     ] {
         let dir = TempDir::new()?;
-        // Drain the early start before cancel and the empty ACK before confirmation.
+        let (before_last_barrier, after_last_barrier) = if cancel_after_start {
+            (confirmation, "")
+        } else {
+            ("", confirmation)
+        };
+        // Each list drains prior frames. The second witnesses queued cancel before a
+        // delayed start, and the fourth separates the empty ACK from confirmation or cancel.
         let steps = format!(
             r#"{CODEX_AUDIT_THREAD}>
-{early_start}
-{}{}{COMPACT_EMPTY_ACK}
-{}{confirmation}
+{start_before_cancel}
+{}{}{start_after_cancel}
+{}{COMPACT_EMPTY_ACK}
+{before_last_barrier}
+{}{after_last_barrier}
 >
-{{"id":10,"result":{{}}}}
+{{"id":11,"result":{{}}}}
 {{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"correct","status":"interrupted"}}}}}}
 {}{}"#,
             audit_list_steps(7),
             audit_list_steps(8),
             audit_list_steps(9),
-            audit_finish_steps(11, "next"),
-            audit_list_steps(12),
+            audit_list_steps(10),
+            audit_finish_steps(12, "next"),
+            audit_list_steps(13),
         );
         let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
         audit_connected(&s, "thread")?;
@@ -730,19 +781,27 @@ fn codex_compaction_queued_cancel_waits_for_post_ack_turn_identity() -> io::Resu
         send(&s, C::CompactSession)?;
         compact_started(&s)?;
         audit_list(&s)?;
-        send(&s, C::CancelTurn)?;
-        audit_list(&s)?;
-        audit_list(&s).map_err(|error| io::Error::other(format!("{case}: {error}")))?;
+        if !cancel_after_start {
+            send(&s, C::CancelTurn)?;
+        }
+        for _ in 0..3 {
+            audit_list(&s).map_err(|error| io::Error::other(format!("{case}: {error}")))?;
+        }
+        if cancel_after_start {
+            send(&s, C::CancelTurn)?;
+        }
         assert_eq!(next(&s)?, E::CompactionInterrupted, "{case}");
         assert_eq!(next(&s)?, E::TurnCancelled, "{case}");
         audit_finish_turn(&s, "next")?;
         audit_list(&s)?;
         assert_eq!(s.pid(), Some(pid), "{case}");
-        let frames = trace(&dir, &s)?;
+        let trace = trace(&dir, &s)?;
+        let frames = &trace[6..];
         assert_rpc_methods(
-            &frames[6..],
+            frames,
             &[
                 "thread/compact/start",
+                "thread/list",
                 "thread/list",
                 "thread/list",
                 "thread/list",
@@ -751,8 +810,9 @@ fn codex_compaction_queued_cancel_waits_for_post_ack_turn_identity() -> io::Resu
                 "thread/list",
             ],
         );
+        assert_eq!(frames[5]["id"], 11, "{case}");
         assert_eq!(
-            frames[10]["params"],
+            frames[5]["params"],
             json!({"threadId":"thread","turnId":"correct"}),
             "{case}"
         );
@@ -767,7 +827,13 @@ fn codex_compaction_replays_scoped_error_after_stale_start_and_empty_ack() -> io
 }
 
 #[test]
-fn codex_compaction_replays_scoped_error_after_full_buffer_and_bound_ack() -> io::Result<()> {
+fn codex_compaction_replays_only_the_corroborated_error_after_empty_ack() -> io::Result<()> {
+    let early_events = format!("{COMPACT_START}\n{STALE_COMPACT_FAILURE}\n{COMPACT_ITEM_START}");
+    assert_compaction_replays_error(&early_events, COMPACT_EMPTY_ACK)
+}
+
+#[test]
+fn codex_compaction_replays_scoped_error_after_full_buffer() -> io::Result<()> {
     // MAX_PENDING_REQUESTS (128) terminal errors fill the replay buffer.
     let stale_errors = (0..128)
         .map(|index| {
@@ -784,7 +850,10 @@ fn codex_compaction_replays_scoped_error_after_full_buffer_and_bound_ack() -> io
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert_compaction_replays_error(&stale_errors, COMPACT_BOUND_ACK)
+    assert_compaction_replays_error(&stale_errors, COMPACT_BOUND_ACK)?;
+
+    let early_events = format!("{stale_errors}\n{COMPACT_ITEM_START}");
+    assert_compaction_replays_error(&early_events, COMPACT_EMPTY_ACK)
 }
 
 fn assert_compaction_replays_error(early_events: &str, ack: &str) -> io::Result<()> {
@@ -821,7 +890,7 @@ fn assert_compaction_replays_error(early_events: &str, ack: &str) -> io::Result<
 
 #[test]
 fn codex_compaction_discards_unretired_stale_events_before_authoritative_ack() -> io::Result<()> {
-    let stale_error = r#"{"method":"error","params":{"threadId":"thread","turnId":"stale","error":{"message":"Stale failure"}}}"#;
+    let stale_error = STALE_COMPACT_FAILURE;
     let stale_completions = r#"{"method":"item/started","params":{"threadId":"thread","turnId":"stale","item":{"type":"contextCompaction","id":"stale-summary"}}}
 {"method":"item/completed","params":{"threadId":"thread","turnId":"stale","item":{"type":"contextCompaction","id":"stale-summary","summary":"Stale item summary"}}}
 {"method":"thread/compacted","params":{"threadId":"thread","turnId":"stale","summary":"Stale thread summary"}}
@@ -923,6 +992,7 @@ fn codex_compaction_settles_from_scoped_terminal_errors_in_wire_order() -> io::R
 {"method":"error","params":{"threadId":"thread","turnId":"retired","error":{"message":"Retired failure"}}}"#;
     let foreign = r#"{"method":"error","params":{"threadId":"other","turnId":"correct","error":{"message":"Foreign"}}}"#;
     let conflicting_ids = r#"{"method":"error","params":{"threadId":"thread","turnId":"correct","turn":{"id":"other"},"error":{"message":"Conflicting IDs"}}}"#;
+    let malformed_nested_id = r#"{"method":"error","params":{"threadId":"thread","turn":{"id":42},"error":{"message":"Malformed turn ID"}}}"#;
     let conflicting_turn = r#"{"method":"error","params":{"threadId":"thread","turnId":"other","error":{"message":"Conflicting turn"}}}"#;
     let failure_for_unbound_turn = r#"{"method":"error","params":{"threadId":"thread","turnId":"correct","error":{"message":"Wrong turn after provisional start"}}}"#;
     let provisional_failure = r#"{"method":"error","params":{"threadId":"thread","turnId":"provisional","error":{"message":"Compaction failed"}}}"#;
@@ -1010,7 +1080,9 @@ fn codex_compaction_settles_from_scoped_terminal_errors_in_wire_order() -> io::R
             // Exercise the retired-ID guard separately from the unretired stale cases.
             steps.push_str(&audit_finish_steps(6, "retired"));
         }
-        steps.push_str(&format!(">\n{foreign}\n{conflicting_ids}\n"));
+        steps.push_str(&format!(
+            ">\n{foreign}\n{conflicting_ids}\n{malformed_nested_id}\n"
+        ));
         let mut next_id = compact_id + 1;
         let mut methods = vec!["thread/compact/start"];
         if !before_barrier.is_empty() {
@@ -1147,6 +1219,68 @@ fn codex_compaction_queued_cancel_waits_for_ack_and_respects_replayed_completion
         shutdown_compaction_peer(&dir, s)?;
     }
     Ok(())
+}
+
+#[test]
+fn codex_compaction_queued_cancel_interrupts_on_live_scoped_completion() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let steps = format!(
+        r#"{CODEX_AUDIT_THREAD}>
+{}{}{COMPACT_EMPTY_ACK}
+{}{{"method":"thread/compacted","params":{{"threadId":"thread","turnId":"correct","summary":"Retained"}}}}
+>
+>
+{{"id":10,"error":{{"code":-32600,"message":"Turn already finished"}}}}
+{{"id":11,"result":{{"data":[]}}}}
+{}{}"#,
+        audit_list_steps(7),
+        audit_list_steps(8),
+        audit_list_steps(9),
+        audit_finish_steps(12, "next"),
+        audit_list_steps(13),
+    );
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+    let pid = s.pid().expect("live Codex peer");
+    send(&s, C::CompactSession)?;
+    compact_started(&s)?;
+    audit_list(&s)?;
+    send(&s, C::CancelTurn)?;
+    audit_list(&s)?;
+    audit_list(&s)?;
+    assert_eq!(
+        next(&s)?,
+        E::Compaction {
+            in_progress: false,
+            summary: Some("Retained".into())
+        }
+    );
+    audit_completed(&s)?;
+    // Release the interrupt rejection only after observing successful completion.
+    audit_list(&s)?;
+    audit_finish_turn(&s, "next")?;
+    audit_list(&s)?;
+    assert_eq!(s.pid(), Some(pid));
+    let frames = trace(&dir, &s)?;
+    assert_rpc_methods(
+        &frames[6..],
+        &[
+            "thread/compact/start",
+            "thread/list",
+            "thread/list",
+            "thread/list",
+            "turn/interrupt",
+            "thread/list",
+            "turn/start",
+            "thread/list",
+        ],
+    );
+    assert_eq!(frames[10]["id"], 10);
+    assert_eq!(
+        frames[10]["params"],
+        json!({"threadId":"thread","turnId":"correct"})
+    );
+    shutdown_compaction_peer(&dir, s)
 }
 
 #[test]

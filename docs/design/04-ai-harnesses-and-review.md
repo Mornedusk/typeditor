@@ -63,7 +63,7 @@ Codex 在 `configRequirements/read` 确认托管条件允许 `never` 和 `danger
 | `CommandsUpdated(Vec<SlashCommand>)` | ACP 从 `available_commands_update` 保留触发字符，无符号的字母数字名称默认用 `/`。Codex 将可用命令映射到 `/`，启用的技能映射到 `$`，`skills/changed` 触发刷新。 |
 | `UsageUpdated(ContextUsage)` | `crates/app/src/shell/settings/composer.rs` 的 `usage_pill` 优先使用有效百分比，否则在上限为正时计算 `100 × used_tokens / max_tokens`。百分比向下取整，未知时显示已用量。未收到用量时隐藏。 |
 | `TurnStarted`、`ThinkingDelta`、`TextDelta`、`ToolActivity` | 分别维护轮次、思考摘要、回复与工具步骤。工作台按 `call_id` 更新工具卡。 |
-| `Compaction { in_progress, summary }`、`CompactionInterrupted` | 保留首次压缩事件的时间线位置，合并重复通知，后续完成通知可补齐摘要。Codex 按线程维护有界已完成轮次记录，忽略延迟的旧 `turn/started`，以 `thread/compact/start` 响应及 `contextCompaction`/`thread/compacted` 携带的权威 `turnId` 升级绑定；无回执或已结束轮次的取消拒绝自动解除占用。独立压缩成功时保留完成标记，失败或取消时清除进行中提示。轮次结束时清理尚未收束的提示。 |
+| `Compaction { in_progress, summary }`、`CompactionInterrupted` | 保留首次压缩事件的时间线位置，合并重复通知并补齐摘要。Codex 优先绑定 `thread/compact/start` 回执中的轮次 ID，收到 `{}` 时先从保留的 `contextCompaction` 或 `thread/compacted` 中选取本线程首个非空且未列入有界已结束记录的轮次 ID，再按序回放。无论取消先后，回执前的 `turn/started` 均不绑定，回放中结束则不发送中断，否则向已绑定轮次或回执后由 `turn/started`、`contextCompaction`、`thread/compacted` 首次确定的轮次立即发送一次已排队的 `turn/interrupt`。无回执或已结束轮次的取消拒绝自动解除占用。独立压缩成功时保留完成标记，失败、取消或轮次结束时清理未结算的提示。 |
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
 | `ApprovalResolved { request_id }` | Codex `serverRequest/resolved` 结束相应的未决审批并使卡片失去交互，无需用户操作。 |
 | `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项及自定义回答。根据对端 `multiSelect` 或 `isMultiSelect` 标志显示多选控件，收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |

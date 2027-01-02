@@ -168,10 +168,7 @@ impl PreviewCanvas {
         let height = px(BAR_HEIGHT);
         let min_left = well.left() + inset;
         let max_right = well.right() - inset;
-        let min_top = well
-            .top()
-            .max(self.area.body.top() + px(self.session.bar.review_banner_bottom()))
-            + inset;
+        let min_top = well.top() + inset;
         let max_top = well.bottom() - inset - height;
         if band.is_empty() || max_right - min_left < width || min_top > max_top {
             return None;

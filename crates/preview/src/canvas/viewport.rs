@@ -516,12 +516,20 @@ impl PreviewCanvas {
             self.area = area;
             self.session.last_demand = None;
         }
+        let keep_top = self.visual.is_some()
+            && self.nav.view.scroll_y <= visual::TOP_SCROLL_TOLERANCE
+            && !self.nav.scrubbing();
         let resized = self.nav.resize(
             f64::from(area.paper.size.width),
             f64::from(area.paper.size.height),
             f64::from(scale),
         );
         if resized {
+            // The resize refits zoom and horizontal pan around the old center.
+            // Keep the paper at the top before applying any queued navigation.
+            if keep_top {
+                self.nav.view.scroll_y = 0.;
+            }
             self.apply_pending();
         }
         changed || resized
@@ -1002,7 +1010,7 @@ impl Render for PreviewCanvas {
             self.nav.view.zoom,
             self.tr.as_ref(),
         );
-        let overlays = self.overlays(now, frame, window, cx);
+        let (review_dock, overlays) = self.overlays(now, frame, window, cx);
         let body = div()
             .id("preview-body")
             .bg(rgb(self.ui.bg_editor))
@@ -1085,6 +1093,7 @@ impl Render for PreviewCanvas {
             .text_size(px(13.))
             .text_color(rgb(self.ui.text_primary))
             .child(self.toolbar(window, cx))
+            .children(review_dock)
             .child(body)
             .children(overlays)
     }

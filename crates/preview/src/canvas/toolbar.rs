@@ -52,7 +52,6 @@ fn control_ink(key: K, page: u32, total: u32, ui: UiColorTokens) -> (bool, u32) 
 
 const HEIGHT: f32 = 40.;
 const ZOOM_WIDTH: f32 = 52.;
-const BANNER_TOP: f32 = HEIGHT + PANE_PADDING_X;
 const BANNER_STROKE: f32 = 1.;
 const BANNER_GAP: f32 = FOCUS_CLEARANCE;
 const BANNER_BUTTON: f32 = 26.;
@@ -273,14 +272,9 @@ pub(super) struct Toolbar {
     jump: Hint,
     scrub: Hint,
     banner_widths: Option<BannerWidths>,
-    review_banner_bottom: f32,
 }
 
 impl Toolbar {
-    pub(super) fn review_banner_bottom(&self) -> f32 {
-        self.review_banner_bottom
-    }
-
     pub(super) fn dismiss(&mut self) {
         self.zoom_open = false;
         self.editing = None;
@@ -380,12 +374,18 @@ impl Hint {
         active
     }
 
-    fn draw(&self, panel: gpui::Div, min_top: f32) -> Option<AnyElement> {
+    fn draw(&self, panel: gpui::Div, dock_height: f32) -> Option<AnyElement> {
         let (message, top) = self.content.as_ref()?;
+        let body_top = HEIGHT + dock_height;
+        let min_top = if dock_height > 0. {
+            body_top + BANNER_GAP
+        } else {
+            0.
+        };
         Some(
             panel
                 .opacity(self.transition.value())
-                .top(px((*top - self.transition.offset()).max(min_top)))
+                .top(px((body_top + *top - self.transition.offset()).max(min_top)))
                 .child(message.clone())
                 .into_any_element(),
         )
@@ -945,7 +945,7 @@ impl PreviewCanvas {
         frame: MotionFrame,
         window: &Window,
         cx: &Context<Self>,
-    ) -> SmallVec<[AnyElement; 5]> {
+    ) -> (Option<gpui::Div>, SmallVec<[AnyElement; 4]>) {
         let mut items = SmallVec::new();
         let total = self.captions.total;
         let current = self.captions.current;
@@ -953,7 +953,8 @@ impl PreviewCanvas {
 
         // Release the component popover and its focus immediately. Only a
         // non-interactive copy at its last window anchor fades out.
-        let zoom_fade = (!self.session.bar.zoom_open && self.session.bar.zoom.value() > 0.)
+        let zoom_closing = !self.session.bar.zoom_open && self.session.bar.zoom.value() > 0.;
+        let zoom_fade = zoom_closing
             .then(|| self.session.bar.zoom_origin.get())
             .flatten();
         if let Some(origin) = zoom_fade {
@@ -966,29 +967,24 @@ impl PreviewCanvas {
                 .into_any_element(),
             );
         }
-        let mut hint_top = 0.;
-        self.session.bar.review_banner_bottom = 0.;
-        if let Some(overlay) = &self.overlay {
-            if !self.session.bar.zoom_open && zoom_fade.is_none() {
-                let layout_labels = self.visual_diff_active().then(|| {
-                    [K::DiffLayoutInPlace, K::DiffLayoutSideBySide]
-                        .map(|key| SharedString::new(self.tr.text(key)))
-                });
-                let labels = self.session.bar.banner_label_width(
-                    &overlay.banner,
-                    layout_labels.as_ref(),
-                    window,
-                );
-                let (element, height) =
-                    self.overlay_banner(&overlay.banner, layout_labels, labels, cx);
-                items.push(element);
-                let bottom = BANNER_TOP + height;
-                self.session.bar.review_banner_bottom = bottom - HEIGHT;
-                hint_top = bottom + BANNER_GAP;
-            }
+        let (dock, dock_height) = if let Some(overlay) = &self.overlay {
+            let layout_labels = self.visual_diff_active().then(|| {
+                [K::DiffLayoutInPlace, K::DiffLayoutSideBySide]
+                    .map(|key| SharedString::new(self.tr.text(key)))
+            });
+            let labels = self.session.bar.banner_label_width(
+                &overlay.banner,
+                layout_labels.as_ref(),
+                window,
+            );
+            let hidden = self.session.bar.zoom_open || zoom_closing;
+            let (element, height) =
+                self.overlay_banner(&overlay.banner, layout_labels, labels, hidden, cx);
+            (Some(element), height)
         } else {
             self.session.bar.banner_widths = None;
-        }
+            (None, 0.)
+        };
         let scrub = self
             .nav
             .thumb()
@@ -996,7 +992,10 @@ impl PreviewCanvas {
             .map(|thumb| {
                 (
                     self.page_hint(current),
-                    HEIGHT + thumb.top + thumb.height / 2. - 14.,
+                    f32::from(self.area.paper.top() - self.area.body.top())
+                        + thumb.top
+                        + thumb.height / 2.
+                        - 14.,
                 )
             });
         self.session.redraw |= self.session.bar.scrub.sample(frame, scrub);
@@ -1007,7 +1006,7 @@ impl PreviewCanvas {
                         .right(px(18.))
                         .max_w(px((width - 30.).max(0.) as f32))
                         .truncate(),
-                    hint_top,
+                    dock_height,
                 ),
             );
         }
@@ -1050,8 +1049,8 @@ impl PreviewCanvas {
                     .into_any_element(),
             );
         }
-        items.extend(self.jump_hint_overlay(frame, width, hint_top, cx));
-        items
+        items.extend(self.jump_hint_overlay(frame, width, dock_height, cx));
+        (dock, items)
     }
 
     fn overlay_banner(
@@ -1059,8 +1058,9 @@ impl PreviewCanvas {
         banner: &DiffOverlayBanner,
         layout_labels: Option<[SharedString; 2]>,
         label_widths: BannerLabelWidths,
+        hidden: bool,
         cx: &Context<Self>,
-    ) -> (AnyElement, f32) {
+    ) -> (gpui::Div, f32) {
         let left = self.area.strip.size.width + px(PANE_PADDING_X);
         let right = self.area.body.right() - self.area.paper.right()
             + px(SCROLLBAR_TRACK_WIDTH + PANE_PADDING_X);
@@ -1092,6 +1092,21 @@ impl PreviewCanvas {
             (true, false) => BANNER_INLINE_LAYOUT_HEIGHT,
             (false, false) => BANNER_HEIGHT,
         };
+        let dock_height = height + PANE_PADDING_X;
+        let dock = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .h(px(dock_height))
+            .pt(px(PANE_PADDING_X))
+            .pl(left)
+            .pr(right)
+            .bg(rgb(self.ui.bg_editor));
+        // Keep the paper viewport fixed while the zoom menu owns focus.
+        if hidden {
+            return (dock, dock_height);
+        }
         let mut layout =
             layout_labels.map(|labels| self.diff_layout_toggle(labels, label_widths.layout, cx));
         let inline_layout = if stack_layout { None } else { layout.take() };
@@ -1211,15 +1226,16 @@ impl PreviewCanvas {
                     this.exit_overlay(cx);
                 })),
             );
-        let element = popup_frame(self.mode)
+        let element = div()
             .id("preview-overlay-banner")
             .debug_selector(|| "preview-overlay-banner".into())
-            .absolute()
-            .top(px(BANNER_TOP))
-            .left(left)
-            .right(right)
+            .bg(rgb(self.surfaces.popup_bg))
+            .border_b_1()
+            .border_color(rgb(self.ui.border_subtle))
+            .flex_none()
             .h(px(height))
-            .p(px(FOCUS_CLEARANCE))
+            .p(px(BANNER_INSET))
+            .pb(px(FOCUS_CLEARANCE))
             .flex()
             .flex_col()
             .gap(px(BANNER_GAP))
@@ -1227,9 +1243,8 @@ impl PreviewCanvas {
             .text_color(rgb(self.ui.text_primary))
             .block_mouse_except_scroll()
             .child(content)
-            .children(layout)
-            .into_any_element();
-        (element, height)
+            .children(layout);
+        (dock.child(element), dock_height)
     }
 
     fn diff_layout_toggle(
@@ -1436,7 +1451,7 @@ impl PreviewCanvas {
         &mut self,
         frame: MotionFrame,
         width: f64,
-        min_top: f32,
+        dock_height: f32,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let total = self.captions.total;
@@ -1450,7 +1465,7 @@ impl PreviewCanvas {
                 None => Some(format!("{} · 1–6400%", self.tr.text(K::InvalidRange)).into()),
                 _ => None,
             };
-            message.map(|message| (message, HEIGHT + 4.))
+            message.map(|message| (message, 4.))
         });
         self.session.redraw |= self.session.bar.jump.sample(frame, jump);
         self.session.bar.jump.content.as_ref()?;
@@ -1460,7 +1475,7 @@ impl PreviewCanvas {
                 .left(px(16.))
                 .max_w(px((width - 32.).max(0.) as f32))
                 .truncate(),
-            min_top,
+            dock_height,
         )
     }
 }
@@ -1580,10 +1595,8 @@ mod tests {
                     let view = canvas.read(cx);
                     assert_eq!(view.diff_layout_mode(), DiffLayoutMode::InPlace);
                     assert_selection(window, view.mode, true);
-                    assert_eq!(
-                        px(view.session.bar.review_banner_bottom()),
-                        banner.bottom() - view.area.body.top()
-                    );
+                    assert_eq!(banner.bottom(), view.area.body.top());
+                    assert_eq!(banner.bottom(), view.area.paper.top());
                     let style = window.text_style();
                     for (key, segment) in [
                         (K::DiffLayoutInPlace, in_place),
@@ -1643,13 +1656,15 @@ mod tests {
             let (mut app, mut visual, canvas) = pending();
             let mut events = app.events::<CanvasEvent, _>(&canvas);
             assert!(visual.debug_bounds("preview-compile-progress").is_some());
+            let toolbar = visual.debug_bounds("preview-toolbar").unwrap();
+            app.read(|cx| assert_eq!(canvas.read(cx).area.body.top(), toolbar.bottom()));
             let banner = overlay_banner(
                 "Changes to an exceptionally long document title that cannot fit",
                 true,
             );
             canvas.update(&mut app, |view, cx| {
                 view.set_appearance(&Theme::new(mode), Arc::new(I18nBundle::default()), true);
-                view.enter_overlay(snapshot(), banner, cx);
+                view.enter_overlay(snapshot(), banner.clone(), cx);
                 view.set_thumbnails(true);
             });
             frame(&mut visual);
@@ -1684,8 +1699,11 @@ mod tests {
                 assert_eq!(banner.top(), toolbar.bottom() + px(PANE_PADDING_X));
                 visual.update(|_, cx| {
                     let area = canvas.read(cx).area;
+                    assert!(area.strip.size.width > px(0.));
                     assert_eq!(banner.left(), area.strip.right() + px(PANE_PADDING_X));
                     assert!(banner.right() <= area.paper.right() - px(SCROLLBAR_TRACK_WIDTH));
+                    assert_eq!(banner.bottom(), area.body.top());
+                    assert!((area.paper.top() - banner.bottom()).abs() <= px(0.5));
                 });
                 assert!(title.right() <= added.left() && added.right() <= deleted.left());
                 assert!(deleted.right() <= export.left());
@@ -1706,14 +1724,33 @@ mod tests {
                 assert_eq!(events.try_recv().unwrap(), CanvasEvent::ExportOverlayPdf);
                 app.read(|cx| assert!(canvas.read(cx).is_overlay_active()));
             }
+            let geometry = |cx: &App| {
+                let view = canvas.read(cx);
+                (view.area.body, view.area.paper, view.nav.view)
+            };
+            let before_zoom = app.read(geometry);
+            canvas.update(&mut app, |view, cx| {
+                view.update_overlay_banner(
+                    DiffOverlayBanner {
+                        compiling: false,
+                        ..banner
+                    },
+                    cx,
+                );
+            });
+            frame(&mut visual);
+            assert_eq!(app.read(geometry), before_zoom);
             let zoom = visual.debug_bounds("preview-zoom-trigger").unwrap();
             visual.simulate_click(zoom.center(), Default::default());
             frame(&mut visual);
             assert!(visual.debug_bounds("preview-zoom-surface").is_some());
             assert!(visual.debug_bounds("preview-overlay-banner").is_none());
+            assert_eq!(app.read(geometry), before_zoom);
             visual.simulate_keystrokes("escape");
             frame(&mut visual);
+            assert!(visual.debug_bounds("preview-zoom-surface").is_none());
             assert!(visual.debug_bounds("preview-overlay-banner").is_some());
+            assert_eq!(app.read(geometry), before_zoom);
 
             visual.update(|window, cx| {
                 canvas.update(cx, |view, cx| view.edit(Field::Page, window, cx));
@@ -1729,6 +1766,8 @@ mod tests {
             visual.simulate_click(exit.center(), Default::default());
             frame(&mut visual);
             assert!(visual.debug_bounds("preview-overlay-banner").is_none());
+            let toolbar = visual.debug_bounds("preview-toolbar").unwrap();
+            app.read(|cx| assert_eq!(canvas.read(cx).area.body.top(), toolbar.bottom()));
             assert_eq!(events.try_recv().unwrap(), CanvasEvent::OverlayExited);
             assert!(events.try_recv().is_err());
             app.read(|cx| assert!(canvas.read(cx).session.bar.banner_widths.is_none()));

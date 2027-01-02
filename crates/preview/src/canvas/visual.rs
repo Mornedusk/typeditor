@@ -7,6 +7,8 @@ use std::{
     task::{Poll, Waker},
 };
 
+pub(super) const TOP_SCROLL_TOLERANCE: f64 = 1.0;
+
 pub(super) struct VisualDiff {
     pub(super) before_engine: RenderEngine,
     pub(super) before_images: Images,
@@ -162,7 +164,11 @@ impl PreviewCanvas {
         if let Some(request) = &mut self.visual_load.request {
             request.mode = mode;
         }
-        let anchor = self.nav.center_anchor();
+        let anchor = if self.nav.view.scroll_y <= TOP_SCROLL_TOLERANCE {
+            None
+        } else {
+            self.nav.center_anchor()
+        };
         if let Some(visual) = &mut self.visual {
             visual.mode = mode;
             visual.review = ReviewState::default();
@@ -266,6 +272,8 @@ impl PreviewCanvas {
         };
         let visual_landing = if replacing {
             VisualLanding::Preserve(self.nav.view)
+        } else if self.nav.view.scroll_y <= TOP_SCROLL_TOLERANCE {
+            VisualLanding::Refit(None)
         } else {
             VisualLanding::Refit(landing.as_ref().map(|landing| landing.anchor))
         };

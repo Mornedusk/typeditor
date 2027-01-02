@@ -315,6 +315,230 @@ fn click_control(visual: &mut VisualTestContext, selector: &'static str) {
     frame(visual);
 }
 
+#[cfg(debug_assertions)]
+const DIFF_LAYOUT_STEPS: [(DiffLayoutMode, Option<&str>); 3] = [
+    (DiffLayoutMode::InPlace, None),
+    (
+        DiffLayoutMode::SideBySide,
+        Some("preview-diff-side-by-side"),
+    ),
+    (DiffLayoutMode::InPlace, Some("preview-diff-in-place")),
+];
+
+#[cfg(debug_assertions)]
+fn publish_live_at_width(
+    visual: &mut VisualTestContext,
+    canvas: &Entity<PreviewCanvas>,
+    revision: &Revision,
+    width: f32,
+) {
+    let width = gpui::px(width);
+    visual.simulate_resize(gpui::size(width, gpui::px(480.)));
+    visual.update(|_, cx| {
+        canvas.update(cx, |view, cx| {
+            view.nav.reduced = true;
+            view.publish(Some(revision.snapshot.clone()));
+            cx.notify();
+        });
+    });
+    wait_for(visual, canvas, "live book at the pane width", |view, _| {
+        (view.displayed_build() == Some(revision.snapshot.id) && view.area.body.size.width == width)
+            .then_some(())
+    });
+}
+
+#[cfg(debug_assertions)]
+fn assert_diff_chrome(visual: &mut VisualTestContext, stacked: bool) -> Bounds<Pixels> {
+    let toolbar = visual.debug_bounds("preview-toolbar").unwrap();
+    let banner = visual.debug_bounds("preview-overlay-banner").unwrap();
+    let switch = visual.debug_bounds("preview-diff-layout").unwrap();
+    let export = visual.debug_bounds("preview-overlay-export").unwrap();
+    assert!(toolbar.bottom() <= banner.top());
+    assert!(banner.top() <= switch.top() && switch.bottom() <= banner.bottom());
+    if stacked {
+        assert!(export.bottom() <= switch.top());
+    } else {
+        assert_eq!(switch.center().y, export.center().y);
+        assert!(switch.right() <= export.left());
+    }
+    banner
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn diff_at_live_top_keeps_first_papers_below_the_localized_banner() {
+    use typeditor_theme::{contracts::Locale, tokens::METRICS};
+
+    let before = Revision::compile(1, "Copper moon", 4);
+    let after = Revision::compile(2, "Violet dawn", 4);
+    let comparison = before.compare(&after, true);
+    for locale in [Locale::ZhCn, Locale::EnUs] {
+        let tr = Arc::new(I18nBundle::builtin(locale));
+        let locale = tr.locale();
+        let mut input = comparison.clone();
+        input.banner.title = tr.text(TextKey::DiffTitle).replace("{file}", ENTRY).into();
+        input.banner.export_pdf_label = tr.text(TextKey::DiffExportPdf).into();
+        input.banner.exit_label = tr.text(TextKey::ExitDiff).into();
+        for (width, stacked) in [(800., false), (METRICS.preview_min_width, true)] {
+            let (mut app, mut visual, canvas) = pending();
+            canvas.update(&mut app, |view, _| {
+                view.set_appearance(&Theme::new(view.mode), tr.clone(), true);
+            });
+            publish_live_at_width(&mut visual, &canvas, &before, width);
+            canvas.update(&mut app, |view, cx| {
+                assert_eq!(view.viewport().scroll_y, 0.);
+                view.enter_visual_diff(input.clone(), cx);
+            });
+            wait_for_install(&mut visual, &canvas, &input, None);
+            for (mode, selector) in DIFF_LAYOUT_STEPS {
+                if let Some(selector) = selector {
+                    click_control(&mut visual, selector);
+                }
+                frame(&mut visual);
+                let banner = assert_diff_chrome(&mut visual, stacked);
+                app.read(|cx| {
+                    let view = canvas.read(cx);
+                    let diff = view.visual.as_ref().unwrap();
+                    assert_eq!(diff.mode, mode);
+                    assert_eq!(view.viewport().scroll_y, 0., "{locale:?} {width} {mode:?}");
+                    assert!(banner.bottom() <= view.area.body.top());
+                    assert!(banner.bottom() <= view.area.paper.top());
+                    let cards = diff
+                        .index
+                        .visible(&diff.plan, diff.mode, &view.nav, view.area.paper)
+                        .cards;
+                    let first = cards.first().expect("visible first paper");
+                    let row = view.nav.layout.rect(0, view.viewport()).unwrap();
+                    let row_top = f64::from(view.area.paper.top()) + row.y;
+                    assert!((f64::from(first.top()) - row_top).abs() * view.nav.scale <= 0.5);
+                    let first_row = cards.iter().take_while(|card| card.top() == first.top());
+                    let columns = if mode == DiffLayoutMode::SideBySide {
+                        2
+                    } else {
+                        1
+                    };
+                    assert_eq!(
+                        first_row.clone().count(),
+                        columns,
+                        "{locale:?} {width} {mode:?}"
+                    );
+                    for card in first_row {
+                        assert!(!card.is_empty());
+                        assert!(banner.bottom() <= card.top());
+                    }
+                    if columns == 2 {
+                        assert!(first.right() < cards[1].left());
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn diff_landing_respects_top_boundary_and_preserves_mid_scroll_center() {
+    use gpui::{px, size};
+    use typeditor_theme::tokens::METRICS;
+
+    let before = Revision::compile(1, "Copper moon", 6);
+    let after = Revision::compile(2, "Violet dawn", 6);
+    let input = before.compare(&after, true);
+    let fraction = 0.75;
+    for near_top in [true, false] {
+        let (mut app, mut visual, canvas) = pending();
+        publish_live_at_width(&mut visual, &canvas, &before, 800.);
+
+        let set_scroll = |view: &mut PreviewCanvas, cx: &mut Context<PreviewCanvas>| {
+            let viewport = view.viewport();
+            let page = view.nav.layout.rect(0, viewport).unwrap();
+            let dy = if near_top {
+                1.0 - viewport.scroll_y
+            } else {
+                page.y + page.height * fraction - viewport.height / 2.
+            };
+            view.nav.scroll(0., dy, view.now());
+            cx.notify();
+        };
+        let assert_center = |view: &PreviewCanvas| {
+            let viewport = view.viewport();
+            let page = view.nav.layout.rect(0, viewport).unwrap();
+            let center = viewport.height / 2.;
+            let max_scroll = view.nav.layout.extent(viewport).1 - viewport.height;
+            assert!(viewport.scroll_y > 100. && viewport.scroll_y < max_scroll);
+            assert!(page.y < center && center < page.y + page.height);
+            assert_eq!(view.nav.current(), Some(1));
+            let error_px = (page.y + page.height * fraction - center).abs() * view.nav.scale;
+            assert!(error_px <= 0.5, "center moved by {error_px} device px");
+            (viewport, page.height / viewport.scale())
+        };
+
+        canvas.update(&mut app, set_scroll);
+        frame(&mut visual);
+        let live_center = app.read(|cx| {
+            let view = canvas.read(cx);
+            if near_top {
+                assert_eq!(view.viewport().scroll_y, 1.0);
+                None
+            } else {
+                Some(assert_center(view))
+            }
+        });
+        canvas.update(&mut app, |view, cx| {
+            view.enter_visual_diff(input.clone(), cx)
+        });
+        wait_for_install(&mut visual, &canvas, &input, None);
+        for (mode, selector) in DIFF_LAYOUT_STEPS {
+            if let Some(selector) = selector {
+                if near_top {
+                    canvas.update(&mut app, set_scroll);
+                    frame(&mut visual);
+                    app.read(|cx| assert_eq!(canvas.read(cx).viewport().scroll_y, 1.0));
+                }
+                click_control(&mut visual, selector);
+            }
+            frame(&mut visual);
+            app.read(|cx| {
+                let view = canvas.read(cx);
+                assert_eq!(view.visual.as_ref().unwrap().mode, mode);
+                if let Some((live_viewport, live_height_pt)) = live_center {
+                    let (viewport, height_pt) = assert_center(view);
+                    match mode {
+                        DiffLayoutMode::InPlace => {
+                            assert!(height_pt > live_height_pt + 1.);
+                            assert_eq!(viewport.zoom, live_viewport.zoom);
+                        }
+                        DiffLayoutMode::SideBySide => {
+                            assert!((height_pt - live_height_pt).abs() < 0.5);
+                            assert!(viewport.zoom < live_viewport.zoom);
+                        }
+                    }
+                } else {
+                    assert_eq!(view.viewport().scroll_y, 0.);
+                }
+            });
+        }
+
+        let wide_banner = assert_diff_chrome(&mut visual, false);
+        let wide_viewport = app.read(|cx| canvas.read(cx).viewport());
+        visual.simulate_resize(size(px(METRICS.preview_min_width), px(480.)));
+        frame(&mut visual);
+        frame(&mut visual);
+        assert!(assert_diff_chrome(&mut visual, true).bottom() > wide_banner.bottom());
+        app.read(|cx| {
+            let view = canvas.read(cx);
+            assert_eq!(view.area.body.size.width, px(METRICS.preview_min_width));
+            if !near_top {
+                let (viewport, _) = assert_center(view);
+                assert!(viewport.zoom < wide_viewport.zoom);
+                assert!(viewport.height < wide_viewport.height);
+            } else {
+                assert_eq!(view.viewport().scroll_y, 0.);
+            }
+        });
+    }
+}
+
 #[test]
 fn both_layouts_paint_before_and_after_in_each_theme_and_paper_mode() {
     let before = Revision::compile(1, "Copper moon", 1);

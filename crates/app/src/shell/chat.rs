@@ -149,7 +149,7 @@ pub(super) struct Conversation {
     pub(super) images: images::ImageState,
     pub(super) followups: queue::FollowUps,
     retry: VecDeque<(usize, live::RetryPrompt)>,
-    selection_segment: Option<(usize, Option<usize>)>,
+    selection_segment: Option<(usize, Option<usize>, usize)>,
     pub(super) scroll: ListState,
 }
 impl Default for Conversation {
@@ -242,47 +242,34 @@ impl<R> Message<R> {
 /// Only the active tail is mutable. Archived blocks clone an Arc at paint.
 #[derive(Default)]
 struct Block {
-    tail: String,
+    tail: math::AppendTail,
     frozen: SharedString,
-    markdown: std::cell::RefCell<Option<(usize, SharedString)>>,
+    markdown: std::cell::RefCell<math::StreamingMarkdown>,
 }
 impl Block {
     fn adopt_frozen(&mut self, source: SharedString) {
-        self.markdown.get_mut().take();
-        self.tail = String::new();
+        *self.markdown.get_mut() = Default::default();
+        self.tail = Default::default();
         self.frozen = source;
     }
     fn finish(&mut self) {
-        self.markdown.get_mut().take();
         if !self.tail.is_empty() {
-            self.frozen = std::mem::take(&mut self.tail).into();
+            let source = std::mem::take(&mut self.tail).into_string();
+            self.adopt_frozen(source.into());
         }
     }
     fn display(&self) -> SharedString {
         if self.tail.is_empty() {
             self.frozen.clone()
         } else {
-            self.tail.clone().into()
+            SharedString::from(&*self.tail)
         }
     }
-    fn markdown_display(&self) -> SharedString {
-        let mut cached = self.markdown.borrow_mut();
+    fn markdown_parts(&self) -> math::MarkdownParts {
         if self.tail.is_empty() {
-            cached.take();
-            return self.frozen.clone();
+            return math::MarkdownParts::frozen(self.frozen.clone());
         }
-        let len = self.tail.len();
-        if let Some((size, display)) = cached.as_ref()
-            && *size == len
-        {
-            return display.clone();
-        }
-        let display: SharedString = match math::stabilize_streaming_markdown(&self.tail) {
-            std::borrow::Cow::Borrowed(source) => source.into(),
-            std::borrow::Cow::Owned(source) => source.into(),
-        };
-        *cached = Some((len, display.clone()));
-        display
+        self.markdown.borrow_mut().update(&self.tail)
     }
     fn is_empty(&self) -> bool {
         self.tail.is_empty() && self.frozen.is_empty()
@@ -377,7 +364,7 @@ impl Workbench {
         &self,
         id: (&'static str, usize),
         segment: Option<usize>,
-        source: SharedString,
+        part: math::MarkdownPart,
         prompt: Option<&Prompt>,
         cx: &Cx,
     ) -> impl IntoElement + use<> {
@@ -395,21 +382,32 @@ impl Workbench {
         let extensions = MarkdownExtensions::default().raw_html(false);
         let answer = id.0 == "answer";
         let reasoning = id.0 == "reasoning";
+        let offset = part.offset;
+        let highlighter = if prompt.is_none() {
+            segment.and_then(|segment| {
+                self.assistant
+                    .chat
+                    .math
+                    .part_highlighter(id.1, segment, &part)
+            })
+        } else {
+            None
+        };
         let (source, extensions) = if let Some(p) = prompt {
             (
-                source,
+                part.source,
                 extensions.plugin(prompt::References {
                     nodes: p.nodes.clone(),
                     ui,
                 }),
             )
-        } else if answer && let Some(segment) = segment {
+        } else if let Some(segment) = segment {
             self.assistant
                 .chat
                 .math
-                .extensions(id.1, segment, source, weak.clone(), extensions)
+                .extensions(id.1, segment, &part, weak.clone(), extensions)
         } else {
-            (source, extensions)
+            (part.source, extensions)
         };
         let displayed = source.clone();
         let mut style = self.markdown_style(cx);
@@ -426,12 +424,9 @@ impl Workbench {
             )
             .style(style)
             .inline_code_style(self.inline_code_style())
-            .when_some(
-                segment
-                    .filter(|_| answer)
-                    .and_then(|segment| self.assistant.chat.math.highlighter(id.1, segment)),
-                |view, highlighter| view.shared_code_block_highlighter(highlighter),
-            )
+            .when_some(highlighter, |view, highlighter| {
+                view.shared_code_block_highlighter(highlighter)
+            })
             .code_block_actions(move |block, w, _| {
                 let measure = |text: &str| surface::advance(w, text, 12.);
                 // Leave the same room for the copy confirmation as the resting label.
@@ -481,7 +476,7 @@ impl Workbench {
                     let item = s.assistant.chat.scroll.bounds_for_item(id.1);
                     let review = &mut s.assistant.review;
                     let owner = &mut s.assistant.chat.selection_segment;
-                    if sel.is_none() && *owner != Some((id.1, segment)) {
+                    if sel.is_none() && *owner != Some((id.1, segment, offset)) {
                         return;
                     }
                     review.selection = sel.filter(|sel| !sel.text.is_empty()).map(|sel| {
@@ -503,7 +498,7 @@ impl Workbench {
                         );
                         excerpt
                     });
-                    *owner = review.selection.as_ref().map(|_| (id.1, segment));
+                    *owner = review.selection.as_ref().map(|_| (id.1, segment, offset));
                     cx.notify();
                 });
             })
@@ -664,12 +659,31 @@ impl Workbench {
                         d.child(self.markdown(
                             ("user", turn),
                             segment,
-                            prompt.markup.clone(),
+                            math::MarkdownPart::frozen(prompt.markup.clone()),
                             Some(prompt),
                             cx,
                         ))
                     }),
             )
+    }
+
+    fn markdown_block(
+        &self,
+        id: (&'static str, usize),
+        segment: usize,
+        block: &Block,
+        cx: &Cx,
+    ) -> Div {
+        col()
+            .w_full()
+            .min_w_0()
+            .children(block.markdown_parts().iter().map(|part| {
+                div()
+                    .id(("markdown-part", part.offset))
+                    .w_full()
+                    .min_w_0()
+                    .child(self.markdown(id, Some(segment), part.clone(), None, cx))
+            }))
     }
 
     fn assistant_prose(
@@ -701,13 +715,7 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .line_height(px(21.))
-            .child(self.markdown(
-                ("answer", turn),
-                Some(segment),
-                block.markdown_display(),
-                None,
-                cx,
-            ))
+            .child(self.markdown_block(("answer", turn), segment, block, cx))
     }
 
     fn segment_view(
@@ -811,17 +819,7 @@ impl Workbench {
                                 .text_color(rgb(self.ui().text_secondary))
                                 .italic()
                                 .debug_selector(move || format!("reasoning-{turn}-{index}"))
-                                .child(self.markdown(
-                                    ("reasoning", turn),
-                                    Some(index),
-                                    if completed_at.is_none() {
-                                        text.markdown_display()
-                                    } else {
-                                        text.display()
-                                    },
-                                    None,
-                                    cx,
-                                )),
+                                .child(self.markdown_block(("reasoning", turn), index, text, cx)),
                         )
                     });
             }

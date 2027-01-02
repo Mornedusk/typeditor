@@ -32,6 +32,312 @@ fn compact_started(s: &LiveSession) -> io::Result<()> {
     Ok(())
 }
 
+fn shutdown_compaction_peer(dir: &TempDir, s: LiveSession) -> io::Result<()> {
+    let lease = peer_lease(dir)?;
+    send(&s, C::Shutdown)?;
+    assert_eq!(next(&s)?, E::Disconnected(None));
+    assert_eq!(s.pid(), None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while lease.try_lock().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "peer descendant survived shutdown"
+        );
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_compaction_ignores_a_delayed_start_for_a_completed_turn() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let mut steps = String::from(CODEX_AUDIT_THREAD);
+    steps.push_str(&audit_finish_steps(6, "old"));
+    steps.push_str(
+        r#">
+{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"old"}}}
+{"id":7,"result":{"turn":{"id":"correct"}}}
+{"method":"item/started","params":{"threadId":"thread","turnId":"correct","item":{"type":"contextCompaction","id":"summary"}}}
+{"method":"item/completed","params":{"threadId":"thread","turnId":"correct","item":{"type":"contextCompaction","id":"summary","summary":"Retained"}}}
+{"method":"thread/compacted","params":{"threadId":"thread","turnId":"correct","summary":"Retained"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"correct","status":"completed"}}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"old","status":"completed"}}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"correct","status":"completed"}}}
+"#,
+    );
+    steps.push_str(&audit_finish_steps(8, "next"));
+    steps.push_str(&audit_list_steps(9));
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+    audit_finish_turn(&s, "old")?;
+
+    // The application's /compact action sends CompactSession.
+    send(&s, C::CompactSession)?;
+    compact_started(&s)?;
+    assert_eq!(
+        next(&s)?,
+        E::Compaction {
+            in_progress: false,
+            summary: Some("Retained".into())
+        }
+    );
+    audit_completed(&s)?;
+    send(&s, C::CancelTurn)?;
+    audit_finish_turn(&s, "next")?;
+    audit_list(&s)?;
+
+    let frames = trace(&dir, &s)?;
+    assert_rpc_methods(
+        &frames[6..],
+        &[
+            "turn/start",
+            "thread/compact/start",
+            "turn/start",
+            "thread/list",
+        ],
+    );
+    assert_eq!(frames[7]["params"], json!({"threadId":"thread"}));
+    assert_eq!(frames[8]["params"]["threadId"], "thread");
+    shutdown_compaction_peer(&dir, s)
+}
+
+#[test]
+fn codex_compaction_settles_from_scoped_thread_notification_after_empty_ack() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let mut steps = String::from(CODEX_AUDIT_THREAD);
+    steps.push_str(
+        r#">
+{"id":6,"result":{}}
+{"method":"thread/compacted","params":{"threadId":"other","turnId":"compact","summary":"Foreign"}}
+{"method":"thread/compacted","params":{"threadId":"thread","turnId":"compact","summary":"Compacted"}}
+"#,
+    );
+    steps.push_str(&audit_finish_steps(7, "next"));
+    steps.push_str(&audit_list_steps(8));
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+
+    send(&s, C::CompactSession)?;
+    compact_started(&s)?;
+    assert_eq!(
+        next(&s)?,
+        E::Compaction {
+            in_progress: false,
+            summary: Some("Compacted".into())
+        }
+    );
+    audit_completed(&s)?;
+    send(&s, C::CancelTurn)?;
+    audit_finish_turn(&s, "next")?;
+    audit_list(&s)?;
+
+    let frames = trace(&dir, &s)?;
+    assert_rpc_methods(
+        &frames[6..],
+        &["thread/compact/start", "turn/start", "thread/list"],
+    );
+    assert_eq!(frames[6]["params"], json!({"threadId":"thread"}));
+    assert_eq!(frames[7]["params"]["threadId"], "thread");
+    shutdown_compaction_peer(&dir, s)
+}
+
+#[test]
+fn codex_compaction_queued_cancel_targets_only_the_authoritative_turn() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let mut steps = String::from(CODEX_AUDIT_THREAD);
+    steps.push_str(&audit_finish_steps(6, "old"));
+    steps.push_str(
+        r#">
+{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"old"}}}
+"#,
+    );
+    steps.push_str(&audit_list_steps(8));
+    steps.push_str(&audit_list_steps(9));
+    steps.push_str(
+        r#"{"id":7,"result":{"turn":{"id":"correct"}}}
+>
+{"id":10,"result":{}}
+{"method":"thread/compacted","params":{"threadId":"thread","turnId":"correct","summary":"Retained"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"correct","status":"completed"}}}
+"#,
+    );
+    steps.push_str(&audit_finish_steps(11, "next"));
+    steps.push_str(&audit_list_steps(12));
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+    audit_finish_turn(&s, "old")?;
+    send(&s, C::CompactSession)?;
+    compact_started(&s)?;
+
+    // Drain the delayed start before cancelling, then release the compact acknowledgement.
+    audit_list(&s)?;
+    send(&s, C::CancelTurn)?;
+    audit_list(&s)?;
+    assert_eq!(
+        next(&s)?,
+        E::Compaction {
+            in_progress: false,
+            summary: Some("Retained".into())
+        }
+    );
+    audit_completed(&s)?;
+    audit_finish_turn(&s, "next")?;
+    audit_list(&s)?;
+
+    let frames = trace(&dir, &s)?;
+    assert_rpc_methods(
+        &frames[6..],
+        &[
+            "turn/start",
+            "thread/compact/start",
+            "thread/list",
+            "thread/list",
+            "turn/interrupt",
+            "turn/start",
+            "thread/list",
+        ],
+    );
+    assert_eq!(
+        frames[10]["params"],
+        json!({"threadId":"thread","turnId":"correct"})
+    );
+    assert_eq!(frames[11]["params"]["threadId"], "thread");
+    shutdown_compaction_peer(&dir, s)
+}
+
+#[test]
+fn codex_compaction_recovers_only_when_interrupt_reports_an_unknown_turn() -> io::Result<()> {
+    for binding in [
+        r#"{"id":6,"result":{"turn":{"id":"compact"}}}"#,
+        r#"{"id":6,"result":{}}
+{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}"#,
+        r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"compact"}}}"#,
+    ] {
+        let dir = TempDir::new()?;
+        let mut steps = format!("{CODEX_AUDIT_THREAD}>\n{binding}\n");
+        steps.push_str(
+            r#">
+{"id":7,"error":{"code":-32603,"message":"interrupt failed"}}
+>
+{"id":8,"error":{"code":-32600,"message":"Unknown turn: compact"}}
+"#,
+        );
+        steps.push_str(&audit_finish_steps(9, "next"));
+        steps.push_str(&audit_list_steps(10));
+        let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+        audit_connected(&s, "thread")?;
+
+        send(&s, C::CompactSession)?;
+        compact_started(&s)?;
+        send(&s, C::CancelTurn)?;
+        assert_eq!(next(&s)?, status("interrupt failed", false, false));
+        assert_eq!(next(&s)?, E::InterruptRejected(AiError::RequestFailed));
+        send(&s, C::CompactSession)?;
+        assert_eq!(
+            next(&s)?,
+            E::CommandError {
+                option_id: None,
+                message: AiError::TurnBusy
+            }
+        );
+
+        send(&s, C::CancelTurn)?;
+        let event = next(&s).map_err(|error| io::Error::other(format!("{binding}: {error}")))?;
+        assert_eq!(event, E::CompactionInterrupted, "{binding}");
+        assert_eq!(next(&s)?, E::TurnCancelled);
+        audit_finish_turn(&s, "next")?;
+        audit_list(&s)?;
+
+        let frames = trace(&dir, &s)?;
+        assert_rpc_methods(
+            &frames[6..],
+            &[
+                "thread/compact/start",
+                "turn/interrupt",
+                "turn/interrupt",
+                "turn/start",
+                "thread/list",
+            ],
+        );
+        for frame in &frames[7..=8] {
+            assert_eq!(
+                frame["params"],
+                json!({"threadId":"thread","turnId":"compact"})
+            );
+        }
+        assert_eq!(frames[9]["params"]["threadId"], "thread");
+        shutdown_compaction_peer(&dir, s)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_compaction_establishes_the_turn_over_a_missing_or_provisional_binding() -> io::Result<()> {
+    let started =
+        r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"provisional"}}}"#;
+    let completed = r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"correct","status":"completed"}}}"#;
+    let empty_ack = r#"{"id":6,"result":{}}"#;
+    let bound_ack = r#"{"id":6,"result":{"turnId":"correct"}}"#;
+    let items = r#"{"method":"item/completed","params":{"threadId":"other","turnId":"foreign","item":{"type":"contextCompaction","id":"summary","summary":"Foreign"}}}
+{"method":"item/completed","params":{"threadId":"thread","turnId":"correct","item":{"type":"contextCompaction","id":"summary","summary":"Retained"}}}
+{"method":"turn/completed","params":{"threadId":"other","turn":{"id":"correct","status":"failed"}}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"foreign","status":"failed"}}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"provisional","status":"failed"}}}"#;
+    let cases: [(&str, &[&str], Option<&str>); 4] = [
+        (
+            "item creates binding",
+            &[empty_ack, items, completed],
+            Some("Retained"),
+        ),
+        (
+            "item corrects binding",
+            &[started, empty_ack, items, completed],
+            Some("Retained"),
+        ),
+        (
+            "RPC corrects binding",
+            &[started, bound_ack, completed],
+            None,
+        ),
+        (
+            "completion precedes empty acknowledgment",
+            &[completed, empty_ack],
+            None,
+        ),
+    ];
+    for (case, frames, summary) in cases {
+        let dir = TempDir::new()?;
+        let steps = format!(
+            "{CODEX_AUDIT_THREAD}>\n{}\n{}{}",
+            frames.join("\n"),
+            audit_finish_steps(7, "next"),
+            audit_list_steps(8)
+        );
+        let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+        audit_connected(&s, "thread")?;
+        send(&s, C::CompactSession)?;
+        compact_started(&s)?;
+        let event = next(&s).map_err(|error| io::Error::other(format!("{case}: {error}")))?;
+        assert_eq!(
+            event,
+            E::Compaction {
+                in_progress: false,
+                summary: summary.map(str::to_owned)
+            },
+            "{case}"
+        );
+        audit_completed(&s)?;
+        audit_finish_turn(&s, "next")?;
+        audit_list(&s)?;
+        assert_rpc_methods(
+            &trace(&dir, &s)?[6..],
+            &["thread/compact/start", "turn/start", "thread/list"],
+        );
+        shutdown_compaction_peer(&dir, s)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn codex_compaction_releases_turn_on_legacy_completion_and_modern_failure() -> io::Result<()> {
     let dir = TempDir::new()?;

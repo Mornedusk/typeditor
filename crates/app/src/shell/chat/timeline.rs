@@ -118,7 +118,7 @@ impl Message {
             let segment = match part {
                 HistorySegment::Thinking(tail) => TurnSegment::Reasoning {
                     text: Block {
-                        tail,
+                        tail: tail.into(),
                         ..Default::default()
                     },
                     started_at: now,
@@ -132,7 +132,7 @@ impl Message {
                 HistorySegment::Text(tail) => {
                     message.text.tail.push_str(&tail);
                     TurnSegment::Prose(Block {
-                        tail,
+                        tail: tail.into(),
                         ..Default::default()
                     })
                 }
@@ -166,7 +166,7 @@ impl<R> Message<R> {
                     self.push_segment(
                         TurnSegment::Reasoning {
                             text: Block {
-                                tail: chunk,
+                                tail: chunk.into(),
                                 ..Default::default()
                             },
                             started_at: now,
@@ -242,7 +242,7 @@ impl<R> Message<R> {
                     }
                     self.push_segment(
                         TurnSegment::Prose(Block {
-                            tail: chunk,
+                            tail: chunk.into(),
                             ..Default::default()
                         }),
                         now,

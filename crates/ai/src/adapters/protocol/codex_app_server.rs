@@ -13,7 +13,7 @@ use crate::{
     ToolKind,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 type Wire<'a> = Rpc<'a, Pending>;
 
@@ -109,6 +109,30 @@ fn terminal_turn(turn: &Value) -> bool {
     )
 }
 
+fn interrupt_target_gone(error: &Value) -> bool {
+    error["message"].as_str().is_some_and(|message| {
+        let message = message.to_ascii_lowercase();
+        [
+            "no active turn",
+            "unknown turn",
+            "turn not found",
+            "turn is not active",
+            "turn already gone",
+            "turn already completed",
+            "turn already finished",
+            "turn is already completed",
+            "turn has already completed",
+            "turn has already finished",
+        ]
+        .iter()
+        .any(|prefix| {
+            message
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ':', '.', ';']))
+        })
+    })
+}
+
 pub(super) enum Pending {
     Init,
     Models,
@@ -133,7 +157,14 @@ enum CodexTurn {
     Active {
         id: String,
         cancelling: bool,
+        binding: TurnBinding,
     },
+}
+
+#[derive(Clone, Copy)]
+enum TurnBinding {
+    Tentative,
+    Confirmed,
 }
 
 impl CodexTurn {
@@ -142,6 +173,7 @@ impl CodexTurn {
             Self::Active {
                 id,
                 cancelling: false,
+                ..
             } => Some(id),
             _ => None,
         }
@@ -153,6 +185,48 @@ impl CodexTurn {
                 !std::mem::replace(cancelling, true)
             }
             Self::Idle => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FinishedTurns {
+    ids: VecDeque<String>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct ManualCompaction {
+    summary: super::CompactionSummary,
+    acknowledged: bool,
+    // Ordinary early frames replay on a provisional start. Unmatched completions wait for proof.
+    early_completions: EarlyFrames,
+}
+
+impl FinishedTurns {
+    fn contains(&self, id: &str) -> bool {
+        self.ids.iter().any(|finished| finished == id)
+    }
+
+    fn remember(&mut self, id: String) {
+        if id.len() > MAX_FRAME_BYTES || self.contains(&id) {
+            return;
+        }
+        // Use the same count and byte budgets as the early lifecycle frames.
+        while self.ids.len() == MAX_PENDING_REQUESTS || self.bytes + id.len() > MAX_FRAME_BYTES {
+            if let Some(oldest) = self.ids.pop_front() {
+                self.bytes -= oldest.len();
+            }
+        }
+        self.bytes += id.len();
+        self.ids.push_back(id);
+    }
+
+    fn remember_history(&mut self, turns: &Value) {
+        for turn in items(turns).filter(|turn| terminal_turn(turn)) {
+            if let Ok(id) = required(turn, "id") {
+                self.remember(id);
+            }
         }
     }
 }
@@ -252,6 +326,7 @@ pub(super) struct Codex {
     managed_sandbox: bool,
     auto_approve: bool,
     turn: CodexTurn,
+    finished_turns: FinishedTurns,
     // Steering and interrupt replies can outlive their turns.
     turn_generation: u64,
     models: Vec<Value>,
@@ -269,7 +344,7 @@ pub(super) struct Codex {
     file_changes: FileChanges,
     thinking: Thinking,
     compactions: HashMap<String, bool>,
-    manual_compaction: Option<super::CompactionSummary>,
+    manual_compaction: Option<ManualCompaction>,
 }
 
 impl Codex {
@@ -547,7 +622,8 @@ impl Codex {
         Ok(())
     }
     fn compact(&mut self, r: &mut Wire) -> Result<()> {
-        if r.pending_count() >= MAX_PENDING_REQUESTS {
+        // Reserve an interrupt slot before a notification can bind this compaction.
+        if r.pending_count() >= MAX_PENDING_REQUESTS - 1 {
             return r.ui.command_error(None, AiError::TooManyRequests);
         }
         r.call(
@@ -560,24 +636,59 @@ impl Codex {
             cancelling: false,
             early: EarlyFrames::default(),
         };
-        self.manual_compaction = Some(super::CompactionSummary::default());
+        self.manual_compaction = Some(ManualCompaction::default());
         r.ui.emit(Event::TurnStarted { turn_id: None })?;
         r.ui.emit(compaction(true, []))
     }
 
-    fn compact_started(&mut self, r: &mut Wire, id: &str, terminal: bool) -> Result<()> {
-        let CodexTurn::Starting { cancelling, early } = &mut self.turn else {
-            return Ok(());
-        };
-        let (cancelling, early) = (*cancelling, std::mem::take(early));
-        self.turn = CodexTurn::Active {
-            id: id.into(),
-            cancelling,
-        };
-        if cancelling && !terminal {
-            self.interrupt(r)?;
+    fn compact_started(
+        &mut self,
+        r: &mut Wire,
+        id: &str,
+        binding: TurnBinding,
+        terminal: bool,
+    ) -> Result<bool> {
+        if self.finished_turns.contains(id) {
+            return Ok(false);
         }
-        self.replay_early(r, early)
+        let send_interrupt = match &mut self.turn {
+            CodexTurn::Starting { cancelling, early } => {
+                let (cancelling, early) = (*cancelling, std::mem::take(early));
+                self.turn = CodexTurn::Active {
+                    id: id.into(),
+                    cancelling,
+                    binding,
+                };
+                self.replay_early(r, early)?;
+                cancelling
+            }
+            CodexTurn::Active {
+                id: active,
+                cancelling,
+                binding: current @ TurnBinding::Tentative,
+            } if matches!(binding, TurnBinding::Confirmed) => {
+                *current = binding;
+                if active != id {
+                    self.finished_turns
+                        .remember(std::mem::replace(active, id.into()));
+                    r.discard_pending(|pending| matches!(pending, Pending::Interrupt(_)));
+                    *cancelling
+                } else {
+                    false
+                }
+            }
+            CodexTurn::Active { id: active, .. } if active == id => false,
+            _ => return Ok(false),
+        };
+        if !terminal {
+            if matches!(binding, TurnBinding::Confirmed) {
+                self.replay_compaction_completions(r)?;
+            }
+            if send_interrupt && self.turn_active() {
+                self.interrupt(r)?;
+            }
+        }
+        Ok(self.turn_active())
     }
 
     fn compact_response(&mut self, r: &mut Wire, result: &Value) -> Result<()> {
@@ -585,26 +696,43 @@ impl Codex {
             .get("turn")
             .filter(|turn| turn.is_object())
             .unwrap_or(result);
-        let id = turn["id"].as_str().filter(|id| !id.is_empty());
-        if matches!(&self.turn, CodexTurn::Active { id: active, .. } if id.is_some_and(|id| id != active.as_str()))
+        let top_id = result["turnId"].as_str().filter(|id| !id.is_empty());
+        let nested_id = turn["id"].as_str().filter(|id| !id.is_empty());
+        let terminal = terminal_turn(turn);
+        if matches!((top_id, nested_id), (Some(top), Some(nested)) if top != nested)
+            || [result, turn]
+                .iter()
+                .any(|v| v["threadId"].as_str().is_some_and(|id| id != self.sid))
         {
             return Ok(());
         }
-        let terminal = terminal_turn(turn);
-        if let Some(id) = id {
-            self.compact_started(r, id, terminal)?;
+        if let Some(id) = nested_id.or(top_id)
+            && !self.compact_started(r, id, TurnBinding::Confirmed, terminal)?
+        {
+            return Ok(());
         }
         if terminal && self.manual_compaction.is_some() {
             self.compaction_summary(turn);
             self.turn_completed(r, turn)?;
+        } else if let Some(compaction) = &mut self.manual_compaction {
+            compaction.acknowledged = true;
+            self.replay_compaction_completions(r)?;
+        }
+        Ok(())
+    }
+
+    fn replay_compaction_completions(&mut self, r: &mut Wire) -> Result<()> {
+        if let Some(compaction) = &mut self.manual_compaction {
+            let early = std::mem::take(&mut compaction.early_completions);
+            self.replay_early(r, early)?;
         }
         Ok(())
     }
 
     fn close_compaction(&mut self, r: &mut Wire, success: bool) -> Result<()> {
-        if let Some(summary) = self.manual_compaction.take() {
+        if let Some(compaction) = self.manual_compaction.take() {
             r.ui.emit(if success {
-                summary.event(false)
+                compaction.summary.event(false)
             } else {
                 Event::CompactionInterrupted
             })?;
@@ -615,11 +743,11 @@ impl Codex {
     }
 
     fn compaction_summary(&mut self, value: &Value) {
-        if let Some(summary) = &mut self.manual_compaction
+        if let Some(compaction) = &mut self.manual_compaction
             && let Some(text) = value["summary"].as_str()
         {
-            *summary = super::CompactionSummary::default();
-            summary.extend([text]);
+            compaction.summary = super::CompactionSummary::default();
+            compaction.summary.extend([text]);
         }
     }
 
@@ -670,6 +798,12 @@ impl Codex {
                 r.error(AiError::TurnFailed)
             }
         }
+    }
+
+    fn cancel_finished(&mut self, r: &mut Wire) -> Result<()> {
+        self.close_compaction(r, false)?;
+        self.finish_turn(r);
+        r.ui.emit(Event::TurnCancelled)
     }
     fn steer(
         &self,
@@ -730,6 +864,7 @@ impl Codex {
         self.turn = CodexTurn::Active {
             id: id.clone(),
             cancelling,
+            binding: TurnBinding::Confirmed,
         };
         r.ui.emit(Event::TurnStarted { turn_id: Some(id) })?;
         if cancelling {
@@ -781,23 +916,35 @@ impl Codex {
                 Pending::Steer(_) | Pending::Interrupt(_) | Pending::Compact
             )
         });
+        if let CodexTurn::Active { id, .. } = std::mem::take(&mut self.turn) {
+            self.finished_turns.remember(id);
+        }
         self.reset_turn();
     }
     fn interrupt_response(&mut self, generation: u64, result: Option<&Value>) -> Option<AiError> {
-        let CodexTurn::Active { cancelling, .. } = &mut self.turn else {
-            return None;
-        };
-        if generation != self.turn_generation || !*cancelling {
+        if !self.interrupt_is_current(generation) {
             return None;
         }
         if result.is_some() {
             self.approvals.clear();
             self.questions.clear();
             None
-        } else {
+        } else if let CodexTurn::Active { cancelling, .. } = &mut self.turn {
             *cancelling = false;
             Some(AiError::RequestFailed)
+        } else {
+            None
         }
+    }
+    fn interrupt_is_current(&self, generation: u64) -> bool {
+        generation == self.turn_generation
+            && matches!(
+                self.turn,
+                CodexTurn::Active {
+                    cancelling: true,
+                    ..
+                }
+            )
     }
     fn approval(&mut self, r: &mut Wire, id: &RpcId, p: &Value, kind: ApprovalKind) -> Result<()> {
         if self.approvals.values().any(|pending| &pending.id == id) || self.approvals.len() >= 64 {
@@ -1160,6 +1307,10 @@ impl Client for Codex {
                 let Ok(sid) = required(&v["thread"], "id") else {
                     return self.open_failed(r, previous);
                 };
+                if sid != previous {
+                    self.finished_turns = FinishedTurns::default();
+                }
+                self.finished_turns.remember_history(&v["thread"]["turns"]);
                 self.sid = sid;
                 self.mode = match v["sandbox"]["type"].as_str() {
                     Some("readOnly") => "read-only",
@@ -1203,6 +1354,15 @@ impl Client for Codex {
             Self::peer_status(r, error, false)?;
             return r.error(AiError::TurnStartFailed);
         }
+        if let Pending::Interrupt(generation) = req
+            && interrupt_target_gone(error)
+        {
+            return if self.interrupt_is_current(generation) {
+                self.cancel_finished(r)
+            } else {
+                Ok(())
+            };
+        }
         if !matches!(&req, Pending::Steer(generation) | Pending::Interrupt(generation)
             if *generation != self.turn_generation || !self.turn_active())
         {
@@ -1229,23 +1389,78 @@ impl Client for Codex {
         if method == "thread/name/updated" && id.is_none() && thread_matches {
             return publish_title(r, p);
         }
-        if self.manual_compaction.is_some() && id.is_none() && thread_matches {
+        let foreign = thread_id.is_some_and(|id| id != self.sid)
+            || matches!((top_id, nested_id), (Some(top), Some(nested)) if top != nested);
+        if foreign
+            || (self.manual_compaction.is_some()
+                && turn_id.is_some_and(|id| self.finished_turns.contains(id)))
+        {
+            return id.map_or(Ok(()), |id| r.reject(id));
+        }
+        let thread_compaction = method == "thread/compacted"
+            && id.is_none()
+            && thread_matches
+            && p["turnId"].is_null()
+            && nested_id.is_none();
+        if let Some(compaction) = &mut self.manual_compaction
+            && id.is_none()
+            && thread_matches
+        {
             let starting = matches!(self.turn, CodexTurn::Starting { .. });
             match method {
                 "turn/started" => {
-                    if let Some(turn) = nested_id.filter(|id| !id.is_empty())
-                        && top_id.is_none_or(|id| id == turn)
+                    if let Some(turn) = nested_id.filter(|id| !id.is_empty()) {
+                        self.compact_started(r, turn, TurnBinding::Tentative, false)?;
+                    }
+                    return Ok(());
+                }
+                "thread/compacted" => {
+                    let matching = if let Some(turn) = turn_id.filter(|id| !id.is_empty()) {
+                        self.compact_started(r, turn, TurnBinding::Confirmed, true)?
+                    } else {
+                        thread_compaction
+                    };
+                    if matching {
+                        self.compaction_summary(p);
+                        if starting || turn_id.is_some() {
+                            self.close_compaction(r, true)?;
+                            self.finish_turn(r);
+                            return r.ui.emit(Event::TurnCompleted {
+                                session_id: Some(self.sid.clone()),
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+                "turn/completed" if is_terminal(method, p) => {
+                    if starting {
+                        if !compaction.acknowledged {
+                            return compaction.early_completions.push(method, p, None);
+                        }
+                        if let Some(turn) = nested_id
+                            && self.compact_started(r, turn, TurnBinding::Confirmed, true)?
+                        {
+                            self.compaction_summary(&p["turn"]);
+                            return self.turn_completed(r, &p["turn"]);
+                        }
+                        return Ok(());
+                    }
+                    if !compaction.acknowledged
+                        && matches!(&self.turn, CodexTurn::Active {
+                            id, binding: TurnBinding::Tentative, ..
+                        } if Some(id.as_str()) != nested_id)
                     {
-                        return self.compact_started(r, turn, false);
+                        return compaction.early_completions.push(method, p, None);
                     }
                 }
-                "thread/compacted" if starting && p["turnId"].is_null() && nested_id.is_none() => {
-                    self.compaction_summary(p);
-                    self.close_compaction(r, true)?;
-                    self.finish_turn(r);
-                    return r.ui.emit(Event::TurnCompleted {
-                        session_id: Some(self.sid.clone()),
-                    });
+                "item/started" | "item/completed" if p["item"]["type"] == "contextCompaction" => {
+                    if let Some(turn) = top_id.filter(|id| !id.is_empty())
+                        && self.compact_started(r, turn, TurnBinding::Confirmed, false)?
+                        && method == "item/completed"
+                    {
+                        self.compaction_summary(&p["item"]);
+                    }
+                    return Ok(());
                 }
                 "error" if starting && p["turnId"].is_null() && nested_id.is_none() => {
                     return self.turn_error(r, p);
@@ -1275,44 +1490,33 @@ impl Client for Codex {
         {
             return r.reject(id);
         }
-        let thread_compaction = method == "thread/compacted"
-            && id.is_none()
-            && thread_matches
-            && p["turnId"].is_null()
-            && nested_id.is_none();
-        let foreign = thread_id.is_some_and(|id| id != self.sid)
-            || matches!((top_id, nested_id), (Some(top), Some(nested)) if top != nested);
-        let allowed = !foreign
-            && match &mut self.turn {
-                CodexTurn::Starting { cancelling, early }
-                    if thread_compaction || turn_id.is_some_and(|id| !id.is_empty()) =>
-                {
-                    // Cancellation keeps only lifecycle events that can end the turn.
-                    let defer = if self.manual_compaction.is_some() {
-                        thread_matches
-                            && id.is_none()
-                            && matches!(
-                                method,
-                                "error" | "turn/completed" | "thread/compacted" | "item/completed"
-                            )
-                            && (!*cancelling || is_terminal(method, p))
-                    } else if *cancelling {
-                        id.is_none() && is_terminal(method, p)
-                    } else {
-                        method != "turn/started" || id.is_some()
-                    };
-                    if defer {
-                        return early.push(method, p, id);
-                    }
-                    false
+        let allowed = match &mut self.turn {
+            CodexTurn::Starting { cancelling, early }
+                if thread_compaction || turn_id.is_some_and(|id| !id.is_empty()) =>
+            {
+                // Cancellation keeps only lifecycle events that can end the turn.
+                let defer = if self.manual_compaction.is_some() {
+                    thread_matches
+                        && id.is_none()
+                        && method == "error"
+                        && (!*cancelling || is_terminal(method, p))
+                } else if *cancelling {
+                    id.is_none() && is_terminal(method, p)
+                } else {
+                    method != "turn/started" || id.is_some()
+                };
+                if defer {
+                    return early.push(method, p, id);
                 }
-                CodexTurn::Starting { .. } => {
-                    turn_id.is_none()
-                        && matches!(method, "skills/changed" | "thread/tokenUsage/updated")
-                }
-                CodexTurn::Active { id, .. } => turn_id.is_none_or(|incoming| incoming == id),
-                CodexTurn::Idle => true,
-            };
+                false
+            }
+            CodexTurn::Starting { .. } => {
+                turn_id.is_none()
+                    && matches!(method, "skills/changed" | "thread/tokenUsage/updated")
+            }
+            CodexTurn::Active { id, .. } => turn_id.is_none_or(|incoming| incoming == id),
+            CodexTurn::Idle => true,
+        };
         if !allowed {
             return id.map_or(Ok(()), |id| r.reject(id));
         }
@@ -1342,10 +1546,6 @@ impl Client for Codex {
             };
         }
         match method {
-            "thread/compacted" if thread_matches && self.manual_compaction.is_some() => {
-                self.compaction_summary(p);
-                Ok(())
-            }
             "thread/compacted"
                 if streaming
                     && thread_matches
@@ -1355,6 +1555,7 @@ impl Client for Codex {
             }
             "skills/changed" => self.skills(r, true),
             "turn/completed" if thread_matches && self.turn_active() && is_terminal(method, p) => {
+                self.compaction_summary(&p["turn"]);
                 self.turn_completed(r, &p["turn"])
             }
             "item/agentMessage/delta"
@@ -1402,12 +1603,6 @@ impl Client for Codex {
                 let item = &p["item"];
                 let kind = item["type"].as_str().unwrap_or_default();
                 if kind == "contextCompaction" && thread_matches && top_id == self.turn.steer_id() {
-                    if self.manual_compaction.is_some() {
-                        if method == "item/completed" {
-                            self.compaction_summary(item);
-                        }
-                        return Ok(());
-                    }
                     return self.compaction_item(r, item, method == "item/completed");
                 }
                 if !is_tool_item(kind) {
@@ -1948,6 +2143,7 @@ mod tests {
         turn = CodexTurn::Active {
             id: "turn".into(),
             cancelling: false,
+            binding: TurnBinding::Confirmed,
         };
         assert_eq!(turn.steer_id(), Some("turn"));
         assert!(turn.cancel());
@@ -1960,6 +2156,7 @@ mod tests {
             turn: CodexTurn::Active {
                 id: "reused".into(),
                 cancelling: false,
+                binding: TurnBinding::Confirmed,
             },
             turn_generation: 2,
             ..Default::default()
@@ -2034,6 +2231,100 @@ mod tests {
     }
 
     #[test]
+    fn finished_turns_evict_oldest_at_count_and_byte_limits() {
+        let mut finished = FinishedTurns::default();
+        for index in 0..MAX_PENDING_REQUESTS {
+            finished.remember(index.to_string());
+        }
+        assert_eq!(finished.ids.len(), MAX_PENDING_REQUESTS);
+        assert!(finished.contains("0"));
+        finished.remember("0".into());
+        let latest = MAX_PENDING_REQUESTS.to_string();
+        finished.remember(latest.clone());
+        assert_eq!(finished.ids.len(), MAX_PENDING_REQUESTS);
+        assert!(!finished.contains("0"));
+        assert!(finished.contains("1"));
+        assert!(finished.contains(&latest));
+
+        let mut finished = FinishedTurns::default();
+        finished.remember("a".repeat(MAX_FRAME_BYTES - 1));
+        finished.remember("b".into());
+        assert_eq!(finished.bytes, MAX_FRAME_BYTES);
+        assert_eq!(finished.ids.len(), 2);
+        finished.remember("c".into());
+        assert_eq!(finished.ids, ["b", "c"]);
+        assert_eq!(finished.bytes, 2);
+    }
+
+    #[test]
+    fn resume_history_retires_only_identified_terminal_turns() {
+        let mut finished = FinishedTurns::default();
+        finished.remember_history(&json!([
+            {"id":"done","status":"completed"},
+            {"id":"failed","status":"failed"},
+            {"id":"stopped","status":"interrupted"},
+            {"id":"cancelled","status":"cancelled"},
+            {"id":"running","status":"inProgress"},
+            {"id":"missing-status"},
+            {"id":"","status":"completed"},
+        ]));
+        assert_eq!(finished.ids, ["done", "failed", "stopped", "cancelled"]);
+    }
+
+    #[test]
+    fn unknown_interrupt_targets_are_recognized_separately_from_generic_errors() {
+        for message in [
+            "Unknown turn: run",
+            "No active turn to interrupt",
+            "Turn not found",
+            "Turn already gone",
+            "Turn is already completed",
+        ] {
+            assert!(interrupt_target_gone(&json!({"message":message})));
+        }
+        for message in [
+            "Unknown turnover code",
+            "Interrupt failed",
+            "Turn ID mismatch",
+        ] {
+            assert!(!interrupt_target_gone(&json!({"message":message})));
+        }
+    }
+
+    #[test]
+    fn pre_acknowledgement_interrupt_is_current_until_rejected_or_finished() {
+        let mut codex = Codex {
+            turn: CodexTurn::Active {
+                id: "run".into(),
+                cancelling: true,
+                binding: TurnBinding::Tentative,
+            },
+            turn_generation: 2,
+            manual_compaction: Some(ManualCompaction::default()),
+            ..Default::default()
+        };
+        assert!(
+            !codex
+                .manual_compaction
+                .as_ref()
+                .expect("compaction")
+                .acknowledged
+        );
+        assert!(!codex.interrupt_is_current(1));
+        assert!(codex.interrupt_is_current(2));
+        assert_eq!(
+            codex.interrupt_response(2, None),
+            Some(AiError::RequestFailed)
+        );
+        assert!(!codex.interrupt_is_current(2));
+        assert!(codex.turn_active());
+        assert!(codex.turn.cancel());
+        assert!(codex.interrupt_is_current(2));
+        codex.reset_turn();
+        assert!(!codex.interrupt_is_current(2));
+    }
+
+    #[test]
     fn interrupt_responses_only_affect_the_current_cancellation() {
         let question_id = RpcId::Num(2);
         let answers = json!({"first":{"answers":["yes"]}});
@@ -2041,6 +2332,7 @@ mod tests {
             turn: CodexTurn::Active {
                 id: "second".into(),
                 cancelling: false,
+                binding: TurnBinding::Confirmed,
             },
             turn_generation: 2,
             approvals: HashMap::from([(

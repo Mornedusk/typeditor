@@ -484,6 +484,7 @@ pub(super) struct SourceProjection {
     replacements: Vec<Replacement>,
     replacements_epoch: u64,
     cached_epoch: Option<u64>,
+    review_wraps: review::WrapCache,
     frame: VecDeque<FrameGroup>,
     next_frame: VecDeque<FrameGroup>,
     tops: Vec<f64>,
@@ -935,6 +936,7 @@ impl SourceProjection {
             lines.len(),
             self.replacements_epoch,
             previous.map(|g| &g.review),
+            &mut self.review_wraps,
         );
         let source = shape.group(
             lines,
@@ -1014,6 +1016,9 @@ impl SourceProjection {
         };
         let total = self.tree.total();
         let reset = self.dirty || total.lines != text.lines_len() || total.bytes != text.len();
+        if changed || reset || resized {
+            self.review_wraps = review::WrapCache::default();
+        }
         if reset {
             self.frame.clear();
             self.joined.clear();

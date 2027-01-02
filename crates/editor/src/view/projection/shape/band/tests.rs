@@ -64,9 +64,21 @@ fn round_trip(p: &SourceProjection, byte: usize) {
 
 #[test]
 fn applied_deletion_seeks_bounded_windows_through_middle_and_end() {
-    let (_, mut visual, editor) = mounted("current\nsecond\nthird");
+    for soft_wrap in [false, true] {
+        check_applied_deletion_seek(soft_wrap);
+    }
+}
+
+fn check_applied_deletion_seek(soft_wrap: bool) {
+    let text = if soft_wrap {
+        "current\nsecond\nthird\nfourth\nfifth\nsixth\nseventh"
+    } else {
+        "current\nsecond\nthird"
+    };
+    let (_, mut visual, editor) = mounted(text);
     visual.update(|w, cx| {
         editor.update(cx, |view, cx| {
+            view.set_soft_wrap(soft_wrap, w, cx);
             let half = 20_000;
             let mut old = "old\n".repeat(half);
             old.push_str(&"界".repeat(300_000));
@@ -87,11 +99,24 @@ fn applied_deletion_seeks_bounded_windows_through_middle_and_end() {
             p.layout(view, bounds, font.clone(), w);
             assert_eq!(p.scroll_y, 0.);
             assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted));
-            let step = p.frame[0].review.prefix_height() / (2 * half + 1) as f64;
+            let (first, top) = p.rows().next().expect("first deleted row");
+            assert_eq!(top, p.viewport.top());
+            let step = f64::from(first.height);
+            let deleted_rows = p.frame[0].review.prefix_rows();
+            assert!((p.frame[0].review.prefix_height() - deleted_rows as f64 * step).abs() < 0.01);
+            let long_line_rows = deleted_rows - 2 * half;
+            if soft_wrap {
+                assert!(long_line_rows as f64 * step > f64::from(p.viewport.size.height));
+            } else {
+                assert_eq!(long_line_rows, 1);
+            }
+            let action_index = deleted_rows + 1;
+            assert_eq!(p.minimap_prefix(view.text(), 1), action_index + 1);
             let resets = p.tree.resets;
             let source = Rc::as_ptr(&p.frame[0].source);
 
-            p.scroll(0., (half as f64 * step + 0.25) as f32);
+            let long_line_top = half as f64 * step;
+            p.scroll(0., (long_line_top + 0.25) as f32);
             SHAPED_BYTES.set(0);
             p.layout(view, bounds, font.clone(), w);
             let shaped = SHAPED_BYTES.get();
@@ -100,6 +125,8 @@ fn applied_deletion_seeks_bounded_windows_through_middle_and_end() {
             let (row, top) = p.rows().next().expect("mid-deletion row");
             assert!(row.kind == RowKind::Deleted);
             assert!(row.width > 100.);
+            assert!((row.top - long_line_top).abs() < 0.01);
+            assert!((f64::from(top - p.viewport.top()) + 0.25).abs() < 0.1);
             assert_eq!(p.hit(point(p.viewport.left(), top + px(2.))), 0);
             assert_eq!(p.minimap_first(view.text()), half);
             assert_eq!(p.minimap_row_start(view.text(), half), 0);
@@ -111,6 +138,25 @@ fn applied_deletion_seeks_bounded_windows_through_middle_and_end() {
             p.layout(view, bounds, font.clone(), w);
             assert!((p.scroll_y - middle).abs() < 0.01);
             assert_eq!(SHAPED_BYTES.get(), shaped);
+            assert_eq!(Rc::as_ptr(&p.frame[0].source), source);
+
+            if soft_wrap {
+                let continuation = half + long_line_rows / 2;
+                let continuation_top = continuation as f64 * step;
+                p.scroll(0., (continuation_top + 0.25 - p.scroll_y) as f32);
+                SHAPED_BYTES.set(0);
+                p.layout(view, bounds, font.clone(), w);
+                let shaped = SHAPED_BYTES.get();
+                assert!(shaped > 50 && shaped < 8192, "{shaped} continuation bytes");
+                assert_eq!(Rc::as_ptr(&p.frame[0].source), source);
+                let (row, top) = p.rows().next().expect("wrapped deletion continuation");
+                assert_eq!(row.kind, RowKind::Deleted);
+                assert!(row.width > 100.);
+                assert!((row.top - continuation_top).abs() < 0.01);
+                assert_eq!(p.hit(point(p.viewport.left(), top + px(2.))), 0);
+                assert_eq!(p.minimap_first(view.text()), continuation);
+                assert_eq!(p.minimap_row_start(view.text(), continuation), 0);
+            }
 
             p.scrub(1.);
             p.layout(view, bounds, font.clone(), w);
@@ -130,9 +176,31 @@ fn applied_deletion_seeks_bounded_windows_through_middle_and_end() {
                 p.vertical_hit(point(source.left(), action.1 + px(2.)), false),
                 Some(3)
             );
-            assert_eq!(p.minimap_row_start(view.text(), 2 * half + 2), 7);
+            assert!(
+                (action.0.top - deleted_rows as f64 * step - f64::from(source.size.height)).abs()
+                    < 0.01
+            );
+            assert_eq!(p.minimap_row_start(view.text(), action_index - 1), 0);
+            assert_eq!(p.minimap_row_start(view.text(), action_index), 7);
+            assert_eq!(p.minimap_row_start(view.text(), action_index + 1), 8);
+            let bounds = if soft_wrap {
+                let short = Bounds::new(bounds.origin, size(bounds.size.width, px(step as f32)));
+                p.layout(view, short, font.clone(), w);
+                p.scrub(1.);
+                p.layout(view, short, font.clone(), w);
+                assert!(p.frame.iter().all(|group| group.first != 0));
+                SHAPED_BYTES.set(0);
+                short
+            } else {
+                bounds
+            };
             p.scrub(0.);
             p.layout(view, bounds, font, w);
+            if soft_wrap {
+                let shaped = SHAPED_BYTES.get();
+                assert!(shaped < MAX_RUN, "{shaped} bytes shaped on re-entry");
+                assert!(p.rows().next().is_some());
+            }
             assert_eq!(p.scroll_y, 0.);
             assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted));
             assert_eq!(p.edit_counts(), (resets, 0));

@@ -253,7 +253,7 @@ pub(super) struct Shaper<'a> {
     size: f32,
     advance: f32,
     tab: f32,
-    limit: f32,
+    pub(super) limit: f32,
     colors: SyntaxColorTokens,
     spans: &'a [SyntaxSpan],
     items: &'a [Replacement],
@@ -388,15 +388,95 @@ impl<'a> Shaper<'a> {
         f64::from(geometry(self.ascent, self.descent, self.step).0)
     }
 
-    pub(super) fn deleted_ink(&self, text: &str) -> (Ink, f32) {
-        // Shape one clipped run per baseline line. Hidden text has no
-        // horizontal caret stops or wrapping work.
-        let visible = (f32::from(self.viewport.size.width) / self.advance).ceil() as usize;
-        let cap = (visible * 4 + MAX_CLUSTER).min(band::MAX_RUN);
-        let clip = text.floor_char_boundary(cap.min(text.len()));
-        let line = self.shape(&text[..clip], self.text.len());
-        let width = f32::from(line.width);
-        (Ink::Text(Box::new(line), Carets::default()), width)
+    pub(super) fn deleted_breaks(&self, text: &str, mut emit: impl FnMut(usize)) {
+        let mut pen = 0.;
+        let mut occupied = false;
+        let base = self.text.len();
+        // Repeated chunks (for example CJK filler text) can share their
+        // advances even when they enter the row at different x positions.
+        let mut cached: Option<(&str, Wrap)> = None;
+        deleted_runs(text, |at, run, cluster| {
+            if run == "\t" || cluster {
+                let width = if cluster {
+                    f32::from(self.shape(run, base).width).max(1.)
+                } else {
+                    self.tab_advance(pen)
+                };
+                if occupied && pen + width > self.limit {
+                    emit(at);
+                    pen = 0.;
+                }
+                pen += if cluster {
+                    width
+                } else {
+                    self.tab_advance(pen)
+                };
+            } else {
+                let wrap: &Wrap = match &mut cached {
+                    Some((text, wrap)) if *text == run => wrap,
+                    slot => {
+                        let line = self.shape(run, base);
+                        let width = f32::from(line.width);
+                        if pen + width <= self.limit {
+                            pen += width;
+                            occupied = true;
+                            return;
+                        }
+                        &slot.insert((run, Wrap::new(&line))).1
+                    }
+                };
+                if pen + wrap.width > self.limit {
+                    let (start, _) = wrap.breaks(run, self.limit, pen, occupied, |offset, _| {
+                        emit(at + offset);
+                        pen = 0.;
+                    });
+                    pen += if start == 0 {
+                        wrap.width
+                    } else if wrap.reordered {
+                        f32::from(self.shape(&run[start..], base).width)
+                    } else {
+                        // Match the width of the source cursor's final slice.
+                        let i = wrap.glyphs.partition_point(|g| g.byte < start);
+                        wrap.width - wrap.glyphs.get(i).map_or(wrap.width, |g| g.x)
+                    };
+                } else {
+                    pen += wrap.width;
+                }
+            }
+            occupied = true;
+        });
+    }
+
+    pub(super) fn deleted_ink(&self, text: &str, mut emit: impl FnMut(Ink, f32)) {
+        let base = self.text.len();
+        if self.limit.is_finite() {
+            let mut pen = 0.;
+            deleted_runs(text, |_, run, cluster| {
+                if run == "\t" {
+                    let width = self.tab_advance(pen);
+                    pen += width;
+                    emit(Ink::Tab, width);
+                } else {
+                    let line = self.shape(run, base);
+                    let width = f32::from(line.width);
+                    let width = if cluster { width.max(1.) } else { width };
+                    pen += width;
+                    emit(Ink::Text(Box::new(line), Carets::default()), width);
+                }
+            });
+        } else if !text.is_empty() {
+            // A baseline line without wrapping keeps its clipped fast path.
+            let visible = (f32::from(self.viewport.size.width) / self.advance).ceil() as usize;
+            let cap = (visible * 4 + MAX_CLUSTER).min(band::MAX_RUN);
+            let clip = text.floor_char_boundary(cap.min(text.len()));
+            let line = self.shape(&text[..clip], base);
+            let width = f32::from(line.width);
+            emit(Ink::Text(Box::new(line), Carets::default()), width);
+        }
+    }
+
+    fn tab_advance(&self, pen: f32) -> f32 {
+        self.tab - pen.rem_euclid(self.tab)
     }
 
     fn build(&self, lines: &Range<usize>, band: Range<usize>, origin: f64, tail: usize) -> Group {
@@ -501,6 +581,53 @@ struct Builder<'a> {
 fn geometry(ascent: f32, descent: f32, step: f32) -> (f32, f32) {
     let height = (ascent + descent).max(step);
     (height, ascent + (height - ascent - descent) * 0.5)
+}
+
+// Shape at most one source-sized run at a time. An exceptional grapheme
+// occupies one slot and uses the same bounded sample as a source cluster.
+fn deleted_runs<'a>(text: &'a str, mut emit: impl FnMut(usize, &'a str, bool)) {
+    if text.len() <= MAX_CLUSTER {
+        deleted_text_runs(text, 0, &mut emit);
+        return;
+    }
+    let mut start = 0;
+    for (at, grapheme) in text.grapheme_indices(true) {
+        let end = at + grapheme.len();
+        let cluster = grapheme.len() > MAX_CLUSTER;
+        if (cluster || end - start > band::MAX_RUN) && start < at {
+            deleted_text_runs(&text[start..at], start, &mut emit);
+            start = at;
+        }
+        if cluster {
+            let sample_end = grapheme
+                .char_indices()
+                .nth(8)
+                .map_or(grapheme.len(), |(i, _)| i);
+            emit(at, &grapheme[..sample_end], true);
+            start = end;
+        }
+    }
+    if start < text.len() {
+        deleted_text_runs(&text[start..], start, &mut emit);
+    }
+}
+
+fn deleted_text_runs<'a>(
+    text: &'a str,
+    mut at: usize,
+    emit: &mut impl FnMut(usize, &'a str, bool),
+) {
+    for run in text.split_inclusive('\t') {
+        if let Some(prefix) = run.strip_suffix('\t') {
+            if !prefix.is_empty() {
+                emit(at, prefix, false);
+            }
+            emit(at + prefix.len(), "\t", false);
+        } else {
+            emit(at, run, false);
+        }
+        at += run.len();
+    }
 }
 
 impl Builder<'_> {
@@ -678,13 +805,13 @@ impl Builder<'_> {
         let mut start = 0;
         for (at, _) in string.match_indices('\t') {
             self.fragment(&string[start..at], range.start + start);
-            let width = self.shape.tab - self.pen.rem_euclid(self.shape.tab);
+            let width = self.shape.tab_advance(self.pen);
             self.fit(width);
             let b = range.start + at;
             self.push(
                 b..b + 1,
                 Ink::Tab,
-                self.shape.tab - self.pen.rem_euclid(self.shape.tab),
+                self.shape.tab_advance(self.pen),
                 self.shape.ascent,
                 self.shape.descent,
             );
@@ -722,49 +849,17 @@ impl Builder<'_> {
             self.piece(base, line, false);
             return;
         }
-        // Measure once. Cluster boundaries must be both glyph boundaries
-        // and extended grapheme boundaries. Re-shape reordered runs after
-        // breaking, since slicing their visual x coordinates isn't valid.
-        let mut glyphs: Vec<_> = line
-            .runs
-            .iter()
-            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x))))
-            .collect();
-        let reordered = !glyphs.iter().map(|g| g.0).is_sorted();
-        let mut x = f32::from(line.width);
-        let mut monotone = !reordered;
-        for (_, pos) in glyphs.iter_mut().rev() {
-            let before = *pos;
-            monotone &= before <= x;
-            *pos = (x - before).max(0.);
-            x = before;
-        }
-        if reordered {
-            glyphs.sort_by_key(|g| g.0);
-        }
-        let mut chars = text.grapheme_indices(true).peekable();
+        let wrap = Wrap::new(&line);
         let mut cursor = line.cursor();
         let mut start = 0;
-        let mut width = 0.;
-        let mut i = 0;
-        // Wrapping already visits every grapheme. If the ordered glyphs
-        // match those exact boundaries, GPUI supplies all caret stops.
-        // Avoid sorting and segmenting each CJK row a second time.
-        let mut direct = monotone;
-        while let Some((at, cluster)) = chars.next() {
-            let first = i;
-            let end = chars.peek().map_or(text.len(), |g| g.0);
-            let mut w = 0.;
-            while i < glyphs.len() && glyphs[i].0 < end {
-                w += glyphs[i].1;
-                i += 1;
-            }
-            if w > 0.
-                && width + self.pen + w > self.shape.limit
-                && (start < at || !self.pieces.is_empty())
-            {
+        let (tail_start, direct) = wrap.breaks(
+            text,
+            self.shape.limit,
+            self.pen,
+            !self.pieces.is_empty(),
+            |at, direct| {
                 if at > start {
-                    let part = if reordered {
+                    let part = if wrap.reordered {
                         self.shape.shape(&text[start..at], base + start)
                     } else {
                         cursor.take_until(at)
@@ -773,18 +868,103 @@ impl Builder<'_> {
                 }
                 self.finish();
                 start = at;
-                width = 0.;
-                direct = monotone;
-            }
-            direct &= i == first + 1 && glyphs[first].0 == at && cluster.chars().nth(1).is_none();
-            width += w;
-        }
-        let tail = if reordered {
-            self.shape.shape(&text[start..], base + start)
+            },
+        );
+        let tail = if wrap.reordered {
+            self.shape.shape(&text[tail_start..], base + tail_start)
         } else {
             cursor.take_until(text.len())
         };
-        self.piece(base + start, tail, direct);
+        self.piece(base + tail_start, tail, direct);
+    }
+}
+
+// Break only at glyph and extended grapheme boundaries. The source builder
+// uses the same decisions as the deletion index, but also needs caret stops.
+struct Wrap {
+    glyphs: Vec<WrapGlyph>,
+    width: f32,
+    reordered: bool,
+    monotone: bool,
+}
+
+struct WrapGlyph {
+    byte: usize,
+    x: f32,
+    advance: f32,
+}
+
+impl Wrap {
+    fn new(line: &ShapedLine) -> Self {
+        let mut glyphs: Vec<_> = line
+            .runs
+            .iter()
+            .flat_map(|r| {
+                r.glyphs.iter().map(|g| WrapGlyph {
+                    byte: g.index,
+                    x: f32::from(g.position.x),
+                    advance: 0.,
+                })
+            })
+            .collect();
+        let reordered = !glyphs.iter().map(|g| g.byte).is_sorted();
+        let width = f32::from(line.width);
+        let mut x = width;
+        let mut monotone = !reordered;
+        for glyph in glyphs.iter_mut().rev() {
+            monotone &= glyph.x <= x;
+            glyph.advance = (x - glyph.x).max(0.);
+            x = glyph.x;
+        }
+        if reordered {
+            glyphs.sort_by_key(|g| g.byte);
+        }
+        Self {
+            glyphs,
+            width,
+            reordered,
+            monotone,
+        }
+    }
+
+    fn breaks(
+        &self,
+        text: &str,
+        limit: f32,
+        mut pen: f32,
+        mut occupied: bool,
+        mut emit: impl FnMut(usize, bool),
+    ) -> (usize, bool) {
+        let glyphs = &self.glyphs;
+        let mut chars = text.grapheme_indices(true).peekable();
+        let mut start = 0;
+        let mut width = 0.;
+        let mut i = 0;
+        // Wrapping already visits every grapheme. If the ordered glyphs
+        // match those exact boundaries, GPUI supplies all caret stops.
+        // Avoid sorting and segmenting each CJK row a second time.
+        let mut direct = self.monotone;
+        while let Some((at, cluster)) = chars.next() {
+            let first = i;
+            let end = chars.peek().map_or(text.len(), |g| g.0);
+            let mut w = 0.;
+            while i < glyphs.len() && glyphs[i].byte < end {
+                w += glyphs[i].advance;
+                i += 1;
+            }
+            if w > 0. && width + pen + w > limit && (start < at || occupied) {
+                emit(at, direct);
+                pen = 0.;
+                occupied = false;
+                start = at;
+                width = 0.;
+                direct = self.monotone;
+            }
+            direct &=
+                i == first + 1 && glyphs[first].byte == at && cluster.chars().nth(1).is_none();
+            width += w;
+        }
+        (start, direct)
     }
 }
 

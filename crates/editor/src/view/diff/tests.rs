@@ -527,6 +527,187 @@ fn applied_review_strikes_trimmed_deleted_ink_and_clip_at_the_viewport() {
 }
 
 #[test]
+fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
+    let replacement = "replacement";
+    let source = "replacement\r\nunchanged";
+    let baseline = format!(
+        "开头{}末尾",
+        "螺旋波等离子体模式转化与光谱测量数据分析 review ".repeat(14)
+    );
+    let (_app, mut visual, editor) = mounted(source);
+    let original = visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_soft_wrap(true, w, cx);
+            v.set_applied_diff(vec![hunk(1, 0..replacement.len(), &baseline)], w, cx);
+        });
+        w.viewport_size()
+    });
+    let check_wrapped = |w: &mut Window, v: &EditorView| {
+        let viewport = v.projection.viewport;
+        let width = f32::from(viewport.size.width);
+        let mut rows = v.projection.rows().peekable();
+        let mut fragments = Vec::new();
+        let mut strikes = Vec::new();
+        let mut expected_top = viewport.top();
+        let assert_top = |actual: Pixels, expected: Pixels| {
+            assert!(
+                f32::from(actual - expected).abs() < 0.01,
+                "row top {actual:?}, expected {expected:?}"
+            );
+        };
+
+        while rows.peek().is_some_and(|(r, _)| r.kind == RowKind::Deleted) {
+            let (row, top) = rows.next().expect("wrapped deletion");
+            assert_top(top, expected_top);
+            expected_top += px(row.height);
+            assert_eq!(row.sign.get().map(|line| line.text.as_str()), Some("−"));
+            assert!(row.width > 0. && row.width <= width);
+            let mut fragment = String::new();
+            let strike_count = strikes.len();
+            for piece in &row.pieces {
+                assert!(piece.x >= 0. && piece.width > 0. && piece.x + piece.width <= width);
+                let Ink::Text(line, _) = &piece.ink else {
+                    panic!("expected shaped baseline text");
+                };
+                let text = line.text.as_str();
+                fragment.push_str(text);
+                let start = text.len() - text.trim_start().len();
+                let end = text.trim_end().len();
+                if start < end {
+                    let strike = strike_bounds(v, (row, top), piece, start..end);
+                    assert!(strike.left() >= viewport.left() && strike.right() <= viewport.right());
+                    assert!(strike.top() >= top && strike.bottom() <= top + px(row.height));
+                    strikes.push(strike);
+                }
+            }
+            assert!(!fragment.trim().is_empty());
+            assert!(strikes.len() > strike_count);
+            fragments.push(fragment);
+        }
+        assert!(fragments.len() >= 2);
+        assert_eq!(fragments.concat(), baseline);
+        assert_review_strikes(w, v, &strikes);
+
+        let (row, top) = rows.next().expect("replacement after the deleted rows");
+        assert_eq!(row.kind, RowKind::Source);
+        assert_eq!(row.lines, 0..1);
+        assert_eq!(row.sign.get().map(|line| line.text.as_str()), Some("+"));
+        assert_top(top, expected_top);
+        let caret = v.projection.bounds(0).expect("replacement caret bounds");
+        assert_top(caret.top(), expected_top);
+        let (actions, top) = rows.next().expect("actions after the replacement");
+        assert_eq!(actions.kind, RowKind::Actions(1));
+        assert_eq!(actions.height, 26.);
+        assert_top(top, expected_top + px(row.height));
+        let (next, next_top) = rows.next().expect("source below the actions");
+        assert_eq!(next.kind, RowKind::Source);
+        assert_eq!(next.lines, 1..2);
+        assert!(next.sign.get().is_none());
+        assert_top(next_top, top + px(actions.height));
+        (viewport.size.width, fragments)
+    };
+
+    visual.run_until_parked();
+    let initial = visual.update(|w, cx| check_wrapped(w, editor.read(cx)));
+
+    visual.simulate_resize(size(original.width * 0.5, original.height));
+    visual.run_until_parked();
+    let narrow = visual.update(|w, cx| check_wrapped(w, editor.read(cx)));
+    assert!(narrow.0 < initial.0);
+    assert!(narrow.1.len() > initial.1.len());
+
+    visual.simulate_resize(original);
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|w, cx| check_wrapped(w, editor.read(cx))),
+        initial
+    );
+
+    visual.update(|w, cx| editor.update(cx, |v, cx| v.set_soft_wrap(false, w, cx)));
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let v = editor.read(cx);
+        let mut rows = v.projection.rows();
+        let (deleted, top) = rows.next().expect("single unwrapped deletion");
+        assert_eq!(deleted.kind, RowKind::Deleted);
+        assert!(px(deleted.width) > v.projection.viewport.size.width);
+        let (replacement, replacement_top) = rows.next().expect("replacement after deletion");
+        assert_eq!(replacement.kind, RowKind::Source);
+        assert!((f32::from(replacement_top - top) - deleted.height).abs() < 0.01);
+        assert!(rows.all(|(r, _)| r.kind != RowKind::Deleted));
+    });
+}
+
+#[test]
+fn applied_review_keeps_blank_crlf_and_same_line_hunks_in_order_after_wrapping() {
+    let source = "first second\nnext";
+    let paragraph = "保留完整的光谱测量数据与说明".repeat(13);
+    let baseline = format!("{paragraph}\r\n\r\n尾行");
+    let (app, mut visual, editor) = mounted(source);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_soft_wrap(true, w, cx);
+            v.set_applied_diff(
+                vec![hunk(1, 0..5, &baseline), hunk(2, 6..12, "另一个")],
+                w,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let v = editor.read(cx);
+        let rows: Vec<_> = v.projection.rows().collect();
+        let deleted = rows
+            .iter()
+            .take_while(|(row, _)| row.kind == RowKind::Deleted)
+            .count();
+        assert!(
+            deleted >= 5,
+            "wrapped paragraph, blank, tail and second hunk"
+        );
+        let text = |row: &Row| {
+            row.pieces
+                .iter()
+                .map(|piece| {
+                    let Ink::Text(line, _) = &piece.ink else {
+                        panic!("expected shaped baseline text");
+                    };
+                    line.text.as_str()
+                })
+                .collect::<String>()
+        };
+        let paragraph_rows = &rows[..deleted - 3];
+        let reconstructed: String = paragraph_rows.iter().map(|(row, _)| text(row)).collect();
+        assert_eq!(reconstructed, paragraph);
+        assert!(rows[deleted - 3].0.pieces.is_empty());
+        assert_eq!(text(rows[deleted - 2].0), "尾行");
+        assert_eq!(text(rows[deleted - 1].0), "另一个");
+        assert_eq!(
+            rows[deleted..]
+                .iter()
+                .map(|(row, _)| row.kind)
+                .collect::<Vec<_>>(),
+            [
+                RowKind::Source,
+                RowKind::Actions(1),
+                RowKind::Actions(2),
+                RowKind::Source
+            ]
+        );
+        for pair in rows.windows(2) {
+            let (row, top) = pair[0];
+            let gap = f32::from(pair[1].1 - top) - row.height;
+            assert!(
+                gap.abs() < 0.01,
+                "{:?} has a {gap}px gap to the next row",
+                row.kind
+            );
+        }
+    });
+}
+
+#[test]
 fn proposed_review_strikes_the_source_deletion_in_both_themes() {
     let plain = "prefix ".len().."prefix obsolete".len();
     let prefix = "prefix";

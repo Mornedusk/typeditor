@@ -180,12 +180,78 @@ fn strike_bytes(
     Some(start..last + ch.len_utf8())
 }
 
-fn deleted_strike_span(line: &ShapedLine) -> Option<Range<Pixels>> {
+fn extend_strike(span: &mut Option<Range<Pixels>>, left: Pixels, right: Pixels) {
+    let (left, right) = (left.min(right), left.max(right));
+    if left < right {
+        *span = Some(match span.take() {
+            Some(span) => span.start.min(left)..span.end.max(right),
+            None => left..right,
+        });
+    }
+}
+
+fn glyph_strike_span(
+    glyphs: impl Iterator<Item = (usize, Pixels)>,
+    bytes: Range<usize>,
+    width: Pixels,
+) -> Option<Range<Pixels>> {
+    // GPUI emits glyphs in visual order. A logical byte range can cover
+    // several disconnected runs, so collect the visual extent of its cells.
+    let mut glyphs = glyphs.peekable();
+    let mut span = None;
+    while let Some((byte, x)) = glyphs.next() {
+        if bytes.contains(&byte) {
+            extend_strike(&mut span, x, glyphs.peek().map_or(width, |&(_, x)| x));
+        }
+    }
+    span
+}
+
+fn deleted_text_strike_span(line: &ShapedLine) -> Option<Range<Pixels>> {
     let text = line.text.as_str();
     let bytes = strike_bytes(text.char_indices(), text.char_indices().rev())?;
-    let left = line.x_for_index(bytes.start);
-    let right = line.x_for_index(bytes.end);
-    (left < right).then_some(left..right)
+    if bytes == (0..text.len()) {
+        return (line.width > px(0.)).then_some(px(0.)..line.width);
+    }
+    let glyphs = line.runs.iter().flat_map(|run| {
+        run.glyphs
+            .iter()
+            .map(|glyph| (glyph.index, glyph.position.x))
+    });
+    glyph_strike_span(glyphs, bytes, line.width)
+}
+
+fn deleted_row_strike_span(row: &Row) -> Option<Range<Pixels>> {
+    let mut span = None;
+    for piece in &row.pieces {
+        let Ink::Text(line, _) = &piece.ink else {
+            continue;
+        };
+        if let Some(part) = deleted_text_strike_span(line) {
+            let x = px(piece.x);
+            extend_strike(&mut span, x + part.start, x + part.end);
+        }
+    }
+    span
+}
+
+fn coalesce_strike(
+    pending: &mut Option<Range<Pixels>>,
+    part: Range<Pixels>,
+) -> Option<Range<Pixels>> {
+    if part.start >= part.end {
+        return None;
+    }
+    if let Some(span) = pending
+        && part.start <= span.end
+        && part.end >= span.start
+    {
+        span.start = span.start.min(part.start);
+        span.end = span.end.max(part.end);
+        None
+    } else {
+        pending.replace(part)
+    }
 }
 
 /// Retain the full line across horizontal scrolling and keep one overflow result.
@@ -573,7 +639,8 @@ impl EditorView {
                 window.paint_path(path, rgb(ui.text_muted));
             }
         }
-        let line = row.labels[usize::from(active)].get_or_init(|| {
+        let emphasized = active || inserted || deleted;
+        let line = row.labels[usize::from(emphasized)].get_or_init(|| {
             let label = if row.lines.len() == 1 {
                 (row.lines.start + 1).to_string()
             } else {
@@ -581,7 +648,7 @@ impl EditorView {
             };
             let mut run = window.text_style().to_run(label.len());
             run.font = font.clone();
-            run.color = rgb(if active || inserted || deleted {
+            run.color = rgb(if emphasized {
                 ui.text_primary
             } else {
                 surfaces.gutter_line_number
@@ -900,25 +967,18 @@ impl<'a> ContentPaint<'a> {
         let viewport = self.frame.viewport;
         let baseline = geom.baseline();
         let surfaces = self.palette.surfaces;
+        let strike = if row.kind == RowKind::Deleted {
+            deleted_row_strike_span(row)
+        } else {
+            None
+        };
         for piece in &row.pieces {
             let left = x + px(piece.x);
             if left > viewport.right() || left + px(piece.width) < viewport.left() {
                 continue;
             }
             match &piece.ink {
-                Ink::Text(line, _) => {
-                    paint_text(line, left, baseline, window, cx);
-                    if row.kind == RowKind::Deleted
-                        && let Some(span) = deleted_strike_span(line)
-                    {
-                        self.paint_strike(
-                            left + span.start,
-                            span.end - span.start,
-                            baseline,
-                            window,
-                        );
-                    }
-                }
+                Ink::Text(line, _) => paint_text(line, left, baseline, window, cx),
                 Ink::Tab => {}
                 Ink::Math(list) => list.paint(point(left, baseline), window, uploads),
                 Ink::Hint(line, parameter) => {
@@ -946,6 +1006,9 @@ impl<'a> ContentPaint<'a> {
                     paint_text(line, left + px(6.), y, window, cx);
                 }
             }
+        }
+        if let Some(span) = strike {
+            self.paint_strike(x + span.start, span.end - span.start, baseline, window);
         }
     }
 
@@ -987,9 +1050,15 @@ impl<'a> ContentPaint<'a> {
                 text.char_indices(),
                 text.char_indices_at(text.len()).reversed(),
             ) {
+                let mut pending = None;
                 fragments(row, &(start + bytes.start..start + bytes.end), |l, w| {
-                    self.paint_strike(x + px(l), px(w), baseline, window);
+                    if let Some(span) = coalesce_strike(&mut pending, px(l)..px(l + w)) {
+                        self.paint_strike(x + span.start, span.end - span.start, baseline, window);
+                    }
                 });
+                if let Some(span) = pending {
+                    self.paint_strike(x + span.start, span.end - span.start, baseline, window);
+                }
             }
         }
         if let Some(marked) = self.marked {
@@ -1153,10 +1222,38 @@ impl Render for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+    use typeditor_theme::{
+        contracts::{SyntaxRole, ThemeMode},
+        tokens::Theme,
+    };
+
+    const SYNTAX_ROLES: [SyntaxRole; 19] = {
+        use SyntaxRole::*;
+        [
+            Text,
+            Heading,
+            Strong,
+            Emphasis,
+            Reference,
+            Label,
+            MathDelimiter,
+            MathOperator,
+            MathSymbol,
+            MathVariable,
+            Number,
+            Keyword,
+            Function,
+            String,
+            Comment,
+            Raw,
+            Link,
+            Punctuation,
+            Error,
+        ]
+    };
 
     #[test]
-    fn deleted_strike_span_uses_trimmed_utf8_boundaries() {
+    fn deleted_text_strike_span_uses_trimmed_utf8_boundaries() {
         use crate::view::tests::mounted;
 
         let (_app, mut visual, _editor) = mounted("source");
@@ -1177,12 +1274,61 @@ mod tests {
                 let line = shape(text);
                 let expected = line.x_for_index(start)..line.x_for_index(end);
                 assert!(expected.start < expected.end, "{text:?}");
-                assert_eq!(deleted_strike_span(&line), Some(expected), "{text:?}");
+                assert_eq!(deleted_text_strike_span(&line), Some(expected), "{text:?}");
             }
             for text in ["", " \t\u{2003}"] {
-                assert_eq!(deleted_strike_span(&shape(text)), None, "{text:?}");
+                assert_eq!(deleted_text_strike_span(&shape(text)), None, "{text:?}");
             }
         });
+    }
+
+    #[test]
+    fn deleted_strike_covers_reordered_rtl_and_mixed_glyphs() {
+        for (text, glyphs, expected) in [
+            (" אב ", [5, 3, 1, 0], 10..30),
+            (" سص ", [5, 3, 1, 0], 10..30),
+            ("Aאב界", [0, 3, 1, 5], 0..40),
+        ] {
+            let bytes = strike_bytes(text.char_indices(), text.char_indices().rev()).unwrap();
+            let glyphs = glyphs
+                .into_iter()
+                .enumerate()
+                .map(|(column, byte)| (byte, px(column as f32 * 10.)));
+            assert_eq!(
+                glyph_strike_span(glyphs, bytes, px(40.)),
+                Some(px(expected.start as f32)..px(expected.end as f32)),
+                "{text:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn strike_encloses_bidi_subset_and_normalizes_reversed_edges() {
+        let glyphs = [(0, 0.), (3, 10.), (1, 20.), (5, 30.)];
+        assert_eq!(
+            glyph_strike_span(
+                glyphs.into_iter().map(|(byte, x)| (byte, px(x))),
+                0..3,
+                px(40.)
+            ),
+            Some(px(0.)..px(30.)),
+        );
+        let mut span = None;
+        extend_strike(&mut span, px(20.), px(10.));
+        extend_strike(&mut span, px(5.), px(5.));
+        assert_eq!(span, Some(px(10.)..px(20.)));
+    }
+
+    #[test]
+    fn reviewed_strike_preserves_bidi_gaps_and_joins_touching_fragments() {
+        let mut pending = None;
+        let mut strike = |left, right| coalesce_strike(&mut pending, px(left)..px(right));
+        assert_eq!(strike(0., 10.), None);
+        assert_eq!(strike(20., 30.), Some(px(0.)..px(10.)));
+        assert_eq!(strike(30., 40.), None);
+        assert_eq!(strike(40., 50.), None);
+        assert_eq!(strike(16., 20.), None);
+        assert_eq!(pending, Some(px(16.)..px(50.)));
     }
 
     #[test]
@@ -1334,13 +1480,29 @@ mod tests {
             let palette = Palette::new(&Theme::new(mode));
             let ratio = contrast(palette.ui.diagnostic_error, palette.surfaces.diff_deleted);
             assert!(ratio >= 4.5, "{mode:?} deletion strike: {ratio}:1");
+            for background in [
+                palette.surfaces.diff_deleted,
+                palette.surfaces.diff_inserted,
+            ] {
+                let ratio = contrast(palette.ui.text_primary, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{mode:?} text on #{background:06X}: {ratio}:1"
+                );
+                for role in SYNTAX_ROLES {
+                    let fg = crate::view::projection::shape::color(palette.syntax, role);
+                    let ratio = contrast(fg, background);
+                    assert!(
+                        ratio >= 4.5,
+                        "{mode:?} {role:?} on #{background:06X}: {ratio}:1"
+                    );
+                }
+            }
         }
     }
 
     #[test]
     fn active_match_and_quickdoc_preserve_syntax_contrast() {
-        use typeditor_theme::contracts::SyntaxRole::*;
-
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = Palette::new(&Theme::new(mode));
             let fill = active_match_bg(&palette);
@@ -1350,27 +1512,7 @@ mod tests {
                 let expected = 0.85 * f64::from(base[i]) + 0.15 * f64::from(beacon[i]);
                 assert_eq!(channel, expected.round() as u8);
             }
-            for role in [
-                Text,
-                Heading,
-                Strong,
-                Emphasis,
-                Reference,
-                Label,
-                MathDelimiter,
-                MathOperator,
-                MathSymbol,
-                MathVariable,
-                Number,
-                Keyword,
-                Function,
-                String,
-                Comment,
-                Raw,
-                Link,
-                Punctuation,
-                Error,
-            ] {
+            for role in SYNTAX_ROLES {
                 let fg = palette.syntax.color(role);
                 for background in [fill, palette.ui.bg_elevated, palette.ui.bg_editor] {
                     let ratio = contrast(fg, background);

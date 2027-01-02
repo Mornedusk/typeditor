@@ -3,6 +3,10 @@ use super::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(test)]
+mod gutter_tests;
+#[cfg(test)]
+mod math_tests;
+#[cfg(test)]
 mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +62,24 @@ impl Review {
 
     pub(super) fn applied_touching(&self, range: Range<usize>) -> &[AppliedInlineHunk] {
         touching(&self.applied, range, |h| &h.current_utf8)
+    }
+
+    /// Test a nonempty replacement source without treating adjacent leases as overlap.
+    pub(super) fn overlaps(&self, source: &Range<usize>) -> bool {
+        fn intersects<T>(
+            hunks: &[T],
+            source: &Range<usize>,
+            range: impl Fn(&T) -> &Range<usize>,
+        ) -> bool {
+            let first = hunks.partition_point(|h| range(h).end <= source.start);
+            hunks
+                .get(first)
+                .is_some_and(|h| range(h).start < source.end)
+        }
+
+        !source.is_empty()
+            && (intersects(&self.proposed, source, |h| &h.replace_utf8)
+                || intersects(&self.applied, source, |h| &h.current_utf8))
     }
 
     pub(super) fn deleted_lines(&self, id: u64) -> &[usize] {
@@ -143,6 +165,9 @@ fn forget_applied_anchors(
     text: &Rope,
     hunks: &[AppliedInlineHunk],
 ) {
+    // Only the endpoints can change geometry: deleted rows attach at the start
+    // and actions at the end. Gutter painting selects the current color from
+    // the label cache on every visible row, including retained interior rows.
     let mut previous = None;
     for h in hunks {
         for at in [h.current_utf8.start, last_byte(&h.current_utf8)] {

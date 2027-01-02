@@ -101,10 +101,7 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
     });
     outermost(result);
     if !view.ime.composing {
-        result.retain(|r| {
-            view.review.touching(r.source.clone()).is_empty()
-                && view.review.applied_touching(r.source.clone()).is_empty()
-        });
+        result.retain(|r| !view.review.overlaps(&r.source));
     }
     let shift = view.display_shift();
     if !view.clusters.ranges.is_empty() {

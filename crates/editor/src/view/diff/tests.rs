@@ -437,7 +437,12 @@ fn strike_bounds(
     Bounds::new(point(x, y), size(right - left, px(1.)))
 }
 
-fn assert_review_strikes(window: &Window, view: &EditorView, expected: &[Bounds<Pixels>]) {
+fn assert_review_strikes(
+    window: &Window,
+    view: &EditorView,
+    expected: &[Bounds<Pixels>],
+    case: &str,
+) {
     let scale = window.scale_factor();
     let viewport = view.projection.viewport.scale(scale);
     let mask = Bounds::from_corners(
@@ -469,7 +474,7 @@ fn assert_review_strikes(window: &Window, view: &EditorView, expected: &[Bounds<
             (bounds.scale(scale), mask)
         })
         .collect();
-    assert_eq!(actual, expected);
+    assert_eq!(actual, expected, "{case}");
 }
 
 #[test]
@@ -520,7 +525,7 @@ fn applied_review_strikes_trimmed_deleted_ink_and_clip_at_the_viewport() {
                 let clip_left = v.projection.viewport.left();
                 assert_eq!(expected[1].left() < clip_left, scrolled);
                 assert!(expected[1].right() > clip_left);
-                assert_review_strikes(w, v, &expected);
+                assert_review_strikes(w, v, &expected, "applied review clipping");
             });
         }
     }
@@ -598,7 +603,7 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
         assert!(first_rows > 1 && fragments.len() - first_rows > 1);
         assert_eq!(fragments[..first_rows].concat(), first);
         assert_eq!(fragments[first_rows..].concat(), second);
-        assert_review_strikes(w, v, &strikes);
+        assert_review_strikes(w, v, &strikes, "applied review wrapping");
 
         let (row, top) = rows.next().expect("replacement after the deleted rows");
         assert_eq!(row.kind, RowKind::Source);
@@ -781,11 +786,18 @@ fn proposed_review_strikes_the_source_deletion_in_both_themes() {
                         .find(|p| p.source.start <= strike.start && strike.end <= p.source.end)
                         .expect("source piece containing the deleted ink");
                     let bytes = strike.start - piece.source.start..strike.end - piece.source.start;
-                    assert_review_strikes(w, v, &[strike_bounds(v, row, piece, bytes)]);
+                    assert_review_strikes(
+                        w,
+                        v,
+                        &[strike_bounds(v, row, piece, bytes)],
+                        "proposed deletion",
+                    );
                 } else {
-                    assert_review_strikes(w, v, &[]);
+                    assert_review_strikes(w, v, &[], "proposed whitespace-only deletion");
                 }
             });
         }
     }
 }
+
+mod strike;

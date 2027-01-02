@@ -6,14 +6,27 @@ use gpui::{
 };
 use std::ops::Range;
 use typeditor_theme::{
-    contracts::{CARD_RADIUS, ROW_RADIUS},
-    tokens::{IconHint, Theme, icon_svg, keyboard_focus},
+    contracts::{ISLAND_RADIUS, ROW_INSET, ROW_RADIUS, Rgb, ThemeMode},
+    tokens::{FOCUS_CLEARANCE, IconHint, Theme, icon_svg, keyboard_focus},
 };
 
-const BUTTON_SIZE: f32 = 24.;
-const BUTTON_GAP: f32 = 2.;
-const TOOLBAR_INSET: f32 = 2.;
-const TOOLBAR_WIDTH: f32 = 3. * BUTTON_SIZE + 2. * BUTTON_GAP + 2. * TOOLBAR_INSET;
+const TOOLBAR_HEIGHT: f32 = 28.;
+const BUTTON_SIZE: f32 = TOOLBAR_HEIGHT - 2. * ROW_INSET;
+const BUTTON_GAP: f32 = 4.;
+const TOOLBAR_WIDTH: f32 = 3. * BUTTON_SIZE + 2. * BUTTON_GAP + 2. * ROW_INSET;
+
+pub(super) fn toolbar_fills(palette: &Palette) -> [Rgb; 3] {
+    let ui = palette.ui;
+    let theme = Theme::new(palette.mode);
+    [
+        ui.bg_elevated,
+        theme.hover_surface(ui.bg_elevated),
+        match palette.mode {
+            ThemeMode::Dark => theme.selected_bg(),
+            ThemeMode::Light => theme.active_surface(ui.bg_elevated),
+        },
+    ]
+}
 
 pub(super) fn prepaint(
     view: &EditorView,
@@ -25,13 +38,16 @@ pub(super) fn prepaint(
     }
     let bounds = view.projection.viewport;
     let width = px(TOOLBAR_WIDTH);
-    let x = (bounds.right() - width - px(4.)).max(bounds.left());
+    let edge = px(FOCUS_CLEARANCE);
+    let x = (bounds.right() - width - edge).max(bounds.left() + edge);
     let mut toolbars = Vec::new();
     for (row, top) in view.projection.rows() {
         if let RowKind::Actions(id) = row.kind {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let mut child = toolbar(view, id, row.height, cx).into_any_element();
-                child.layout_as_root(size(width, px(row.height)).into(), window, cx);
+                let height = px(TOOLBAR_HEIGHT);
+                let mut child = toolbar(view, id, cx).into_any_element();
+                child.layout_as_root(size(width, height).into(), window, cx);
+                let top = top + px((row.height - TOOLBAR_HEIGHT) / 2.);
                 child.prepaint_at(point(x, top), window, cx);
                 toolbars.push(child);
             });
@@ -40,12 +56,10 @@ pub(super) fn prepaint(
     toolbars
 }
 
-fn toolbar(view: &EditorView, id: u64, height: f32, cx: &Context<EditorView>) -> impl IntoElement {
+fn toolbar(view: &EditorView, id: u64, cx: &Context<EditorView>) -> impl IntoElement {
     let palette = view.palette;
     let ui = palette.ui;
-    let theme = Theme::new(palette.mode);
-    let hover = rgb(theme.hover_surface(ui.bg_elevated));
-    let active = rgb(theme.active_surface(ui.bg_elevated));
+    let [rest, hover, active] = toolbar_fills(&palette).map(rgb);
     let buttons = [
         (
             "review-keep",
@@ -68,6 +82,7 @@ fn toolbar(view: &EditorView, id: u64, height: f32, cx: &Context<EditorView>) ->
     ];
     div()
         .id(("review-toolbar", id))
+        .debug_selector(move || format!("review-toolbar-{id}"))
         .block_mouse_except_scroll()
         .cursor(CursorStyle::Arrow)
         // A pointer press leaves the editor's current focus and selection in place.
@@ -79,15 +94,15 @@ fn toolbar(view: &EditorView, id: u64, height: f32, cx: &Context<EditorView>) ->
             }
         }))
         .w(px(TOOLBAR_WIDTH))
-        .h(px(height))
+        .h(px(TOOLBAR_HEIGHT))
         .flex()
         .items_center()
         .justify_center()
         .gap(px(BUTTON_GAP))
-        .rounded(px(CARD_RADIUS))
+        .rounded(px(ISLAND_RADIUS))
         .border_1()
         .border_color(rgb(ui.border_subtle))
-        .bg(rgb(ui.bg_elevated))
+        .bg(rest)
         .children(buttons.into_iter().map(|(name, icon, text, action)| {
             keyboard_focus(
                 div()

@@ -194,10 +194,10 @@ impl ThemeMode {
                 selection_bg: 0x2A4371,
                 selection_fg: 0xDFE1E5,
                 jump_beacon: 0xFF5A36,
-                diff_inserted: 0x294436,
-                diff_inserted_emphasis: 0x153D29,
-                diff_deleted: 0x45302B,
-                diff_deleted_emphasis: 0x58231E,
+                diff_inserted: 0x1F3229,
+                diff_inserted_emphasis: 0x1C4E35,
+                diff_deleted: 0x3B2627,
+                diff_deleted_emphasis: 0x732A2E,
                 inlay_bg: 0x252830,
                 inlay_fg: 0xA2A5AA,
                 gutter_line_number: self.text_muted(),
@@ -233,10 +233,10 @@ impl ThemeMode {
                 selection_bg: 0xE3EBFE,
                 selection_fg: 0x000000,
                 jump_beacon: 0xE5481F,
-                diff_inserted: 0xBEE6BE,
-                diff_inserted_emphasis: 0xA9DFAB,
-                diff_deleted: 0xFFD5CC,
-                diff_deleted_emphasis: 0xFFC4B8,
+                diff_inserted: 0xE2F5E4,
+                diff_inserted_emphasis: 0xA0E0A8,
+                diff_deleted: 0xFDEAE7,
+                diff_deleted_emphasis: 0xFFC2B7,
                 inlay_bg: 0xEDEDED,
                 inlay_fg: 0x696B71,
                 gutter_line_number: self.text_muted(),
@@ -374,8 +374,20 @@ mod tests {
         assert_eq!((DARK.jump_beacon, LIGHT.jump_beacon), (0xFF5A36, 0xE5481F));
         assert_eq!((DARK.inlay_bg, LIGHT.inlay_bg), (0x252830, 0xEDEDED));
         assert_eq!(
+            (DARK.diff_inserted, LIGHT.diff_inserted),
+            (0x1F3229, 0xE2F5E4)
+        );
+        assert_eq!(
+            (DARK.diff_inserted_emphasis, LIGHT.diff_inserted_emphasis),
+            (0x1C4E35, 0xA0E0A8)
+        );
+        assert_eq!(
             (DARK.diff_deleted, LIGHT.diff_deleted),
-            (0x45302B, 0xFFD5CC)
+            (0x3B2627, 0xFDEAE7)
+        );
+        assert_eq!(
+            (DARK.diff_deleted_emphasis, LIGHT.diff_deleted_emphasis),
+            (0x732A2E, 0xFFC2B7)
         );
         assert_eq!(
             (DARK.control_border, LIGHT.control_border),

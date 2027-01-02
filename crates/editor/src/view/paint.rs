@@ -1309,16 +1309,22 @@ mod tests {
     fn deleted_strike_preserves_contrast() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = Palette::new(&Theme::new(mode));
-            let ratio = contrast(palette.ui.diagnostic_error, palette.surfaces.diff_deleted);
-            assert!(ratio >= 4.5, "{mode:?} deletion strike: {ratio}:1");
+            let surfaces = palette.surfaces;
             for background in [
-                palette.surfaces.diff_deleted,
-                palette.surfaces.diff_inserted,
+                surfaces.diff_inserted,
+                surfaces.diff_inserted_emphasis,
+                surfaces.diff_deleted,
+                surfaces.diff_deleted_emphasis,
             ] {
                 let ratio = contrast(palette.ui.text_primary, background);
                 assert!(
                     ratio >= 4.5,
                     "{mode:?} text on #{background:06X}: {ratio}:1"
+                );
+                let ratio = contrast(palette.ui.diagnostic_error, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{mode:?} deletion strike on #{background:06X}: {ratio}:1"
                 );
                 for role in SYNTAX_ROLES {
                     let fg = crate::view::projection::shape::color(palette.syntax, role);
@@ -1329,23 +1335,39 @@ mod tests {
                     );
                 }
             }
+            for (base, emphasis) in [
+                (surfaces.diff_inserted, surfaces.diff_inserted_emphasis),
+                (surfaces.diff_deleted, surfaces.diff_deleted_emphasis),
+            ] {
+                let ratio = contrast(emphasis, base);
+                assert!(
+                    ratio >= 1.30,
+                    "{mode:?} emphasis #{emphasis:06X} against base #{base:06X}: {ratio}:1"
+                );
+            }
         }
     }
 
     #[test]
     fn review_action_icons_preserve_contrast_in_each_pointer_state() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let theme = Theme::new(mode);
-            let ui = Palette::new(&theme).ui;
-            for background in [
-                ui.bg_elevated,
-                theme.hover_surface(ui.bg_elevated),
-                theme.active_surface(ui.bg_elevated),
-            ] {
-                let ratio = contrast(ui.text_primary, background);
+            let palette = Palette::new(&Theme::new(mode));
+            let fills = review::toolbar_fills(&palette);
+            let outer_ratio = contrast(palette.surfaces.focus, fills[0]);
+            assert!(
+                outer_ratio >= 3.2,
+                "{mode:?} focus against toolbar surface: {outer_ratio}:1"
+            );
+            for (state, background) in ["rest", "hover", "pressed"].into_iter().zip(fills) {
+                let ratio = contrast(palette.ui.text_primary, background);
                 assert!(
                     ratio >= 4.5,
-                    "{mode:?} icon on #{background:06X}: {ratio}:1"
+                    "{mode:?} {state} icon on #{background:06X}: {ratio}:1"
+                );
+                let ratio = contrast(palette.surfaces.focus, background);
+                assert!(
+                    ratio >= 3.2,
+                    "{mode:?} {state} focus against #{background:06X}: {ratio}:1"
                 );
             }
         }

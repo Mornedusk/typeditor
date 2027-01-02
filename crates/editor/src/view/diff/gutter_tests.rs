@@ -71,7 +71,7 @@ fn assert_gutter(
                 .find(|(row, _)| row.kind == RowKind::Actions(id));
             assert_eq!(action.is_some(), visible);
             if let Some((row, _)) = action {
-                assert_eq!(row.height, 28.);
+                assert_eq!(row.height, 36.);
                 assert_eq!(row.labels.len(), 2);
                 assert!(row.labels.iter().all(|label| label.get().is_none()));
             }

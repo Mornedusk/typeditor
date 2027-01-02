@@ -3673,6 +3673,125 @@ fn ai_review_rapid_tweak_decisions_use_live_bytes_while_scan_is_pending() {
 }
 
 #[::core::prelude::v1::test]
+fn ai_review_regression_keeping_a_merged_hunk_survives_saves_and_revert_all() {
+    use std::{fs, sync::OnceLock};
+
+    const ORIGINAL: &str = "Old alpha\n\nDivider\n\nOld omega\n\n#include \"src/chapter.typ\"\n";
+    const EDITED: &str = "New alpha\n\nDivider\n\nNew omega\n\n#include \"src/chapter.typ\"\n";
+    const JOINED: &str = "New joined omega\n\n#include \"src/chapter.typ\"\n";
+    const MORE: &str = "More typing\n\n";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(ORIGINAL);
+    let root = project::canonical_or_clean(&dir.0).expect("resolve merged hunk fixture root");
+    let main = root.join("main.typ");
+    let chapter = root.join("src").join("chapter.typ");
+    begin_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "review baseline captured", |s| {
+        !s.ai_review_pending()
+    });
+    fs::write(&main, EDITED).expect("write two separated AI edits");
+    fs::write(&chapter, "= Changed").expect("write pending chapter edit");
+    rescan_review(&mut v, &shell);
+
+    let (editor, original_ids, chapter_id) = v.update(|w, cx| {
+        let s = shell.read(cx);
+        let editor = s.editor().expect("main editor");
+        let chapter_id = s.session.ai_changes.files[&chapter].hunks[0].id;
+        let original_ids = editor.update(cx, |e, cx| {
+            assert_eq!(e.snapshot(), EDITED);
+            let [first, second] = e.applied_diff_hunks() else {
+                panic!("expected two separated AI hunks");
+            };
+            let ids = [first.id, second.id];
+            e.set_format_on_save(false, cx);
+            assert!(e.insert_text(Some(4..EDITED.find("omega").unwrap()), "joined ", w, cx));
+            ids
+        });
+        (editor, original_ids, chapter_id)
+    });
+    wait_for_chat_peer(&mut v, &shell, "merged local hunk projected", |s| {
+        !s.ai_review_pending()
+            && s.session.ai_changes.files.get(&main).is_some_and(|row| {
+                row.current.as_ref() == JOINED
+                    && row.hunks.len() == 1
+                    && !original_ids.contains(&row.hunks[0].id)
+            })
+    });
+    let id = v.update(|_, cx| {
+        let row = &shell.read(cx).session.ai_changes.files[&main];
+        assert_eq!(row.baseline.as_deref(), Some(ORIGINAL));
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
+        row.hunks[0].id
+    });
+    static KEEP_BUTTON: OnceLock<String> = OnceLock::new();
+    click_chat(
+        &mut v,
+        KEEP_BUTTON.get_or_init(|| format!("review-keep-{id}")),
+    );
+    wait_for_chat_peer(&mut v, &shell, "merged hunk kept", |s| {
+        !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(&main)
+    });
+    assert_eq!(fs::read_to_string(&main).expect("read before Save"), EDITED);
+
+    let assert_kept = |v: &mut VisualTestContext, expected: &str| {
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let tab = s.active().expect("active main tab");
+            assert_eq!((&tab.path, &tab.view), (&main, &editor));
+            assert!(!tab.dirty(cx) && !tab.conflict);
+            let e = editor.read(cx);
+            assert_eq!(e.snapshot(), expected);
+            assert!(e.applied_diff_hunks().is_empty());
+            assert!(!s.session.ai_changes.files.contains_key(&main));
+        });
+        assert_eq!(
+            fs::read_to_string(&main).expect("read saved main"),
+            expected
+        );
+    };
+    let save = |v: &mut VisualTestContext, expected: &str| {
+        v.update(|w, cx| shell.update(cx, |s, cx| s.command(K::Save, w, cx)));
+        let stamp = project::DiskStamp::new(expected);
+        wait_for_chat_peer(v, &shell, "save acknowledged and review settled", |s| {
+            !s.ai_review_pending() && s.active().is_some_and(|tab| tab.disk == stamp)
+        });
+        rescan_review(v, &shell);
+        assert_kept(v, expected);
+        v.update(|_, cx| {
+            let files = &shell.read(cx).session.ai_changes.files;
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[&chapter].hunks[0].id, chapter_id);
+        });
+    };
+    save(&mut v, JOINED);
+    insert_review_text(&mut v, &editor, MORE);
+    let later = format!("{MORE}{JOINED}");
+    wait_for_chat_peer(&mut v, &shell, "typing after Keep settled", |s| {
+        !s.ai_review_pending()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.active().expect("active main tab").dirty(cx));
+        assert!(!s.session.ai_changes.files.contains_key(&main));
+        let e = editor.read(cx);
+        assert_eq!(e.snapshot(), later.as_str());
+        assert!(e.applied_diff_hunks().is_empty());
+    });
+    save(&mut v, &later);
+
+    click_chat(&mut v, "ai-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "pending chapter reverted", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files.is_empty()
+    });
+    assert_eq!(
+        fs::read_to_string(chapter).expect("read reverted chapter"),
+        "= Nested"
+    );
+    assert_kept(&mut v, &later);
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
 fn ai_review_delete_all_and_actual_undo_restore_the_published_disk_hunk() {
     let _lane = WORKFLOW.lock();
     let (dir, app, mut v, shell) = project_window("Old text");

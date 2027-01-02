@@ -409,7 +409,13 @@ fn diff_emphasis_keeps_aa_contrast() {
             (surfaces.diff_inserted, surfaces.diff_inserted_emphasis),
             (surfaces.diff_deleted, surfaces.diff_deleted_emphasis),
         ] {
-            assert!(luminance(emphasis) < luminance(line));
+            let line_luminance = luminance(line);
+            let emphasis_luminance = luminance(emphasis);
+            match theme.mode() {
+                ThemeMode::Dark => assert!(emphasis_luminance > line_luminance),
+                ThemeMode::Light => assert!(emphasis_luminance < line_luminance),
+            }
+            assert_contrast(line, emphasis, 1.30);
             for bg in [line, emphasis] {
                 for role in ROLES {
                     assert_contrast(theme.syntax().color(role), bg, 4.5);
@@ -424,12 +430,14 @@ fn diff_emphasis_keeps_aa_contrast() {
 fn review_toolbar_icons_keep_aa_contrast_in_each_state() {
     for theme in MODES {
         let ui = theme.ui();
-        for bg in [
-            ui.bg_elevated,
-            theme.hover_surface(ui.bg_elevated),
-            theme.active_surface(ui.bg_elevated),
-        ] {
+        let focus = theme.mode().surfaces().focus;
+        let pressed = match theme.mode() {
+            ThemeMode::Dark => theme.selected_bg(),
+            ThemeMode::Light => theme.active_surface(ui.bg_elevated),
+        };
+        for bg in [ui.bg_elevated, theme.hover_surface(ui.bg_elevated), pressed] {
             assert_contrast(ui.text_primary, bg, 4.5);
+            assert_contrast(focus, bg, 3.2);
         }
     }
 }

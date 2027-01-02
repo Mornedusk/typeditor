@@ -207,7 +207,7 @@ fn deleted_geometry_uses_baseline_bytes_across_wraps_and_rebase() {
         }
         let action = &group.review.actions()[0];
         assert_eq!(action.kind, RowKind::Actions(7));
-        assert_eq!(action.height, 28.);
+        assert_eq!(action.height, 36.);
         assert_eq!(action.source, 26..26);
     });
 }
@@ -941,7 +941,7 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
                 .rows()
                 .find(|(r, _)| r.kind == RowKind::Actions(7))
                 .expect("review actions");
-            assert_eq!(action.0.height, 28.);
+            assert_eq!(action.0.height, 36.);
             assert_eq!(source.bottom(), action.1);
             assert_eq!(p.hit(point(source.left(), action.1 + px(2.))), 7);
             assert_eq!(

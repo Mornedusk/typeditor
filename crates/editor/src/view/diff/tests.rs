@@ -19,7 +19,7 @@ fn review_buttons(
     editor: &Entity<EditorView>,
     id: u64,
 ) -> [Bounds<Pixels>; 3] {
-    let projected = visual.update(|_, cx| {
+    let bounds = visual.update(|_, cx| {
         let view = editor.read(cx);
         let (row, top) = view
             .projection
@@ -27,24 +27,43 @@ fn review_buttons(
             .find(|(row, _)| row.kind == RowKind::Actions(id))
             .expect("projected action spacer");
         let viewport = view.projection.viewport;
-        assert_eq!(row.height, 28.);
-        let left = (viewport.right() - px(84.)).max(viewport.left()) + px(2.);
-        [0., 26., 52.].map(|offset| {
+        assert_eq!(row.height, 36.);
+        let left = (viewport.right() - px(80.)).max(viewport.left() + px(4.));
+        let toolbar = Bounds::new(point(left, top + px(4.)), size(px(76.), px(28.)));
+        let buttons = [4., 28., 52.].map(|offset| {
             Bounds::new(
-                point(left + px(offset), top + px(2.)),
-                size(px(24.), px(24.)),
+                point(toolbar.left() + px(offset), toolbar.top() + px(4.)),
+                size(px(20.), px(20.)),
             )
-        })
+        });
+        (toolbar, buttons)
     });
     #[cfg(debug_assertions)]
     {
-        let selectors = match id {
-            1 => ["review-keep-1", "review-revert-1", "review-comment-1"],
-            2 => ["review-keep-2", "review-revert-2", "review-comment-2"],
-            3 => ["review-keep-3", "review-revert-3", "review-comment-3"],
+        let (toolbar, projected) = bounds;
+        let [bar, keep, revert, comment] = match id {
+            1 => [
+                "review-toolbar-1",
+                "review-keep-1",
+                "review-revert-1",
+                "review-comment-1",
+            ],
+            2 => [
+                "review-toolbar-2",
+                "review-keep-2",
+                "review-revert-2",
+                "review-comment-2",
+            ],
+            3 => [
+                "review-toolbar-3",
+                "review-keep-3",
+                "review-revert-3",
+                "review-comment-3",
+            ],
             _ => panic!("unexpected review hunk {id}"),
         };
-        let actual = selectors.map(|selector| {
+        assert_eq!(visual.debug_bounds(bar), Some(toolbar));
+        let actual = [keep, revert, comment].map(|selector| {
             visual
                 .debug_bounds(selector)
                 .unwrap_or_else(|| panic!("missing {selector}"))
@@ -53,7 +72,9 @@ fn review_buttons(
         actual
     }
     #[cfg(not(debug_assertions))]
-    projected
+    {
+        bounds.1
+    }
 }
 
 #[test]
@@ -114,12 +135,15 @@ fn clicks_comment_revert_and_keep_on_real_review_rows() {
             .find(|(row, _)| row.kind == RowKind::Actions(1))
             .expect("projected action spacer");
         let viewport = v.projection.viewport;
-        assert_eq!(row.height, 28.);
+        assert_eq!(row.height, 36.);
         assert_eq!(row.labels.len(), 2);
         assert!(row.labels.iter().all(|label| label.get().is_none()));
         for button in buttons {
-            assert!(button.left() >= viewport.left() && button.right() <= viewport.right());
-            assert!(button.top() >= top && button.bottom() <= top + px(row.height));
+            let halo = px(4.5);
+            assert!(button.left() - halo >= viewport.left());
+            assert!(button.right() + halo <= viewport.right());
+            assert!(button.top() - halo >= top);
+            assert!(button.bottom() + halo <= top + px(row.height));
         }
     });
     let selection = app.read(|cx| editor.read(cx).selected_range());
@@ -674,7 +698,7 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
         assert_top(caret.top(), expected_top);
         let (actions, top) = rows.next().expect("actions after the replacement");
         assert_eq!(actions.kind, RowKind::Actions(1));
-        assert_eq!(actions.height, 28.);
+        assert_eq!(actions.height, 36.);
         assert_top(top, expected_top + px(row.height));
         let (next, next_top) = rows.next().expect("source below the actions");
         assert_eq!(next.kind, RowKind::Source);

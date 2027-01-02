@@ -156,12 +156,12 @@ fn adjacent_leases_keep_column_zero_and_preceding_math_concealed() {
                             .rows()
                             .find(|(row, _)| row.kind == RowKind::Actions(1))
                             .expect("projected review actions");
-                        assert_eq!(row.height, 28.);
+                        assert_eq!(row.height, 36.);
                     });
                     #[cfg(debug_assertions)]
                     {
                         let button = visual.debug_bounds("review-keep-1").expect("keep button");
-                        assert_eq!(button.size, gpui::size(gpui::px(24.), gpui::px(24.)));
+                        assert_eq!(button.size, gpui::size(gpui::px(20.), gpui::px(20.)));
                     }
                 }
             }

@@ -5,7 +5,7 @@ use crate::view::{AppliedInlineHunk, RopeExt, diff::Review, text::line_end};
 use rustc_hash::FxHashMap;
 use std::{ops::Range, rc::Rc};
 
-const ACTION_HEIGHT: f32 = 28.;
+const ACTION_HEIGHT: f32 = 36.;
 // Preserve the measured two-control-row shaping budget independently of spacer height.
 const MIN_OVERSCAN: f64 = 52.;
 const EXACT_BYTES: usize = 4 * MAX_RUN;

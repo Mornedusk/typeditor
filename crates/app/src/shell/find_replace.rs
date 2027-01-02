@@ -599,7 +599,41 @@ mod tests {
         let source = format!("red red rose\n/*\n{}*/", comment_line.repeat(256));
         let (_dir, app, mut v, shell) = project_window(&source);
         v.update(|w, cx| shell.update(cx, |s, cx| s.show_find(true, w, cx)));
-        v.run_until_parked();
+
+        // Raster workers run outside GPUI's executor. Let the first main-page
+        // image and any background rasters settle, then drain the frame
+        // callbacks that propagate cache changes to the workbench.
+        let start = Instant::now();
+        loop {
+            v.run_until_parked();
+            let (stats, sampled, thumbnails_allowed, callbacks) = v.update(|w, cx| {
+                let s = shell.read(cx);
+                let stats = s.session.canvas.as_ref().unwrap().read(cx).stats();
+                let sampled = s.activity.perf.cache_used_bytes;
+                let thumbnails_allowed = s.activity.memory.allow_thumbnails();
+                (
+                    stats,
+                    sampled,
+                    thumbnails_allowed,
+                    w.simulate_next_frame(cx),
+                )
+            });
+            if callbacks == 0
+                && stats.reserved + stats.ready + stats.retiring == 0
+                && stats.active_workers + stats.queued + stats.ready_items == 0
+                && stats.resident_effective > stats.thumbnails
+                // The single page's warm thumbnail may start after indexing.
+                && (!thumbnails_allowed || stats.thumbnails > 0)
+                && sampled == Some(stats.used() as u64)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "preview did not settle: {stats:?}, sampled cache bytes {sampled:?}, thumbnails allowed {thumbnails_allowed}, frame callbacks {callbacks}"
+            );
+            std::thread::yield_now();
+        }
         let (bar, editor, (child, _child), (parent, _parent)) = v.update(|_, cx| {
             let s = shell.read(cx);
             let bar = s.find.clone().unwrap();

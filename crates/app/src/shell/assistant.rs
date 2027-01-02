@@ -5,7 +5,9 @@ use gpui::{ClipboardEntry, ExternalPaths};
 use gpui_component::input::InlineToken;
 use title::MenuCommand::Assistant;
 use typeditor_sidebar::panels::DraggedWorkspacePath;
-use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
+use typeditor_theme::contracts::{
+    ISLAND_RADIUS, MotionKind, MotionPhase, MotionTokens, SCROLLBAR_TRACK_WIDTH, TAB_RADIUS,
+};
 
 use motion::SelectionKey;
 use typeditor_ai::ChatContextItem;
@@ -15,6 +17,8 @@ pub(super) const ICON_BUTTON: f32 = 24.;
 const CARD_PADDING: f32 = 6.;
 // The build Stop red gives the white glyph 4.6:1 and clears 3:1 on dark elevated.
 const STOP_FILL: u32 = 0xC64C56;
+// Match the ACP workspace file limit even though references only send a path.
+const MAX_REFERENCE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum ComposerAction {
@@ -48,6 +52,18 @@ impl Render for AssistantView {
 struct ComposerControls {
     owner: WeakEntity<Workbench>,
     width: f32,
+}
+
+struct TailScroll {
+    generation: u64,
+    started: Instant,
+    from: Pixels,
+    anchor: ListOffset,
+}
+
+fn show_tail_button(scroll: &ListState) -> bool {
+    !scroll.is_following_tail()
+        && scroll.max_offset_for_scrollbar().y > -scroll.scroll_px_offset_for_scrollbar().y
 }
 impl RenderOnce for ComposerControls {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -94,6 +110,34 @@ mod slash;
 pub(super) use slash::SlashMenu;
 fn reference_id(id: &str) -> Option<u64> {
     id.split_once(':')?.0.parse().ok()
+}
+
+fn workspace_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root).ok()?
+    } else {
+        path
+    };
+    (!relative.as_os_str().is_empty()
+        && relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))))
+    .then_some(relative)
+}
+
+fn dropped_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let canonical = typeditor_core::vfs::canonical_root(path).ok()?;
+    let relative = workspace_relative(root, &canonical)?;
+    relative.to_str()?;
+    let metadata = canonical.metadata().ok()?;
+    (metadata.is_file() && metadata.len() <= MAX_REFERENCE_FILE_BYTES).then(|| relative.to_owned())
 }
 
 impl AssistantState {
@@ -279,17 +323,7 @@ impl Workbench {
         }
     }
     fn relative_reference(&self, path: &Path) -> Option<PathBuf> {
-        let root = self.assistant.origin.as_ref()?;
-        let rel = if path.is_absolute() {
-            path.strip_prefix(root).ok()?
-        } else {
-            path
-        };
-        (!rel.as_os_str().is_empty()
-            && rel
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))))
-        .then(|| rel.to_owned())
+        workspace_relative(self.assistant.origin.as_ref()?, path).map(Path::to_owned)
     }
     fn drop_index(draft: &gpui_component::input::TextareaState, position: Point<Pixels>) -> usize {
         if draft.input_bounds().contains(&position) {
@@ -329,6 +363,73 @@ impl Workbench {
             }
         } else {
             self.drop_reference(item, w, cx);
+        }
+    }
+
+    fn attach_external_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        at: usize,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let draft = self.assistant.draft.read(cx);
+        if draft.is_composing() || self.live.switching {
+            return;
+        }
+        let (images, files): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|p| chat::images::image_path(p));
+        if !files.is_empty()
+            && let Some(root) = self.assistant.origin.clone()
+        {
+            let generation = self.live.generation;
+            let draft_id = self.assistant.draft.entity_id();
+            let before = draft.value().to_string();
+            work(
+                w,
+                cx,
+                move || {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut rejected = false;
+                    let files = files
+                        .into_iter()
+                        .filter_map(|path| {
+                            if let Some(file) = dropped_file(&root, &path) {
+                                seen.insert(file.clone()).then_some(file)
+                            } else {
+                                rejected = true;
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    (files, rejected)
+                },
+                move |s, (files, rejected), w, cx| {
+                    if !s.assistant.open
+                        || s.live.generation != generation
+                        || s.live.switching
+                        || s.assistant.draft.entity_id() != draft_id
+                    {
+                        return;
+                    }
+                    let draft = s.assistant.draft.read(cx);
+                    if draft.is_composing() || draft.value() != before.as_str() {
+                        return;
+                    }
+                    let mut at = at;
+                    for file in files {
+                        s.insert_reference(Reference::path(file), Some(at..at), w, cx);
+                        at = s.assistant.draft.read(cx).cursor();
+                    }
+                    if rejected {
+                        s.live.error = Some(s.t(K::AiDropInvalidFile));
+                        s.notify_assistant(cx);
+                    }
+                },
+            );
+        }
+        if !images.is_empty() {
+            self.attach_chat_images(images, w, cx);
         }
     }
     fn reference_completion(&self, cx: &App) -> Option<Completion> {
@@ -613,6 +714,7 @@ impl Workbench {
         let shell = cx.weak_entity();
         let paste_owner = shell.clone();
         let paste_draft = draft.downgrade();
+        let accepts_files = self.assistant.origin.is_some();
         let remove_label = SharedString::from(self.t(K::RemoveContext));
         let editor = gpui_component::input::Textarea::new(&self.assistant.draft)
             .on_paste(move |item, w, cx| {
@@ -742,30 +844,27 @@ impl Workbench {
             .drag_over::<DraggedWorkspacePath>(move |d, _, _, _| d.border_color(rgb(accent)))
             .on_drop(cx.listener(Self::drop_composer_path))
             .drag_over::<ExternalPaths>(move |d, paths, _, _| {
-                if paths.0.iter().any(|p| chat::images::image_path(p)) {
+                if paths
+                    .0
+                    .iter()
+                    .any(|p| accepts_files || chat::images::image_path(p))
+                {
                     d.border_color(rgb(accent))
                 } else {
                     d
                 }
             })
-            .can_drop(|paths, _, _| {
-                paths
-                    .downcast_ref::<ExternalPaths>()
-                    .is_none_or(|paths| paths.0.iter().any(|p| chat::images::image_path(p)))
+            .can_drop(move |paths, _, _| {
+                paths.downcast_ref::<ExternalPaths>().is_none_or(|paths| {
+                    paths
+                        .0
+                        .iter()
+                        .any(|p| accepts_files || chat::images::image_path(p))
+                })
             })
             .on_drop::<ExternalPaths>(cx.listener(|s, paths: &ExternalPaths, w, cx| {
-                if !s.assistant.draft.read(cx).is_composing() {
-                    s.attach_chat_images(
-                        paths
-                            .0
-                            .iter()
-                            .filter(|p| chat::images::image_path(p))
-                            .cloned()
-                            .collect(),
-                        w,
-                        cx,
-                    );
-                }
+                let at = Self::drop_index(s.assistant.draft.read(cx), w.mouse_position());
+                s.attach_external_paths(paths.paths().to_vec(), at, w, cx);
             }))
             .debug_selector(|| "assistant-composer".into())
             .relative()
@@ -868,12 +967,15 @@ impl Workbench {
     pub(super) fn can_stop(&self) -> bool {
         self.live.connected()
             && self.live.snapshot.caps.supports_cancel
-            && self.assistant.chat.running()
-            && !self.assistant.chat.cancelling()
+            && if self.live.compacting {
+                !self.live.compaction_cancelling
+            } else {
+                self.assistant.chat.running() && !self.assistant.chat.cancelling()
+            }
     }
 
     fn composer_action(&self, cx: &App) -> ComposerAction {
-        if self.assistant.chat.running() && !self.has_composer_draft(cx) {
+        if self.live.compacting || (self.assistant.chat.running() && !self.has_composer_draft(cx)) {
             ComposerAction::Stop
         } else if !self.assistant.chat.running() && self.send_unavailable().is_some() {
             ComposerAction::Copy
@@ -896,6 +998,7 @@ impl Workbench {
     fn can_submit_composer(&self, cx: &App) -> bool {
         self.live.connected()
             && !self.live.switching
+            && !self.live.compacting
             && !self.assistant.draft.read(cx).is_composing()
             && !self.assistant.chat.images.loading()
             && (self.assistant.chat.images.draft.is_empty()
@@ -992,13 +1095,15 @@ impl Workbench {
             };
         let attach = self.t(K::AttachFile);
         let editing = self.assistant.origin.is_some();
-        let stop_label = self.t(if self.assistant.chat.cancelling() {
-            K::Stopping
-        } else if !self.live.snapshot.caps.supports_cancel {
-            K::NoCancel
-        } else {
-            K::StopGenerating
-        });
+        let stop_label = self.t(
+            if self.assistant.chat.cancelling() || self.live.compaction_cancelling {
+                K::Stopping
+            } else if !self.live.snapshot.caps.supports_cancel {
+                K::NoCancel
+            } else {
+                K::StopGenerating
+            },
+        );
         row()
             .debug_selector(|| "assistant-actions".into())
             .h(px(30.))
@@ -1160,6 +1265,14 @@ impl Workbench {
         )
     }
 
+    fn assistant_title(&self) -> String {
+        self.live
+            .snapshot
+            .title
+            .clone()
+            .unwrap_or_else(|| self.t(K::Assistant))
+    }
+
     fn assistant_header(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let color = ui.text_secondary;
@@ -1194,7 +1307,7 @@ impl Workbench {
             )
             .debug_selector(|| "chat-expand-work".into())
             .aria_expanded(trace_open);
-        let busy = self.assistant.chat.running();
+        let busy = self.assistant.chat.running() || self.live.compacting;
         let mut control =
             |id: &'static str, glyph, key, callback: fn(&mut Workbench, &mut Window, &mut Cx)| {
                 let mut hint = self.t(key);
@@ -1215,12 +1328,13 @@ impl Workbench {
             )
             .child(
                 div()
+                    .debug_selector(|| "assistant-title".into())
                     .ml(px(6.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(13.))
                     .min_w_0()
                     .truncate()
-                    .child(self.t(K::Assistant)),
+                    .child(self.assistant_title()),
             )
             .child(
                 div()
@@ -1282,6 +1396,108 @@ impl Workbench {
             .overflow_hidden()
             .child(div().flex_1().min_h_0().child(self.conversation(cx)))
     }
+
+    fn jump_to_chat_tail(&mut self, w: &mut Window, cx: &mut Cx) {
+        let scroll = &self.assistant.chat.scroll;
+        if self.settings.reduce || cx.reduce_motion() || !w.is_visible() {
+            scroll.set_follow_mode(FollowMode::Tail);
+            self.notify_assistant(cx);
+        } else if show_tail_button(scroll) {
+            self.scroll_chat_tail(
+                TailScroll {
+                    generation: self.live.generation,
+                    started: cx.background_executor().now(),
+                    from: -scroll.scroll_px_offset_for_scrollbar().y,
+                    anchor: scroll.logical_scroll_top(),
+                },
+                w,
+                cx,
+            );
+        }
+    }
+
+    fn scroll_chat_tail(&mut self, mut jump: TailScroll, w: &Window, cx: &Cx) {
+        let owner = cx.weak_entity();
+        w.on_next_frame(move |w, cx| {
+            let Some(owner) = owner.upgrade() else { return };
+            owner.update(cx, |s, cx| {
+                let scroll = &s.assistant.chat.scroll;
+                if !s.assistant.open
+                    || s.live.switching
+                    || jump.generation != s.live.generation
+                    || scroll.is_scrollbar_dragging()
+                    || jump.anchor != scroll.logical_scroll_top()
+                {
+                    return;
+                }
+                let motion = MotionTokens::standard().resolve(
+                    MotionKind::Modal,
+                    MotionPhase::Enter,
+                    s.settings.reduce || cx.reduce_motion(),
+                );
+                let elapsed = cx
+                    .background_executor()
+                    .now()
+                    .saturating_duration_since(jump.started);
+                if motion.is_instant()
+                    || elapsed >= Duration::from_millis(u64::from(motion.duration_ms))
+                    || scroll.is_following_tail()
+                {
+                    scroll.set_follow_mode(FollowMode::Tail);
+                } else {
+                    let progress = motion
+                        .curve
+                        .sample(elapsed.as_secs_f32() * 1000. / f32::from(motion.duration_ms));
+                    let current = -scroll.scroll_px_offset_for_scrollbar().y;
+                    let end = scroll.max_offset_for_scrollbar().y;
+                    scroll.scroll_by(
+                        (jump.from + (end - jump.from) * progress - current).max(px(0.)),
+                    );
+                    jump.anchor = scroll.logical_scroll_top();
+                    s.scroll_chat_tail(jump, w, cx);
+                }
+                s.notify_assistant(cx);
+            });
+        });
+    }
+
+    fn observe_chat_tail(&self, visible: bool, cx: &Cx) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        let scroll = self.assistant.chat.scroll.clone();
+        let generation = self.live.generation;
+        canvas(
+            |_, _, _| (),
+            move |_, _, w, cx| {
+                // List layout can resume following after the view computed visibility.
+                if visible != show_tail_button(&scroll) {
+                    w.defer(cx, move |_, cx| {
+                        if let Some(owner) = owner.upgrade() {
+                            owner.update(cx, |s, cx| {
+                                if s.assistant.open && s.live.generation == generation {
+                                    s.notify_assistant(cx);
+                                }
+                            });
+                        }
+                    });
+                }
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn assistant_notice_text(&self, id: &'static str, text: String) -> Stateful<Div> {
+        let text = SharedString::from(text);
+        div()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(12.))
+            .text_color(rgb(self.ui().text_secondary))
+            .child(text.clone())
+            .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx))
+    }
     pub(super) fn notify_assistant(&self, cx: &mut Cx) {
         App::notify(cx, self.assistant_view.entity_id());
     }
@@ -1306,6 +1522,8 @@ impl Workbench {
             ))
     }
     fn assistant(&self, width: f32, w: &mut Window, cx: &mut Cx) -> Div {
+        let reconnect = self.can_reconnect_chat();
+        let show_tail = show_tail_button(&self.assistant.chat.scroll);
         let panel = col()
             .debug_selector(|| "assistant-panel".into())
             .relative()
@@ -1334,13 +1552,35 @@ impl Workbench {
                         "chat-scroll",
                         &self.assistant.chat.scroll,
                         self.ui().text_muted
-                    )),
+                    ))
+                    .when(show_tail, |d| {
+                        d.child(
+                            self.icon_button(
+                                "chat-jump-to-latest",
+                                "down",
+                                self.t(K::AiJumpToLatest),
+                                false,
+                                cx,
+                                Self::jump_to_chat_tail,
+                            )
+                            .size(px(28.))
+                            .absolute()
+                            .bottom(px(PANEL_INSET))
+                            .right(px(PANEL_INSET + SCROLLBAR_TRACK_WIDTH))
+                            .border_1()
+                            .border_color(rgb(self.ui().border_subtle))
+                            .bg(rgb(self.ui().bg_elevated))
+                            .debug_selector(|| "chat-jump-to-latest".into()),
+                        )
+                    })
+                    .child(self.observe_chat_tail(show_tail, cx)),
             )
             .when(!self.assistant.chat.running() && self.chat_busy(), |d| {
                 d.child(self.ambient_strip().mx(px(PANEL_INSET)).flex_shrink_0())
             })
             .when_some(
                 self.send_unavailable()
+                    .or_else(|| reconnect.then(|| self.t(K::Disconnected)))
                     .filter(|_| !self.assistant.chat.running()),
                 |d, reason| {
                     d.child(
@@ -1351,13 +1591,21 @@ impl Workbench {
                             .text_size(px(12.))
                             .gap(px(8.))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(rgb(self.ui().text_secondary))
-                                    .child(reason),
+                                self.assistant_notice_text("assistant-unavailable-detail", reason),
                             )
+                            .when(reconnect, |d| {
+                                d.child(
+                                    self.action(
+                                        "reconnect-chat",
+                                        self.t(K::AiReconnect),
+                                        false,
+                                        cx,
+                                        Self::reconnect_chat,
+                                    )
+                                    .debug_selector(|| "reconnect-chat".into())
+                                    .h(px(26.)),
+                                )
+                            })
                             .child(
                                 self.action(
                                     "configure-chat",
@@ -1372,6 +1620,21 @@ impl Workbench {
                     )
                 },
             )
+            .when_some(self.live.retry_notice.as_ref(), |d, notice| {
+                d.child(
+                    row()
+                        .debug_selector(|| "assistant-retry-notice".into())
+                        .flex_shrink_0()
+                        .mx(px(PANEL_INSET))
+                        .px(px(CARD_PADDING))
+                        .py(px(GAP))
+                        .rounded(px(TAB_RADIUS))
+                        .bg(rgb(self.ui().bg_elevated))
+                        .child(
+                            self.assistant_notice_text("assistant-retry-detail", notice.clone()),
+                        ),
+                )
+            })
             .when(self.live.connected(), |d| {
                 let notice = self.live.error.clone().or_else(|| {
                     (!self.live.snapshot.caps.supports_images
@@ -1380,12 +1643,11 @@ impl Workbench {
                 });
                 d.when_some(notice, |d, notice| {
                     d.child(
-                        div()
+                        row()
                             .debug_selector(|| "assistant-session-notice".into())
-                            .mx_2()
-                            .text_size(px(12.))
-                            .text_color(rgb(self.ui().text_secondary))
-                            .child(notice),
+                            .flex_shrink_0()
+                            .mx(px(PANEL_INSET))
+                            .child(self.assistant_notice_text("assistant-session-detail", notice)),
                     )
                 })
             })
@@ -1832,6 +2094,261 @@ fn workspace_image_drops_resolve_under_the_project_root() {
         let refs: Vec<_> = s.live_references(cx).collect();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].item.path.as_deref(), Some(source.as_path()));
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn assistant_shows_live_title_retry_banner_and_reconnect_action() {
+    use typeditor_ai::{AiError, SessionEvent};
+
+    let _lane = tests::WORKFLOW.lock();
+    let (dir, app, mut v, shell) = tests::project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            assert_eq!(s.assistant_title(), s.t(K::Assistant));
+            s.consume(
+                SessionEvent::TitleUpdated("Workspace conversation".into()),
+                w,
+                cx,
+            );
+            s.consume(
+                SessionEvent::PeerStatus {
+                    detail: "Try again shortly".into(),
+                    rate_limited: true,
+                    will_retry: true,
+                },
+                w,
+                cx,
+            );
+            assert_eq!(s.assistant_title(), "Workspace conversation");
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("assistant-title").is_some());
+    assert!(v.debug_bounds("assistant-retry-notice").is_some());
+    assert!(v.debug_bounds("reconnect-chat").is_none());
+
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let profile_id = s.settings.current_profile().unwrap().id.clone();
+            let mut settings = serde_json::to_value(&s.settings).unwrap();
+            let profile = settings["agent"]["profiles"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|profile| profile["id"] == profile_id)
+                .unwrap();
+            profile["executable_path"] =
+                serde_json::to_value(dir.0.join("missing-harness.exe")).unwrap();
+            s.settings = serde_json::from_value(settings).unwrap();
+            s.consume(
+                SessionEvent::Disconnected(Some(AiError::Communication)),
+                w,
+                cx,
+            );
+            assert!(s.can_reconnect_chat());
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Keep this draft", w, cx));
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("assistant-retry-notice").is_none());
+    let reconnect = v.debug_bounds("reconnect-chat").unwrap();
+    assert!(v.debug_bounds("configure-chat").is_some());
+    v.simulate_click(reconnect.center(), Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(
+            s.live.error.as_deref(),
+            Some(s.tr.text(K::AiExecutableNotFound))
+        );
+        assert_eq!(s.assistant.draft.read(cx).value(), "Keep this draft");
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn chat_tail_action_tracks_wheel_and_scrollbar_and_restores_following() {
+    use typeditor_ai::{HistorySegment, HistoryTurn, SessionEvent};
+
+    let _lane = tests::WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = tests::project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.consume(
+                SessionEvent::HistoryLoaded(
+                    (1..=28)
+                        .map(|i| HistoryTurn {
+                            prompt: format!("Question {i}"),
+                            segments: vec![HistorySegment::Text(format!("Answer {i}"))],
+                        })
+                        .collect(),
+                ),
+                w,
+                cx,
+            );
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("chat-jump-to-latest").is_none());
+    let thread = v.debug_bounds("assistant-thread").unwrap();
+    let scroll = |delta| ScrollEvent {
+        position: thread.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    };
+    v.simulate_event(scroll(192.));
+    v.run_until_parked();
+    assert!(v.debug_bounds("chat-jump-to-latest").is_some());
+    v.simulate_event(scroll(-384.));
+    v.run_until_parked();
+    assert!(v.debug_bounds("chat-jump-to-latest").is_none());
+
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let scroll = &s.assistant.chat.scroll;
+            scroll.set_offset_from_scrollbar(point(px(0.), px(0.)));
+            s.notify_assistant(cx);
+        });
+    });
+    v.run_until_parked();
+    let jump = v.debug_bounds("chat-jump-to-latest").unwrap();
+    assert!(jump.bottom() <= thread.bottom());
+    v.simulate_click(jump.center(), Default::default());
+    v.run_until_parked();
+    assert!(v.debug_bounds("chat-jump-to-latest").is_none());
+    v.update(|_, cx| assert!(shell.read(cx).assistant.chat.scroll.is_following_tail()));
+
+    v.update(|w, cx| {
+        assert!(w.is_visible());
+        cx.set_reduce_motion(false);
+        shell.update(cx, |s, cx| {
+            s.settings.reduce = false;
+            s.notify_assistant(cx);
+        });
+    });
+    v.simulate_event(scroll(192.));
+    v.run_until_parked();
+    let before = v.update(|_, cx| {
+        let scroll = &shell.read(cx).assistant.chat.scroll;
+        assert!(!scroll.is_following_tail());
+        scroll.scroll_px_offset_for_scrollbar().y
+    });
+    let jump = v.debug_bounds("chat-jump-to-latest").unwrap();
+    v.simulate_click(jump.center(), Default::default());
+    let duration = MotionTokens::standard()
+        .resolve(MotionKind::Modal, MotionPhase::Enter, false)
+        .duration_ms;
+    v.executor()
+        .advance_clock(Duration::from_millis(u64::from(duration / 4)));
+    v.update(|w, cx| {
+        w.simulate_next_frame(cx);
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let scroll = &shell.read(cx).assistant.chat.scroll;
+        assert!(scroll.scroll_px_offset_for_scrollbar().y < before);
+        assert!(!scroll.is_following_tail());
+    });
+    assert!(v.debug_bounds("chat-jump-to-latest").is_some());
+    v.executor()
+        .advance_clock(Duration::from_millis(u64::from(duration)));
+    v.update(|w, cx| {
+        w.simulate_next_frame(cx);
+    });
+    v.run_until_parked();
+    v.update(|_, cx| assert!(shell.read(cx).assistant.chat.scroll.is_following_tail()));
+    assert!(v.debug_bounds("chat-jump-to-latest").is_none());
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn native_file_drop_keeps_images_and_ordered_workspace_references() {
+    let _lane = tests::WORKFLOW.lock();
+    let (dir, app, mut v, shell) = tests::project_window("Hello");
+    let outside = tests::Temp::new();
+    let outside_file = outside.0.join("outside.txt");
+    std::fs::write(&outside_file, "outside").unwrap();
+    let oversized = dir.0.join("large.bin");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(MAX_REFERENCE_FILE_BYTES + 1)
+        .unwrap();
+    let image = outside.0.join("picture.png");
+    ::image::RgbaImage::from_pixel(2, 2, ::image::Rgba([40, 60, 80, 255]))
+        .save(&image)
+        .unwrap();
+    let chapter = dir.0.join("src/chapter.typ");
+    let main = dir.0.join("main.typ");
+    let paths = vec![
+        chapter.clone(),
+        image,
+        outside_file,
+        oversized,
+        dir.0.join("src"),
+        dir.0.join("missing.txt"),
+        dir.0.join("src/../main.typ"),
+        main,
+        chapter,
+    ];
+    #[cfg(unix)]
+    let paths = {
+        let mut paths = paths;
+        let escape = dir.0.join("escape.txt");
+        std::os::unix::fs::symlink(outside.0.join("outside.txt"), &escape).unwrap();
+        paths.push(escape);
+        paths
+    };
+
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.live.snapshot.caps.supports_images = true;
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    let position = v.debug_bounds("assistant-composer").unwrap().center();
+    v.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(paths.into()),
+    });
+    v.simulate_event(FileDropEvent::Pending { position });
+    v.simulate_event(FileDropEvent::Submit { position });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let refs: Vec<_> = s
+            .live_references(cx)
+            .map(|r| r.item.path.clone().unwrap())
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                PathBuf::from("src").join("chapter.typ"),
+                PathBuf::from("main.typ")
+            ]
+        );
+        let [photo] = s.assistant.chat.images.draft.as_slice() else {
+            panic!("expected the dropped image")
+        };
+        assert_eq!(photo.attachment().name.as_deref(), Some("picture.png"));
+        assert_eq!(
+            s.live.error.as_deref(),
+            Some(s.tr.text(K::AiDropInvalidFile))
+        );
     });
     app.quit();
 }

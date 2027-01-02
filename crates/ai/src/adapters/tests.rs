@@ -15,6 +15,7 @@ mod file_system;
 mod history;
 mod multimodal;
 mod permissions;
+mod session_status;
 
 fn ask(mut profile: HarnessProfile) -> HarnessProfile {
     profile.approval_mode = ApprovalMode::Ask;
@@ -1719,9 +1720,12 @@ fn codex_cancel_before_confirmation_interrupts_once_and_reuses_connection() -> i
     let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
     audit_connected(&s, "thread")?;
     let pid = s.pid().expect("live Codex peer");
-    for _ in 0..2 {
+    for detail in [Some("rejected"), None] {
         send(&s, prompt("failed start"))?;
         audit_list(&s)?;
+        if let Some(detail) = detail {
+            assert_eq!(next(&s)?, session_status::status(detail, false, false));
+        }
         assert_eq!(next(&s)?, E::Error(AiError::TurnStartFailed));
     }
     send(&s, prompt("first"))?;
@@ -1936,6 +1940,10 @@ fn audit_early_approval_rejections(path: EarlyApprovalPath) -> io::Result<()> {
         audit_list(&s)?;
         match path {
             EarlyApprovalPath::FailedStart => {
+                assert_eq!(
+                    next(&s)?,
+                    session_status::status("start failed", false, false)
+                );
                 assert_eq!(next(&s)?, E::Error(AiError::TurnStartFailed));
             }
             EarlyApprovalPath::CancelStarting => {
@@ -2096,6 +2104,10 @@ fn codex_failed_interrupt_preserves_active_approval_and_resumes_streaming() -> i
     let s = peer(&dir, ask(CodexHarness.default_profile()), &steps)?;
     audit_connected(&s, "thread")?;
     let accept = audit_cancel_active_approval(&s)?;
+    assert_eq!(
+        next(&s)?,
+        session_status::status("interrupt failed", false, false)
+    );
     assert_eq!(next(&s)?, E::InterruptRejected(AiError::RequestFailed));
     send(&s, accept)?;
     assert_eq!(next(&s)?, E::TextDelta("resumed".into()));

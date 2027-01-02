@@ -1,6 +1,20 @@
 use super::*;
 use typeditor_ai::{CommandKind, SessionCommand, SlashCommand};
 
+const LOCAL_COMMANDS: [(&str, K); 3] = [
+    ("compact", K::AiCompactContext),
+    ("new", K::AiStartFresh),
+    ("clear", K::AiStartFresh),
+];
+
+fn local_command(text: &str) -> Option<&str> {
+    let name = text.trim().strip_prefix('/')?;
+    LOCAL_COMMANDS
+        .iter()
+        .any(|(key, _)| *key == name)
+        .then_some(name)
+}
+
 fn invocation(command: &SlashCommand) -> String {
     let prefix = command.trigger;
     format!("{prefix}{}", command.name.trim_start_matches(prefix))
@@ -19,6 +33,61 @@ impl Workbench {
         !self.assistant.chat.waiting()
             && (self.live.connecting || self.settings.detecting() || self.assistant.chat.running())
     }
+
+    fn supports_local_compaction(&self) -> bool {
+        use typeditor_ai::ProtocolKind::{Acp, AppServerJsonl};
+        self.settings
+            .current_profile()
+            .is_some_and(|p| matches!(p.protocol, Acp | AppServerJsonl))
+    }
+
+    pub(in crate::shell) fn handle_local_slash(&mut self, w: &mut Window, cx: &mut Cx) -> bool {
+        let draft = self.assistant.draft.read(cx);
+        let value = draft.value();
+        let Some(name) = local_command(&value) else {
+            return false;
+        };
+        let compact = name == "compact";
+        let reason = if draft.is_composing()
+            || self.live.switching
+            || self.live.compacting
+            || self.assistant.chat.running()
+            || self.assistant.chat.images.loading()
+            || self.assistant.chat.has_pending_followups()
+        {
+            Some(K::AiSwitchBusy)
+        } else if !draft.tokens().is_empty()
+            || !self.assistant.chat.images.draft.is_empty()
+            || !self.assistant.review.comments.is_empty()
+        {
+            Some(K::AiSlashHasAttachments)
+        } else if !self.live.connected() || self.assistant.origin.is_none() {
+            Some(K::AiNotReady)
+        } else if compact && !self.supports_local_compaction() {
+            Some(K::AiUnsupportedCommand)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.live.error = Some(self.t(reason));
+        } else {
+            let accepted = if compact {
+                self.live.send(SessionCommand::CompactSession, &self.tr)
+            } else {
+                self.new_chat(w, cx);
+                self.live.switching
+            };
+            if accepted {
+                self.assistant
+                    .draft
+                    .update(cx, |d, cx| d.set_value("", w, cx));
+                self.assistant.slash = None;
+            }
+        }
+        self.notify_assistant(cx);
+        true
+    }
+
     pub(in crate::shell) fn refresh_slash(&mut self, cx: &App) {
         let old = self.assistant.slash.take();
         let d = self.assistant.draft.read(cx);
@@ -33,9 +102,12 @@ impl Workbench {
             return;
         };
         let commands = self.live.snapshot.commands.as_deref();
-        let advertised = commands.map_or(prefix == '/', |items| {
-            items.iter().any(|cmd| cmd.trigger == prefix)
-        });
+        let leading =
+            prefix == '/' && head[..start].trim().is_empty() && text[end..].trim().is_empty();
+        let advertised = leading
+            || commands.map_or(prefix == '/', |items| {
+                items.iter().any(|cmd| cmd.trigger == prefix)
+            });
         let query = &head[start + prefix.len_utf8()..];
         if !advertised
             || (prefix == '/' && query.contains(['/', '\\', ':']))
@@ -43,15 +115,36 @@ impl Workbench {
         {
             return;
         }
-        let mut rows = commands
-            .unwrap_or_default()
-            .iter()
-            .filter(|c| {
-                c.trigger == prefix
-                    && (dialogs::fuzzy(c.name.trim_start_matches(prefix), query)
-                        || dialogs::fuzzy(&c.description, query))
-            })
-            .cloned()
+        let local = LOCAL_COMMANDS
+            .into_iter()
+            .filter(|(name, _)| leading && (*name != "compact" || self.supports_local_compaction()))
+            .map(|(name, description)| SlashCommand {
+                trigger: '/',
+                name: name.into(),
+                description: self.t(description),
+                argument_hint: None,
+                kind: CommandKind::Command,
+            });
+        let matches = |c: &SlashCommand| {
+            c.trigger == prefix
+                && (dialogs::fuzzy(c.name.trim_start_matches(prefix), query)
+                    || dialogs::fuzzy(&c.description, query))
+        };
+        let mut rows = local
+            .filter(&matches)
+            .chain(
+                commands
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|c| {
+                        matches(c)
+                            && (!leading
+                                || LOCAL_COMMANDS
+                                    .iter()
+                                    .all(|(name, _)| *name != c.name.trim_start_matches('/')))
+                    })
+                    .cloned(),
+            )
             .collect::<Vec<_>>();
         let q = query.to_lowercase();
         rows.sort_by_key(|c| {
@@ -81,6 +174,9 @@ impl Workbench {
         });
     }
     pub(super) fn slash_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx) -> bool {
+        if key == "enter" && local_command(&self.assistant.draft.read(cx).value()).is_some() {
+            return false;
+        }
         let Some(l) = self.assistant.slash.as_mut() else {
             return false;
         };
@@ -301,4 +397,146 @@ impl Workbench {
         );
         deferred(surface::interactive(popup, self.live.history_open)).with_priority(3)
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn local_slash_merges_leading_commands_and_sends_native_requests() {
+    use typeditor_ai::{ProtocolKind, SessionEvent};
+
+    let complete_compaction = |s: &mut Workbench, w: &mut Window, cx: &mut Cx| {
+        assert!(s.live.compacting);
+        s.consume(SessionEvent::TurnStarted { turn_id: None }, w, cx);
+        for in_progress in [true, false] {
+            s.consume(
+                SessionEvent::Compaction {
+                    in_progress,
+                    summary: None,
+                },
+                w,
+                cx,
+            );
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("/new", w, cx));
+            s.submit_prompt(false, w, cx);
+            assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+            assert_eq!(s.assistant.draft.read(cx).value(), "/new");
+            assert!(s.live.compacting);
+        }
+        s.consume(SessionEvent::TurnCompleted { session_id: None }, w, cx);
+        assert!(!s.live.compacting);
+    };
+
+    let _lane = tests::WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = tests::project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.consume(
+                SessionEvent::CommandsUpdated(
+                    ["compact", "review"]
+                        .into_iter()
+                        .map(|name| SlashCommand {
+                            trigger: '/',
+                            name: name.into(),
+                            description: "Peer command".into(),
+                            argument_hint: None,
+                            kind: CommandKind::Command,
+                        })
+                        .collect(),
+                ),
+                w,
+                cx,
+            );
+            w.focus(&s.assistant.draft.focus_handle(cx), cx);
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    v.simulate_input("/");
+    v.run_until_parked();
+    assert!(v.debug_bounds("slash-menu").is_some());
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let menu = s.assistant.slash.as_ref().unwrap();
+        let names: Vec<_> = menu.rows.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["compact", "new", "clear", "review"]);
+    });
+    let compact = v.debug_bounds("slash-row-0").expect("visible /compact row");
+    v.simulate_click(compact.center(), Default::default());
+    v.update(|_, cx| {
+        assert_eq!(shell.read(cx).assistant.draft.read(cx).value(), "/compact ");
+    });
+    v.simulate_keystrokes("backspace");
+    v.run_until_parked();
+    assert!(v.debug_bounds("slash-menu").is_some());
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(
+                s.live.test_commands.as_ref().unwrap().try_recv().unwrap(),
+                SessionCommand::CompactSession
+            );
+            assert_eq!(s.assistant.draft.read(cx).value(), "");
+            complete_compaction(s, w, cx);
+            let mut settings = serde_json::to_value(&s.settings).unwrap();
+            for (profile, protocol) in [("custom", ProtocolKind::Cli), ("agy", ProtocolKind::Acp)] {
+                settings["agent"]["active"] = profile.into();
+                s.settings = serde_json::from_value(settings.clone()).unwrap();
+                let selected = s
+                    .settings
+                    .current_profile()
+                    .expect("enabled fixture profile");
+                assert_eq!(selected.id, profile);
+                assert_eq!(selected.protocol, protocol);
+                s.test_live(w, cx);
+                let commands = s.live.test_commands.as_ref().unwrap().clone();
+                s.assistant
+                    .draft
+                    .update(cx, |d, cx| d.set_value("/compact", w, cx));
+                s.submit_prompt(false, w, cx);
+                if protocol == ProtocolKind::Acp {
+                    assert_eq!(commands.try_recv().unwrap(), SessionCommand::CompactSession);
+                    assert_eq!(s.assistant.draft.read(cx).value(), "");
+                    complete_compaction(s, w, cx);
+                } else {
+                    assert!(commands.try_recv().is_err());
+                    assert_eq!(
+                        s.live.error.as_deref(),
+                        Some(s.tr.text(K::AiUnsupportedCommand))
+                    );
+                    assert_eq!(s.assistant.draft.read(cx).value(), "/compact");
+                }
+            }
+            let commands = s.live.test_commands.as_ref().unwrap().clone();
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("notes /new", w, cx));
+            assert!(!s.handle_local_slash(w, cx));
+            assert!(commands.try_recv().is_err());
+
+            for command in ["/new", "/clear"] {
+                s.assistant
+                    .draft
+                    .update(cx, |d, cx| d.set_value(command, w, cx));
+                s.submit_prompt(false, w, cx);
+                assert_eq!(commands.try_recv().unwrap(), SessionCommand::NewSession);
+                assert_eq!(s.assistant.draft.read(cx).value(), "");
+                assert!(s.live.switching);
+                // Deliver the peer's acknowledgement before the next command.
+                s.consume(
+                    SessionEvent::Connected {
+                        session_id: command.into(),
+                        agent_name: "Test peer".into(),
+                        capabilities: Default::default(),
+                    },
+                    w,
+                    cx,
+                );
+            }
+        });
+    });
+    app.quit();
 }

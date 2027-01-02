@@ -86,14 +86,15 @@ use SessionCommand as Cmd;
 use SessionEvent as Ev;
 use typeditor_ai::{
     AiError, ChatContextItem, ConfigCategory, ConfigOption, ContextUsage, HarnessProfile,
-    HarnessRegistry, LiveSession, ProtocolKind, SessionCapabilities, SessionSummary, SlashCommand,
-    ToolKind,
+    HarnessRegistry, LiveSession, McpServerSpec, ProtocolKind, SessionCapabilities, SessionSummary,
+    SlashCommand, ToolKind,
 };
 
 #[derive(Default)]
 pub(in crate::shell) struct Snapshot {
     pub id: String,
     pub name: String,
+    pub(in crate::shell) title: Option<String>,
     pub caps: SessionCapabilities,
     pub options: Vec<ConfigOption>,
     pub revision: u64,
@@ -137,6 +138,7 @@ struct SessionKey {
     executable: Option<PathBuf>,
     working_dir: Option<PathBuf>,
     args: Vec<String>,
+    mcp_servers: Vec<McpServerSpec>,
     id: String,
 }
 
@@ -149,6 +151,7 @@ impl SessionKey {
             executable: profile.executable_path.clone(),
             working_dir: profile.working_dir.clone(),
             args: profile.extra_args.clone(),
+            mcp_servers: profile.mcp_servers.clone(),
             id: id.to_owned(),
         }
     }
@@ -171,6 +174,7 @@ struct ParkedSession {
     handoff: bool,
     images: Vec<images::Photo>,
     followups: FollowUps,
+    retry: VecDeque<(usize, RetryPrompt)>,
 }
 
 fn settled_messages<I, O>(messages: Transcript<I>) -> Transcript<O> {
@@ -220,6 +224,14 @@ pub(in crate::shell) struct Connection {
     pub snapshot: Snapshot,
     deferred_options: BTreeMap<String, String>,
     pub error: Option<String>,
+    pub(in crate::shell) retry_notice: Option<String>,
+    peer_failure: Option<String>,
+    resume_scope: Option<String>,
+    last_session: Option<String>,
+    resuming: Option<String>,
+    pub(in crate::shell) compacting: bool,
+    pub(in crate::shell) compaction_cancelling: bool,
+    compaction_row: Option<usize>,
     handoff_pending: bool,
     turn_id: Option<String>,
     preparing: Option<Preparation>,
@@ -248,6 +260,7 @@ impl Connection {
                     && a.working_dir == b.working_dir
                     && a.extra_args == b.extra_args
                     && a.approval_mode == b.approval_mode
+                    && a.mcp_servers == b.mcp_servers
             }
             (None, None) => true,
             _ => false,
@@ -272,6 +285,7 @@ impl Connection {
     }
 
     fn try_send(&mut self, cmd: Cmd, tr: &dyn Translator) -> Result<(), AiError> {
+        let compact = matches!(&cmd, Cmd::CompactSession);
         let result = self
             .port
             .as_ref()
@@ -280,6 +294,9 @@ impl Connection {
         self.error = result
             .err()
             .map(|error| ai_text::error(tr, error).into_owned());
+        if compact && result.is_ok() {
+            self.compacting = true;
+        }
         result
     }
     pub(in crate::shell) fn deferred_value(&self, id: &str) -> Option<&str> {
@@ -311,6 +328,12 @@ pub(in crate::shell) struct Submission {
     pub contexts: Vec<ChatContextItem>,
     pub quotes: Vec<QuoteAnchor>,
 }
+
+pub(super) struct RetryPrompt {
+    submission: Submission,
+    photos: Vec<images::Photo>,
+}
+
 impl Submission {
     fn command(
         &self,
@@ -339,7 +362,43 @@ impl Submission {
         }
     }
 }
+
+fn session_scope(root: &Path, profile: &HarnessProfile) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let mut field = |bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    field(root.as_os_str().as_encoded_bytes());
+    field(profile.id.as_bytes());
+    field(profile.adapter_id.as_bytes());
+    field(match profile.protocol {
+        ProtocolKind::Acp => b"acp",
+        ProtocolKind::AppServerJsonl => b"app-server",
+        ProtocolKind::Cli => b"raw",
+    });
+    for path in [&profile.executable_path, &profile.working_dir] {
+        field(
+            path.as_deref()
+                .map_or(b"", |path| path.as_os_str().as_encoded_bytes()),
+        );
+    }
+    for arg in &profile.extra_args {
+        field(arg.as_bytes());
+    }
+    if let Ok(servers) = serde_json::to_vec(&profile.mcp_servers) {
+        field(&servers);
+    }
+    hasher.finalize().to_hex().to_string()
+}
 impl Conversation {
+    fn clear_retries(&mut self, cx: &mut Cx) {
+        for message in &mut self.messages {
+            message.retry_plain = false;
+        }
+        retire(std::mem::take(&mut self.retry), cx);
+    }
+
     fn pop_unaccepted(&mut self) {
         self.messages.pop();
         if self.messages.len() < self.scroll.item_count() {
@@ -349,6 +408,67 @@ impl Conversation {
     }
 }
 impl Workbench {
+    fn arm_chat_resume(&mut self, scope: String) {
+        self.live.last_session = if typeditor_ai::valid_session_id(&self.live.snapshot.id) {
+            Some(self.live.snapshot.id.clone())
+        } else {
+            self.settings.last_ai_session(&scope).map(str::to_owned)
+        };
+        self.live.resume_scope = Some(scope);
+    }
+
+    fn remember_chat_session(&mut self, cx: &mut Cx) {
+        if self.live.snapshot.caps.supports_resume_session
+            && let Some(scope) = self.live.resume_scope.clone()
+        {
+            self.settings
+                .remember_ai_session(scope, &self.live.snapshot.id, cx);
+        }
+    }
+
+    fn fresh_chat_after_resume_failure(&mut self) {
+        self.live.error = None;
+        self.live.peer_failure = None;
+        self.live.handoff_pending = !self.assistant.chat.messages.is_empty();
+        for entry in &mut self.assistant.chat.followups.waiting {
+            if entry.state == FollowUpState::Waiting {
+                entry.state = FollowUpState::Unconfirmed;
+            }
+        }
+    }
+
+    fn interrupt_compaction(&mut self) {
+        self.live.compacting = false;
+        self.live.compaction_cancelling = false;
+        let chat = &mut self.assistant.chat;
+        if let Some(row) = self.live.compaction_row.take()
+            && row + 1 == chat.messages.len()
+            && !matches!(
+                chat.messages[row].segments.as_slice(),
+                [TurnSegment::Compaction(timeline::Compaction::Completed(_))]
+            )
+        {
+            chat.pop_unaccepted();
+        }
+    }
+
+    fn standalone_compaction(&mut self, event: Ev, cx: &App) {
+        let chat = &mut self.assistant.chat;
+        if let Some(row) = self.live.compaction_row {
+            chat.messages[row].observe(event, cx.background_executor().now());
+        } else if matches!(&event, Ev::Compaction { .. }) {
+            let row = chat.messages.len();
+            let mut message = Message::default();
+            message.observe(event, cx.background_executor().now());
+            chat.messages.push(message);
+            let items = chat.scroll.item_count();
+            if items <= row {
+                chat.scroll.splice(items..items, row + 1 - items);
+            }
+            self.live.compaction_row = Some(row);
+        }
+    }
+
     pub(in crate::shell) fn choose_live(&mut self, generation: u64, id: String, value: String) {
         if self.live.generation != generation
             || !self.live.connected()
@@ -366,7 +486,7 @@ impl Workbench {
         else {
             return;
         };
-        let running = self.assistant.chat.running();
+        let running = self.assistant.chat.running() || self.live.compacting;
         if !running && self.live.deferred_options.is_empty() {
             self.live.send_option(&id, &value, &self.tr);
             return;
@@ -407,6 +527,7 @@ impl Workbench {
             return true;
         }
         if self.assistant.chat.running()
+            || self.live.compacting
             || !self.live.connected()
             || self.live.switching
             || !self.live.targets(self.settings.current_profile())
@@ -433,6 +554,8 @@ impl Workbench {
     }
     pub(in crate::shell) fn reset_chat(&mut self, w: &mut Window, cx: &mut Cx) {
         self.live.cancel_preparation();
+        retire(std::mem::take(&mut self.assistant.chat.turn), cx);
+        self.assistant.chat.clear_retries(cx);
         self.assistant.chat.math.clear(w, cx);
         self.assistant.chat.images.retire(Some(w), cx);
         retire(std::mem::take(&mut self.assistant.chat.images.draft), cx);
@@ -453,6 +576,7 @@ impl Workbench {
         a.chat.images.retire(Some(w), cx);
         let images = std::mem::take(&mut a.chat.images.draft);
         let followups = std::mem::take(&mut a.chat.followups);
+        let retry = std::mem::take(&mut a.chat.retry);
         a.slash = None;
         a.completion = None;
         a.copied = false;
@@ -472,6 +596,7 @@ impl Workbench {
                 handoff: self.live.handoff_pending,
                 images,
                 followups,
+                retry,
             };
             let evicted = self
                 .live
@@ -485,6 +610,7 @@ impl Workbench {
         a.chat.messages = settled_messages(next.messages);
         a.chat.images.draft = next.images;
         a.chat.followups = next.followups;
+        a.chat.retry = next.retry;
         a.chat.scroll = ListState::new(a.chat.messages.len(), ListAlignment::Top, px(90.));
         a.chat.scroll.set_follow_mode(FollowMode::Tail);
         a.trace_open = next.trace_open;
@@ -521,7 +647,9 @@ impl Workbench {
     }
 
     fn change_transport(&mut self, profile: Option<HarnessProfile>, w: &mut Window, cx: &mut Cx) {
-        self.finish_turn(Some(self.t(K::Stopped)), w, cx);
+        self.finish_turn(Some(self.t(K::Stopped)), false, w, cx);
+        self.interrupt_compaction();
+        self.assistant.chat.clear_retries(cx);
         self.park_followups(w, cx);
         self.assistant.chat.math.cancel_pending();
         self.assistant.slash = None;
@@ -549,7 +677,27 @@ impl Workbench {
             ..Default::default()
         };
     }
+    pub(in crate::shell) fn can_reconnect_chat(&self) -> bool {
+        self.assistant.origin.is_some()
+            && self.session.project.is_some()
+            && !self.session.loading
+            && self.session.closing.is_none()
+            && self.settings.current_profile().is_some()
+            && !self.live.connecting
+            && !self.live.connected()
+    }
+
+    pub(in crate::shell) fn reconnect_chat(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.can_reconnect_chat() {
+            self.sync_chat_transport(true, w, cx);
+        }
+    }
+
     pub(in crate::shell) fn sync_chat(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.sync_chat_transport(false, w, cx);
+    }
+
+    fn sync_chat_transport(&mut self, reconnect: bool, w: &mut Window, cx: &mut Cx) {
         if self.assistant.origin.is_none() || self.session.project.is_none() {
             return;
         }
@@ -570,13 +718,13 @@ impl Workbench {
                 self.live.profile.is_some() && !self.live.connecting && !self.live.connected();
         }
         let retry = self.assistant.open && std::mem::take(&mut self.live.retry_on_open);
-        if retry {
+        if retry || reconnect {
             self.live.error = None;
         }
-        let start = self.assistant.open
+        let start = (reconnect || self.assistant.open)
             && !self.live.connected()
             && !self.live.connecting
-            && self.send_unavailable().is_none();
+            && (reconnect || self.send_unavailable().is_none());
         let pending = if start {
             self.settings
                 .current_profile()
@@ -602,15 +750,22 @@ impl Workbench {
         work(
             w,
             cx,
-            move || HarnessRegistry::with_builtins().open_session(&profile, root),
-            move |s, result, w, cx| {
+            move || {
+                let scope = session_scope(&root, &profile);
+                let port = HarnessRegistry::with_builtins().open_session(&profile, root);
+                (port, scope)
+            },
+            move |s, (result, scope), w, cx| {
                 if s.live.epoch != epoch {
                     return;
                 }
                 let before = s.assistant_signal();
                 let settings_before = s.live.settings_state();
                 match result {
-                    Ok(port) => s.attach_transport(port, w, cx),
+                    Ok(port) => {
+                        s.arm_chat_resume(scope);
+                        s.attach_transport(port, w, cx);
+                    }
                     Err(e) => s.consume(Ev::Disconnected(Some(e)), w, cx),
                 }
                 s.notify_chat_change(before, cx);
@@ -684,23 +839,35 @@ impl Workbench {
                 capabilities,
             } => {
                 self.live.followup_reload = None;
+                self.live.retry_notice = None;
+                self.live.peer_failure = None;
+                let resuming = self.live.resuming.take().is_some();
+                let previous = self.live.last_session.take();
+                let bootstrap = previous.is_some();
                 let key = self
                     .live
                     .profile
                     .as_ref()
                     .map(|profile| SessionKey::new(profile, &session_id));
                 if self.live.switching
+                    && !resuming
                     && self.live.snapshot.id != session_id
                     && let Some(key) = key.as_ref()
                 {
-                    self.finish_turn(Some(self.t(K::Stopped)), w, cx);
+                    self.finish_turn(Some(self.t(K::Stopped)), false, w, cx);
                     self.switch_draft(key, w, cx);
-                } else if !self.live.snapshot.id.is_empty() && self.live.snapshot.id != session_id {
-                    self.finish_turn(Some(self.t(K::Stopped)), w, cx);
+                } else if !resuming
+                    && !bootstrap
+                    && !self.live.snapshot.id.is_empty()
+                    && self.live.snapshot.id != session_id
+                {
+                    self.finish_turn(Some(self.t(K::Stopped)), false, w, cx);
                     self.park_followups(w, cx);
+                    self.assistant.chat.clear_retries(cx);
                     self.live.handoff_pending = !self.assistant.chat.messages.is_empty();
                 }
                 if !self.live.switching
+                    && !bootstrap
                     && let Some(key) = key.as_ref()
                     && let Some(parked) = self.live.parked.0.get_mut(key)
                     && (!parked.followups.is_empty() || !parked.images.is_empty())
@@ -723,11 +890,34 @@ impl Workbench {
                 self.assistant.slash = None;
                 self.assistant.chat.math.cancel_pending();
                 self.assistant.chat.images.cancel_pending(cx);
+                if let Some(session_id) = previous.filter(|id| *id != self.live.snapshot.id) {
+                    if self.live.snapshot.caps.supports_resume_session
+                        && self.live.send(
+                            Cmd::ResumeSession {
+                                session_id: session_id.clone(),
+                            },
+                            &self.tr,
+                        )
+                    {
+                        self.live.resuming = Some(session_id);
+                        self.live.switching = true;
+                        return;
+                    }
+                    self.fresh_chat_after_resume_failure();
+                }
+                self.remember_chat_session(cx);
             }
             Ev::Disconnected(reason) => {
                 self.live.followup_reload = None;
                 self.rescan_chat_files(w, cx);
-                self.finish_turn(Some(self.t(K::Stopped)), w, cx);
+                let peer_failure = self.live.peer_failure.take();
+                let keep_failed = peer_failure.is_some();
+                let message = peer_failure
+                    .or_else(|| reason.map(|error| ai_text::error(&self.tr, error).into_owned()))
+                    .or_else(|| self.live.error.clone())
+                    .unwrap_or_else(|| self.t(K::Disconnected));
+                self.finish_turn(Some(message.clone()), keep_failed, w, cx);
+                self.interrupt_compaction();
                 self.live.epoch += 1;
                 self.live.generation += 1;
                 self.live.port = None;
@@ -735,19 +925,29 @@ impl Workbench {
                 self.assistant.chat.images.cancel_pending(cx);
                 self.live.connecting = false;
                 self.live.switching = false;
+                self.live.last_session = None;
                 self.live.deferred_options.clear();
-                self.live.error = Some(reason.map_or_else(
-                    || self.t(K::Disconnected),
-                    |error| ai_text::error(&self.tr, error).into_owned(),
-                ));
+                self.live.error = Some(message);
                 self.live.history_open = false;
                 self.live.snapshot = Snapshot {
-                    id: std::mem::take(&mut self.live.snapshot.id),
+                    id: self
+                        .live
+                        .resuming
+                        .take()
+                        .unwrap_or_else(|| std::mem::take(&mut self.live.snapshot.id)),
+                    title: self.live.snapshot.title.take(),
                     ..Default::default()
                 };
                 self.assistant.slash = None;
             }
             Ev::CommandError { option_id, message } => {
+                if option_id.is_none() {
+                    if self.live.compacting && self.live.compaction_row.is_none() {
+                        self.interrupt_compaction();
+                        self.flush_deferred_options();
+                    }
+                    self.live.retry_notice = None;
+                }
                 if let Some(id) = option_id {
                     self.live.snapshot.pending.remove(&id);
                     if !self.live.deferred_options.is_empty() {
@@ -758,13 +958,37 @@ impl Workbench {
                         }
                     }
                 }
-                self.live.error = Some(ai_text::error(&self.tr, message).into_owned());
+                self.live.error = Some(
+                    self.live
+                        .peer_failure
+                        .take()
+                        .unwrap_or_else(|| ai_text::error(&self.tr, message).into_owned()),
+                );
             }
             Ev::SessionSwitchFailed(message) => {
                 self.live.switching = false;
-                self.live.error = Some(ai_text::error(&self.tr, message).into_owned());
+                if self.live.resuming.take().is_some() {
+                    self.fresh_chat_after_resume_failure();
+                    self.remember_chat_session(cx);
+                    let options = std::mem::take(&mut self.live.snapshot.options);
+                    self.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+                } else {
+                    self.live.error = Some(
+                        self.live
+                            .peer_failure
+                            .take()
+                            .unwrap_or_else(|| ai_text::error(&self.tr, message).into_owned()),
+                    );
+                }
             }
             Ev::InterruptRejected(error) => {
+                let detail = self.live.peer_failure.take();
+                if std::mem::take(&mut self.live.compaction_cancelling) {
+                    self.live.error = Some(
+                        detail.unwrap_or_else(|| ai_text::error(&self.tr, error).into_owned()),
+                    );
+                    return;
+                }
                 let chat = &mut self.assistant.chat;
                 if chat.cancelling()
                     && self.live.preparing.is_none()
@@ -772,18 +996,71 @@ impl Workbench {
                 {
                     chat.turn = Turn::Streaming(flight);
                     chat.sync_request_inputs(cx);
-                    self.live.error = Some(ai_text::error(&self.tr, error).into_owned());
+                    self.live.error = Some(
+                        detail.unwrap_or_else(|| ai_text::error(&self.tr, error).into_owned()),
+                    );
                 }
             }
             Ev::Error(e) => {
                 self.live.followup_reload = None;
+                let compacting = self.live.compacting;
                 if self.assistant.chat.running() {
                     self.rescan_chat_files(w, cx);
                 }
                 self.live.snapshot.pending.clear();
-                let message = ai_text::error(&self.tr, e).into_owned();
-                self.live.error = Some(message.clone());
-                self.finish_turn(Some(message), w, cx);
+                let peer_failure = self.live.peer_failure.take();
+                let keep_failed = peer_failure.is_some()
+                    || self.assistant.chat.streaming() && e != AiError::TurnStartFailed;
+                let message =
+                    peer_failure.unwrap_or_else(|| ai_text::error(&self.tr, e).into_owned());
+                self.finish_turn(Some(message.clone()), keep_failed, w, cx);
+                self.interrupt_compaction();
+                if compacting {
+                    self.flush_deferred_options();
+                }
+                self.live.error = Some(message);
+            }
+            Ev::ConfigOptionsUpdated(options) if self.live.resuming.is_some() => {
+                self.live.snapshot.options = options;
+            }
+            Ev::CommandsUpdated(commands) if self.live.resuming.is_some() => {
+                self.live.snapshot.commands = Some(commands);
+            }
+            Ev::TitleUpdated(title)
+                if self.live.connected()
+                    && (!self.live.switching || self.live.resuming.is_some()) =>
+            {
+                let title = title.trim();
+                self.live.snapshot.title = (!title.is_empty()).then(|| title.to_owned());
+            }
+            Ev::PeerStatus {
+                detail,
+                rate_limited,
+                will_retry,
+            } => {
+                let detail = (!detail.is_empty()).then_some(detail);
+                if will_retry && !self.live.switching {
+                    let label = self.t(if rate_limited {
+                        K::AiRateLimited
+                    } else {
+                        K::AiRetrying
+                    });
+                    self.live.retry_notice = Some(
+                        detail.map_or_else(|| label.clone(), |detail| format!("{label} {detail}")),
+                    );
+                } else if !will_retry {
+                    self.live.retry_notice = None;
+                    self.live.peer_failure =
+                        if rate_limited {
+                            let label = self.t(K::AiRateLimited);
+                            Some(detail.map_or_else(
+                                || label.clone(),
+                                |detail| format!("{label} {detail}"),
+                            ))
+                        } else {
+                            detail
+                        };
+                }
             }
             _ if self.live.switching => {}
             Ev::HistoryLoaded(turns) => {
@@ -792,7 +1069,9 @@ impl Workbench {
                 // Rejected image recovery still refers to its local transcript row.
                 if chat.running()
                     || (replacing && chat.images.loading())
-                    || chat.messages.iter().any(|m| m.unaccepted)
+                    || self.live.compacting
+                    || chat.messages.iter().any(|m| m.unaccepted || m.retry_plain)
+                    || !chat.retry.is_empty()
                     || chat
                         .messages
                         .iter()
@@ -892,6 +1171,16 @@ impl Workbench {
             Ev::UsageUpdated(usage) => self.live.snapshot.usage = Some(usage),
             Ev::SessionsListed(history) => self.live.snapshot.history = Some(history),
             Ev::TurnStarted { turn_id } => {
+                if self.live.compacting {
+                    self.standalone_compaction(
+                        Ev::Compaction {
+                            in_progress: true,
+                            summary: None,
+                        },
+                        cx,
+                    );
+                    return;
+                }
                 let turn = &mut self.assistant.chat.turn;
                 if self.live.preparing.is_none()
                     && matches!(turn, Turn::Awaiting(_) | Turn::Cancelling(_))
@@ -902,6 +1191,12 @@ impl Workbench {
                 }
             }
             Ev::TurnCancelled => {
+                if self.live.compacting {
+                    self.interrupt_compaction();
+                    self.flush_deferred_options();
+                }
+                self.live.retry_notice = None;
+                self.live.peer_failure = None;
                 if !self.live.connected()
                     || !self.assistant.chat.running()
                     || self.live.preparing.as_ref().is_some_and(|p| !p.steer)
@@ -910,10 +1205,23 @@ impl Workbench {
                 }
                 self.live.followup_reload = None;
                 self.rescan_chat_files(w, cx);
-                self.finish_turn(Some(self.t(K::Stopped)), w, cx);
+                self.finish_turn(Some(self.t(K::Stopped)), false, w, cx);
                 self.flush_deferred_options();
             }
             Ev::TurnCompleted { session_id } => {
+                if session_id.as_ref().is_some_and(|id| {
+                    !self.live.snapshot.id.is_empty() && *id != self.live.snapshot.id
+                }) {
+                    return;
+                }
+                if !self.assistant.chat.running() {
+                    if self.live.compacting {
+                        self.interrupt_compaction();
+                        self.flush_deferred_options();
+                    }
+                    self.live.retry_notice = None;
+                    self.live.peer_failure = None;
+                }
                 let chat = &self.assistant.chat;
                 if !self.live.connected()
                     || (!chat.streaming() && !chat.cancelling())
@@ -922,19 +1230,20 @@ impl Workbench {
                         .preparing
                         .as_ref()
                         .is_some_and(|pending| !pending.steer)
-                    || session_id.as_ref().is_some_and(|id| {
-                        !self.live.snapshot.id.is_empty() && *id != self.live.snapshot.id
-                    })
                 {
                     return;
                 }
-                if let Some(id) = session_id {
+                if let Some(id) = session_id
+                    && self.live.snapshot.id != id
+                {
                     self.live.snapshot.id = id;
+                    self.remember_chat_session(cx);
                 }
-                let drain = !chat.cancelling();
-                let error = chat.cancelling().then(|| self.t(K::Stopped));
+                let drain = !self.assistant.chat.cancelling();
+                let error = (!drain).then(|| self.t(K::Stopped));
                 self.rescan_chat_files(w, cx);
-                self.finish_turn(error, w, cx);
+                self.finish_turn(error, false, w, cx);
+                self.live.peer_failure = None;
                 self.flush_deferred_options();
                 if drain && self.assistant.chat.followups.next_sendable().is_some() {
                     if let Some(project) = &self.session.project {
@@ -953,6 +1262,7 @@ impl Workbench {
                 {
                     match &mut chat.turn {
                         Turn::Streaming(flight) | Turn::Cancelling(flight) => {
+                            flight.accepted = true;
                             if let Some(backup) = flight.pending_submission.take() {
                                 retire(backup, cx);
                             }
@@ -983,15 +1293,26 @@ impl Workbench {
                 }
             }
             Ev::SteerRejected(error) => {
+                let detail = self.live.peer_failure.take();
                 let queue = &mut self.assistant.chat.followups;
                 if self.live.preparing.is_none()
                     && let Some(entry) = queue.steering.take()
                 {
                     queue.retry(entry);
-                    self.live.error = Some(ai_text::error(&self.tr, error).into_owned());
+                    self.live.error = Some(
+                        detail.unwrap_or_else(|| ai_text::error(&self.tr, error).into_owned()),
+                    );
                 }
             }
+            event @ (Ev::Compaction { .. } | Ev::CompactionInterrupted)
+                if self.live.compacting && !self.assistant.chat.running() =>
+            {
+                self.standalone_compaction(event, cx);
+            }
             event => {
+                if matches!(&event, Ev::TextDelta(s) | Ev::ThinkingDelta(s) if !s.is_empty()) {
+                    self.live.retry_notice = None;
+                }
                 if let Ev::ToolActivity {
                     kind,
                     done,
@@ -1141,6 +1462,7 @@ impl Workbench {
                 Ev::ToolActivity { .. } | Ev::PlanUpdated(_) | Ev::Compaction { .. }
             )
         {
+            f.accepted = true;
             if let Some(backup) = f.pending_submission.take() {
                 retire(backup, cx);
             }
@@ -1181,8 +1503,16 @@ impl Workbench {
                 .insert((turn, prior_cards), motion::Track::collapsed());
         }
     }
-    fn finish_turn(&mut self, error: Option<String>, w: &mut Window, cx: &mut Cx) {
+    fn finish_turn(
+        &mut self,
+        error: Option<String>,
+        peer_failed: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        self.live.retry_notice = None;
         let chat = &mut self.assistant.chat;
+        let cancelled = chat.cancelling();
         let unsent = self.live.preparing.as_ref().is_some_and(|p| !p.steer);
         let discard = error.is_some()
             && (unsent || matches!(chat.turn, Turn::Awaiting(_)))
@@ -1206,43 +1536,69 @@ impl Workbench {
             chat.followups.retry(entry);
         }
         let queued = chat.followups.dispatching.take();
-        // A queued submission is not acceptance. Leave the handoff armed
-        // across rejection, cancellation or disconnect until the first
-        // real response (above) or successful completion.
-        if error.is_none() {
-            self.live.handoff_pending = false;
-            if let Some(backup) = f.pending_submission {
-                retire(backup, cx);
+        let preserve_failure = error.is_some()
+            && (f.retrying
+                || !cancelled
+                    && (peer_failed || f.pending_submission.is_none() && queued.is_none()));
+        if preserve_failure {
+            // Keep recent failed submissions without retaining full image payloads
+            // for every historical row.
+            const RETAINED_FAILURES: usize = 4;
+            let m = &mut chat.messages[turn];
+            m.unaccepted = !f.accepted;
+            if f.retry.submission.contexts.is_empty()
+                && f.retry.submission.quotes.is_empty()
+                && f.retry.photos.is_empty()
+            {
+                m.retry_plain = true;
+                retire(f.retry, cx);
+            } else {
+                if chat.retry.len() >= RETAINED_FAILURES {
+                    retire(chat.retry.pop_front(), cx);
+                }
+                chat.retry.push_back((turn, f.retry));
             }
-            if let Some(entry) = queued {
-                retire(entry, cx);
-            }
-        } else if let Some(entry) = queued {
-            chat.followups.retry(entry);
-            chat.pop_unaccepted();
-            self.sync_chat_images(w, cx);
-            return;
-        } else if let Some(mut backup) = f.pending_submission {
-            let restored = backup.restore(&mut self.assistant, w, cx);
-            let chat = &mut self.assistant.chat;
-            if restored {
+            retire((f.pending_submission, queued), cx);
+        } else {
+            retire(f.retry, cx);
+            // A queued submission is not acceptance. Leave the handoff armed
+            // across rejection, cancellation or disconnect until the first
+            // real response (above) or successful completion.
+            if error.is_none() {
+                self.live.handoff_pending = false;
+                if let Some(backup) = f.pending_submission {
+                    retire(backup, cx);
+                }
+                if let Some(entry) = queued {
+                    retire(entry, cx);
+                }
+            } else if let Some(entry) = queued {
+                chat.followups.retry(entry);
                 chat.pop_unaccepted();
                 self.sync_chat_images(w, cx);
                 return;
-            }
-            let turn = chat.messages.len().saturating_sub(1);
-            if let Some(m) = chat.messages.last_mut() {
-                m.unaccepted = true;
-                if unsent || !backup.images.is_empty() {
-                    m.images = backup.images.clone();
-                    let submission = Submission {
-                        prompt: m.prompt.clone(),
-                        contexts: Vec::new(),
-                        quotes: Vec::new(),
-                    };
-                    let mut recovery = chat.followups.capture(submission, backup);
-                    recovery.state = FollowUpState::RejectedImage(turn);
-                    chat.followups.waiting.push_back(recovery);
+            } else if let Some(mut backup) = f.pending_submission {
+                let restored = backup.restore(&mut self.assistant, w, cx);
+                let chat = &mut self.assistant.chat;
+                if restored {
+                    chat.pop_unaccepted();
+                    self.sync_chat_images(w, cx);
+                    return;
+                }
+                let turn = chat.messages.len().saturating_sub(1);
+                if let Some(m) = chat.messages.last_mut() {
+                    m.unaccepted = true;
+                    if unsent || !backup.images.is_empty() {
+                        m.images = backup.images.clone();
+                        let submission = Submission {
+                            prompt: m.prompt.clone(),
+                            contexts: Vec::new(),
+                            quotes: Vec::new(),
+                        };
+                        let mut recovery = chat.followups.capture(submission, backup);
+                        recovery.state = FollowUpState::RejectedImage(turn);
+                        chat.followups.waiting.push_back(recovery);
+                    }
                 }
             }
         }
@@ -1277,11 +1633,13 @@ impl Workbench {
         }
     }
     pub(in crate::shell) fn switch_session(&mut self, cmd: Cmd, cx: &mut Cx) {
-        if self.assistant.chat.running() {
+        if self.assistant.chat.running() || self.live.compacting {
             self.live.error = Some(ai_text::error(&self.tr, AiError::SwitchBusy).into_owned());
         } else if !self.live.switching && self.live.connected() && self.live.send(cmd, &self.tr) {
             self.live.followup_reload = None;
             self.live.switching = true;
+            self.live.retry_notice = None;
+            self.live.peer_failure = None;
             self.live.deferred_options.clear();
             self.live.history_open = false;
             self.assistant.slash = None;
@@ -1290,6 +1648,13 @@ impl Workbench {
     }
     pub(in crate::shell) fn stop_turn(&mut self, cx: &mut Cx) {
         let before = self.assistant_signal();
+        if self.live.compacting {
+            if self.can_stop() {
+                self.live.compaction_cancelling = self.live.send(Cmd::CancelTurn, &self.tr);
+                self.notify_chat_change(before, cx);
+            }
+            return;
+        }
         if self.live.followup_reload.take().is_some() {
             self.notify_chat_change(before, cx);
             return;
@@ -1336,6 +1701,12 @@ impl Workbench {
         if self.assistant.origin.is_none() {
             return;
         }
+        if !comments_only && self.handle_local_slash(w, cx) {
+            return;
+        }
+        if self.live.compacting {
+            return;
+        }
         let before = self.assistant_signal();
         if self.assistant.chat.followups.blocked
             && (self.assistant.chat.running() || self.drain_followup(w, cx))
@@ -1380,16 +1751,91 @@ impl Workbench {
                 self.live.error = None;
             }
         } else {
-            let images = backup
-                .images
-                .iter()
-                .map(images::Photo::for_history)
-                .collect();
-            self.begin_prompt(send.prompt, send.quotes, images, Some(backup));
+            let retry = RetryPrompt {
+                submission: send,
+                photos: backup.images.clone(),
+            };
+            self.begin_prompt(retry, Some(backup), false);
         }
         if let Some((submission, photos)) = preparation {
             self.prepare_prompt(submission, photos, steer, prior_context, w, cx);
         }
+        self.sync_chat_images(w, cx);
+        self.notify_chat_change(before, cx);
+    }
+
+    pub(super) fn can_retry_prompt(&self) -> bool {
+        self.live.connected()
+            && self.live.targets(self.settings.current_profile())
+            && !self.assistant.chat.running()
+            && !self.live.switching
+            && !self.live.compacting
+            && self.live.followup_reload.is_none()
+            && self.assistant.origin.is_some()
+            && !self.session.loading
+            && self.session.closing.is_none()
+    }
+
+    pub(super) fn retry_prompt(
+        &mut self,
+        row: usize,
+        generation: u64,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.live.generation != generation || !self.can_retry_prompt() {
+            return;
+        }
+        let chat = &self.assistant.chat;
+        let Some(message) = chat.messages.get(row) else {
+            return;
+        };
+        let index = chat.retry.iter().position(|(i, _)| *i == row);
+        if index.is_none() && !message.retry_plain {
+            return;
+        }
+        if index.is_some_and(|index| !chat.retry[index].1.photos.is_empty())
+            && !self.live.snapshot.caps.supports_images
+        {
+            self.live.error = Some(self.t(K::ChatImagesUnsupported));
+            self.notify_assistant(cx);
+            return;
+        }
+        let before = self.assistant_signal();
+        if !self.flush_deferred_options() {
+            self.notify_chat_change(before, cx);
+            return;
+        }
+        let chat = &mut self.assistant.chat;
+        let retry = match index {
+            Some(index) => {
+                let Some((_, retry)) = chat.retry.remove(index) else {
+                    return;
+                };
+                retry
+            }
+            None => {
+                let message = &mut chat.messages[row];
+                message.retry_plain = false;
+                RetryPrompt {
+                    submission: Submission {
+                        prompt: message.prompt.clone(),
+                        contexts: Vec::new(),
+                        quotes: Vec::new(),
+                    },
+                    photos: Vec::new(),
+                }
+            }
+        };
+        let prior_context = self
+            .live
+            .handoff_pending
+            .then(|| handoff::prior_context(&chat.messages))
+            .flatten();
+        let submission = retry.submission.clone();
+        let photos = retry.photos.clone();
+        self.begin_prompt(retry, None, true);
+        self.prepare_prompt(submission, photos, false, prior_context, w, cx);
         self.sync_chat_images(w, cx);
         self.notify_chat_change(before, cx);
     }
@@ -1538,7 +1984,7 @@ impl Workbench {
                 .error
                 .clone()
                 .unwrap_or_else(|| self.t(K::Stopped));
-            self.finish_turn(Some(error), w, cx);
+            self.finish_turn(Some(error), false, w, cx);
             self.assistant.chat.followups.blocked = blocked;
             if ready {
                 self.flush_deferred_options();
@@ -1550,6 +1996,7 @@ impl Workbench {
     pub(super) fn drain_followup(&mut self, w: &mut Window, cx: &mut Cx) -> bool {
         if !self.live.connected()
             || self.live.switching
+            || self.live.compacting
             || self.live.followup_reload.is_some()
             || self.assistant.chat.running()
             || !self.live.targets(self.settings.current_profile())
@@ -1581,43 +2028,43 @@ impl Workbench {
         let Some(entry) = chat.followups.waiting.remove(index) else {
             return false;
         };
-        let prompt = entry.submission.prompt.clone();
-        let quotes = entry.submission.quotes.clone();
-        let images = entry
-            .backup
-            .images
-            .iter()
-            .map(images::Photo::for_history)
-            .collect();
         let submission = entry.submission.clone();
         let photos = entry.backup.images.clone();
         chat.followups.dispatching = Some(entry);
-        self.begin_prompt(prompt, quotes, images, None);
+        self.begin_prompt(
+            RetryPrompt {
+                submission: submission.clone(),
+                photos: photos.clone(),
+            },
+            None,
+            false,
+        );
         self.prepare_prompt(submission, photos, false, prior_context, w, cx);
         self.sync_chat_images(w, cx);
         true
     }
 
-    fn begin_prompt(
-        &mut self,
-        prompt: Prompt,
-        quotes: Vec<QuoteAnchor>,
-        images: Vec<images::Photo>,
-        backup: Option<Backup>,
-    ) {
+    fn begin_prompt(&mut self, retry: RetryPrompt, backup: Option<Backup>, retrying: bool) {
         let reserve_recovery =
-            backup.is_some() && (!images.is_empty() || self.session.project.is_some());
+            backup.is_some() && (!retry.photos.is_empty() || self.session.project.is_some());
         let chat = &mut self.assistant.chat;
         chat.followups.reserved_image = reserve_recovery;
         chat.messages.push(Message {
-            prompt,
-            quotes,
-            images,
+            prompt: retry.submission.prompt.clone(),
+            quotes: retry.submission.quotes.clone(),
+            images: retry
+                .photos
+                .iter()
+                .map(images::Photo::for_history)
+                .collect(),
             started: Some(Instant::now()),
             ..Default::default()
         });
         chat.turn = Turn::Awaiting(Flight {
             pending_submission: backup,
+            retry,
+            retrying,
+            accepted: false,
         });
         let n = chat.messages.len();
         let prev = chat.scroll.item_count();
@@ -1628,15 +2075,19 @@ impl Workbench {
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 impl Workbench {
-    pub(in crate::shell) fn test_live(&mut self, w: &mut Window, cx: &mut Cx) {
-        use typeditor_ai::{ChoiceLabel, ConfigCategory, ConfigChoice, ConfigName};
-        self.live.profile = self.settings.current_profile().cloned();
+    fn test_open_chat_port(&mut self) {
         let (tx, rx) = crossbeam_channel::bounded(32);
         let (_events, event_rx) = crossbeam_channel::bounded(1);
         let (cancel, cancel_rx) = crossbeam_channel::bounded(1);
         self.live.port = Some(LiveSession::new(tx, event_rx, cancel));
         self.live.test_commands = Some(rx);
         self.live.test_cancel = Some(cancel_rx);
+    }
+
+    pub(in crate::shell) fn test_live(&mut self, w: &mut Window, cx: &mut Cx) {
+        use typeditor_ai::{ChoiceLabel, ConfigCategory, ConfigChoice, ConfigName};
+        self.live.profile = self.settings.current_profile().cloned();
+        self.test_open_chat_port();
         self.consume(
             Ev::Connected {
                 session_id: "session".into(),
@@ -1681,6 +2132,308 @@ impl Workbench {
             cx,
         );
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn manual_compaction_stop_recovers_from_rejection_and_keeps_the_draft() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    let rx = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            s.assistant.open = true;
+            assert!(s.live.send(Cmd::CompactSession, &s.tr));
+            let rx = s.live.test_commands.as_ref().expect("test port").clone();
+            assert_eq!(rx.try_recv(), Ok(Cmd::CompactSession));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            submit_test_prompt(s, "Keep editing", w, cx);
+            assert!(rx.is_empty());
+            assert!(!s.assistant.chat.running());
+            s.live.snapshot.caps.supports_cancel = false;
+            assert!(!s.can_stop());
+            s.live.snapshot.caps.supports_cancel = true;
+            for _ in 0..rx.capacity().expect("bounded test port") {
+                assert!(s.live.send(Cmd::ListSessions, &s.tr));
+            }
+            s.stop_turn(cx);
+            let queue_full = ai_text::error(&s.tr, AiError::QueueFull);
+            assert_eq!(s.live.error.as_deref(), Some(queue_full.as_ref()));
+            assert!(s.live.compacting);
+            assert!(s.can_stop());
+            assert!(rx.try_iter().all(|cmd| cmd == Cmd::ListSessions));
+            s.notify_assistant(cx);
+            cx.notify();
+            rx
+        })
+    });
+    v.run_until_parked();
+    let stop = v.debug_bounds("send-chat").expect("primary stop").center();
+    v.simulate_click(stop, Default::default());
+    v.run_until_parked();
+    v.simulate_click(stop, Default::default());
+    v.run_until_parked();
+    assert_eq!(rx.try_recv(), Ok(Cmd::CancelTurn));
+    assert!(rx.is_empty());
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.live.compacting);
+            assert!(s.live.compaction_cancelling);
+            assert!(!s.can_stop());
+            s.consume(Ev::InterruptRejected(AiError::RequestFailed), w, cx);
+            assert!(s.can_stop());
+            s.stop_turn(cx);
+            assert_eq!(rx.try_recv(), Ok(Cmd::CancelTurn));
+            s.consume(Ev::CompactionInterrupted, w, cx);
+            assert!(s.live.compacting);
+            assert!(!s.can_stop());
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(!s.live.compacting);
+            assert!(!s.live.compaction_cancelling);
+
+            assert!(s.live.send(Cmd::CompactSession, &s.tr));
+            assert_eq!(rx.try_recv(), Ok(Cmd::CompactSession));
+            s.choose_live(s.live.generation, "effort".into(), "on".into());
+            assert_eq!(s.live.deferred_value("effort"), Some("on"));
+            assert!(rx.is_empty());
+            s.consume(Ev::Error(AiError::TurnFailed), w, cx);
+            assert_eq!(
+                rx.try_recv(),
+                Ok(Cmd::SetConfigOption {
+                    option_id: "effort".into(),
+                    value: "on".into(),
+                })
+            );
+            assert!(!s.live.compacting);
+            assert_eq!(s.live.deferred_value("effort"), None);
+            assert_eq!(s.assistant.draft.read(cx).value(), "Keep editing");
+        })
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn persisted_session_resume_attempts_once_and_keeps_a_fresh_fallback() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Hello");
+    let path = dir.0.join(".cache/test-config/settings.json");
+    let connected = |id: &str| Ev::Connected {
+        session_id: id.into(),
+        agent_name: "Test peer".into(),
+        capabilities: SessionCapabilities {
+            supports_resume_session: true,
+            ..Default::default()
+        },
+    };
+    let scope = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let root = s.assistant.origin.as_deref().expect("project root");
+            let profile = s.settings.current_profile().expect("selected profile");
+            let scope = session_scope(root, profile);
+            let mut another = profile.clone();
+            another.extra_args.push("--other-transport".to_owned());
+            assert_ne!(scope, session_scope(root, &another));
+            assert_ne!(scope, session_scope(&root.join("other-workspace"), profile));
+            s.arm_chat_resume(scope.clone());
+            s.consume(connected("session"), w, cx);
+            scope
+        })
+    });
+    v.run_until_parked();
+    let restored = Settings::load_from(path.clone());
+    assert_eq!(restored.last_ai_session(&scope), Some("session"));
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings = restored;
+            s.live.snapshot = Snapshot::default();
+            s.test_open_chat_port();
+            s.arm_chat_resume(scope.clone());
+            s.consume(connected("bootstrap"), w, cx);
+            assert!(s.live.switching);
+            assert_eq!(
+                s.live.test_commands.as_ref().expect("test port").try_recv(),
+                Ok(Cmd::ResumeSession {
+                    session_id: "session".into()
+                })
+            );
+            s.consume(
+                Ev::PeerStatus {
+                    detail: "Old session missing".into(),
+                    rate_limited: false,
+                    will_retry: false,
+                },
+                w,
+                cx,
+            );
+            s.consume(Ev::SessionSwitchFailed(AiError::SwitchFailed), w, cx);
+            assert!(s.live.connected());
+            assert!(!s.live.switching);
+            assert_eq!(s.live.snapshot.id, "bootstrap");
+            assert!(s.live.error.is_none());
+            assert!(s.live.peer_failure.is_none());
+            assert!(
+                s.live
+                    .test_commands
+                    .as_ref()
+                    .expect("test port")
+                    .try_recv()
+                    .is_err()
+            );
+            s.consume(
+                Ev::PeerStatus {
+                    detail: String::new(),
+                    rate_limited: true,
+                    will_retry: false,
+                },
+                w,
+                cx,
+            );
+            s.consume(
+                Ev::CommandError {
+                    option_id: None,
+                    message: AiError::PeerError,
+                },
+                w,
+                cx,
+            );
+            let rate_limit = s.t(K::AiRateLimited);
+            assert_eq!(s.live.error.as_deref(), Some(rate_limit.as_str()));
+            s.consume(Ev::Disconnected(None), w, cx);
+            assert!(s.can_reconnect_chat());
+            assert_eq!(s.live.error.as_deref(), Some(rate_limit.as_str()));
+            s.test_open_chat_port();
+            s.arm_chat_resume(scope.clone());
+            s.consume(connected("second-bootstrap"), w, cx);
+            assert_eq!(
+                s.live.test_commands.as_ref().expect("test port").try_recv(),
+                Ok(Cmd::ResumeSession {
+                    session_id: "bootstrap".into()
+                })
+            );
+            s.consume(connected("bootstrap"), w, cx);
+            assert!(!s.live.switching);
+            assert_eq!(s.live.snapshot.id, "bootstrap");
+            assert!(
+                s.live
+                    .test_commands
+                    .as_ref()
+                    .expect("test port")
+                    .try_recv()
+                    .is_err()
+            );
+        })
+    });
+    v.run_until_parked();
+    assert_eq!(
+        Settings::load_from(path.clone()).last_ai_session(&scope),
+        Some("bootstrap")
+    );
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            for n in 0..65 {
+                s.settings
+                    .remember_ai_session(format!("{n:064x}"), "valid-session", cx);
+            }
+            let bad_scope = format!("{:064x}", 65);
+            for id in ["", "bad\nid", "token=fake-secret", &"x".repeat(513)] {
+                s.settings.remember_ai_session(bad_scope.clone(), id, cx);
+                assert!(s.settings.last_ai_session(&bad_scope).is_none());
+            }
+        })
+    });
+    v.run_until_parked();
+    let stored = std::fs::read(&path).expect("saved app settings");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&stored).expect("saved app settings JSON");
+    let ids = json["last_ai_sessions"]
+        .as_array_mut()
+        .expect("session LRU");
+    assert_eq!(ids.len(), 64);
+    assert_eq!(ids[0][0], format!("{:064x}", 64));
+    assert_eq!(ids[63][0], format!("{:064x}", 1));
+    let invalid_id_scope = format!("{:064x}", 65);
+    ids.insert(
+        0,
+        serde_json::json!([invalid_id_scope, "password=fake-secret"]),
+    );
+    ids.insert(0, serde_json::json!(["invalid-scope", "injected-session"]));
+    std::fs::write(&path, serde_json::to_vec(&json).expect("settings JSON"))
+        .expect("write fixture");
+    let normalized = Settings::load_from(path);
+    assert!(normalized.last_ai_session("invalid-scope").is_none());
+    assert!(normalized.last_ai_session(&invalid_id_scope).is_none());
+    assert_eq!(
+        normalized.last_ai_session(&format!("{:064x}", 1)),
+        Some("valid-session")
+    );
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn failed_start_retry_excludes_rejected_prompts_from_handoff_context() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| shell.update(cx, |s, cx| submit_test_prompt(s, "Earlier prompt", w, cx)));
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(matches!(
+                s.live.test_commands.as_ref().expect("test port").try_recv(),
+                Ok(Cmd::SendPrompt { .. })
+            ));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(Ev::TextDelta("Earlier answer".into()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            s.live.handoff_pending = true;
+        })
+    });
+    let expected = "<prior_conversation_context>\n[User]: Earlier prompt\n[Assistant]: Earlier answer\n</prior_conversation_context>";
+    for n in 0..5 {
+        let prompt = format!("Rejected {n}");
+        v.update(|w, cx| shell.update(cx, |s, cx| submit_test_prompt(s, &prompt, w, cx)));
+        v.run_until_parked();
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(
+                    matches!(s.live.test_commands.as_ref().expect("test port").try_recv(),
+                    Ok(Cmd::SendPrompt { prompt: sent, prior_context, .. })
+                    if sent == prompt && prior_context.as_deref() == Some(expected))
+                );
+                s.consume(
+                    Ev::PeerStatus {
+                        detail: "Rejected before response".into(),
+                        rate_limited: false,
+                        will_retry: false,
+                    },
+                    w,
+                    cx,
+                );
+                s.consume(Ev::Error(AiError::TurnStartFailed), w, cx);
+                assert!(s.assistant.chat.messages[n + 1].unaccepted);
+                assert!(s.assistant.chat.messages[n + 1].retry_plain);
+                assert!(s.assistant.draft.read(cx).value().is_empty());
+            })
+        });
+    }
+    v.update(|w, cx| shell.update(cx, |s, cx| s.retry_prompt(1, s.live.generation, w, cx)));
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let rx = s.live.test_commands.as_ref().expect("test port");
+        assert!(matches!(rx.try_recv(),
+            Ok(Cmd::SendPrompt { prompt, prior_context, .. })
+            if prompt == "Rejected 0" && prior_context.as_deref() == Some(expected)));
+        assert!(rx.try_recv().is_err());
+    });
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

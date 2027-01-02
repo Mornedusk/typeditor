@@ -263,6 +263,7 @@ pub(super) struct AppSettings {
     pub bib_tag_presets: String,
     pub recent: Vec<PathBuf>,
     pub workspace_mains: std::collections::BTreeMap<String, String>,
+    last_ai_sessions: Vec<(String, String)>,
     #[serde(skip)]
     pub(super) dialog: SettingsDialogState,
     #[serde(skip)]
@@ -336,6 +337,7 @@ impl Default for AppSettings {
             bib_tag_presets: String::new(),
             recent: vec![],
             workspace_mains: Default::default(),
+            last_ai_sessions: Vec::new(),
             dialog: SettingsDialogState::default(),
             translations: None,
         }
@@ -542,6 +544,12 @@ impl AppSettings {
         });
         self.fallback_fonts.truncate(16);
         self.recent.truncate(6);
+        self.last_ai_sessions.retain(|(scope, id)| {
+            scope.len() == blake3::OUT_LEN * 2
+                && scope.bytes().all(|b| b.is_ascii_hexdigit())
+                && typeditor_ai::valid_session_id(id)
+        });
+        self.last_ai_sessions.truncate(Self::AI_SESSION_LIMIT);
     }
     pub fn load() -> Self {
         config_path().map(Self::load_from).unwrap_or_default()
@@ -627,6 +635,29 @@ impl AppSettings {
             }
         })
         .detach()
+    }
+    const AI_SESSION_LIMIT: usize = 64;
+
+    pub(super) fn last_ai_session(&self, scope: &str) -> Option<&str> {
+        self.last_ai_sessions
+            .iter()
+            .find(|(key, _)| key == scope)
+            .map(|(_, id)| id.as_str())
+    }
+
+    pub(super) fn remember_ai_session(&mut self, scope: String, id: &str, cx: &mut Cx) {
+        if !typeditor_ai::valid_session_id(id)
+            || self
+                .last_ai_sessions
+                .first()
+                .is_some_and(|(key, old)| key == &scope && old == id)
+        {
+            return;
+        }
+        self.last_ai_sessions.retain(|(key, _)| key != &scope);
+        self.last_ai_sessions.insert(0, (scope, id.to_owned()));
+        self.last_ai_sessions.truncate(Self::AI_SESSION_LIMIT);
+        self.persist(cx);
     }
     pub fn theme(&self) -> Theme {
         Theme::new(if self.light {

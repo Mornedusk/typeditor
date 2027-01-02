@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) const LIMIT: usize = 16 * 1024;
-const REDACTED: &str = "[REDACTED]";
+pub(super) const REDACTED: &str = "[REDACTED]";
 const IMAGE_URL: &str = "data:image/";
 // Match the nesting limit used by the JSON-RPC frame parser.
 const JSON_NESTING_LIMIT: usize = 128;
@@ -21,7 +21,7 @@ pub(super) fn prefix(s: &str, limit: usize) -> &str {
 
 // Match keys, never arbitrary prose containing those keys. Suffixes cover
 // namespaced variables (FOO_TOKEN) and camelCase JSON keys (accessToken).
-fn credential_key(key: &str) -> bool {
+pub(super) fn credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     let key = lower.replace(['-', '_'], "");
     matches!(
@@ -853,7 +853,8 @@ impl ToolCalls {
     }
 }
 
-pub(super) fn valid_id(id: &str) -> bool {
+/// Whether an opaque peer identifier is safe to retain in session state.
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && !id.contains(char::is_control) && !sensitive(id)
 }
 

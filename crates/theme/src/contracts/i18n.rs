@@ -901,6 +901,17 @@ catalog! {
     AiCompactionRunning => ("正在压缩上下文…", "Compacting context…"),
     AiCompactionCompleted => ("上下文已压缩", "Context compacted"),
     AiThought => ("已思考", "Thought"),
+
+    // AI protocol closure
+    AiRetry => ("重试", "Retry"),
+    AiRetrying => ("正在重试…", "Retrying…"),
+    AiRateLimited => ("请求过于频繁", "Rate limited"),
+    AiReconnect => ("重新连接", "Reconnect"),
+    AiJumpToLatest => ("跳转到最新消息", "Jump to latest message"),
+    AiCompactContext => ("压缩当前会话的上下文", "Compact the current conversation context"),
+    AiStartFresh => ("开始新会话", "Start a new conversation"),
+    AiSlashHasAttachments => ("请先移除附件和待发送的评论", "Remove attachments and pending comments before running this command"),
+    AiDropInvalidFile => ("只能引用项目内不超过 16 MiB 的文件", "Only workspace files up to 16 MiB can be referenced"),
 }
 
 pub trait Translator: Send + Sync {

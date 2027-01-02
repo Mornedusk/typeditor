@@ -102,6 +102,13 @@ fn is_terminal(method: &str, params: &Value) -> bool {
     }
 }
 
+fn terminal_turn(turn: &Value) -> bool {
+    matches!(
+        turn["status"].as_str(),
+        Some("completed" | "failed" | "interrupted" | "cancelled")
+    )
+}
+
 pub(super) enum Pending {
     Init,
     Models,
@@ -109,6 +116,7 @@ pub(super) enum Pending {
     Open(String),
     List,
     Start,
+    Compact,
     Steer(u64),
     Policy,
     Interrupt(u64),
@@ -261,6 +269,7 @@ pub(super) struct Codex {
     file_changes: FileChanges,
     thinking: Thinking,
     compactions: HashMap<String, bool>,
+    manual_compaction: Option<super::CompactionSummary>,
 }
 
 impl Codex {
@@ -537,6 +546,131 @@ impl Codex {
         };
         Ok(())
     }
+    fn compact(&mut self, r: &mut Wire) -> Result<()> {
+        if r.pending_count() >= MAX_PENDING_REQUESTS {
+            return r.ui.command_error(None, AiError::TooManyRequests);
+        }
+        r.call(
+            "thread/compact/start",
+            json!({"threadId":self.sid}),
+            Pending::Compact,
+        )?;
+        self.turn_generation += 1;
+        self.turn = CodexTurn::Starting {
+            cancelling: false,
+            early: EarlyFrames::default(),
+        };
+        self.manual_compaction = Some(super::CompactionSummary::default());
+        r.ui.emit(Event::TurnStarted { turn_id: None })?;
+        r.ui.emit(compaction(true, []))
+    }
+
+    fn compact_started(&mut self, r: &mut Wire, id: &str, terminal: bool) -> Result<()> {
+        let CodexTurn::Starting { cancelling, early } = &mut self.turn else {
+            return Ok(());
+        };
+        let (cancelling, early) = (*cancelling, std::mem::take(early));
+        self.turn = CodexTurn::Active {
+            id: id.into(),
+            cancelling,
+        };
+        if cancelling && !terminal {
+            self.interrupt(r)?;
+        }
+        self.replay_early(r, early)
+    }
+
+    fn compact_response(&mut self, r: &mut Wire, result: &Value) -> Result<()> {
+        let turn = result
+            .get("turn")
+            .filter(|turn| turn.is_object())
+            .unwrap_or(result);
+        let id = turn["id"].as_str().filter(|id| !id.is_empty());
+        if matches!(&self.turn, CodexTurn::Active { id: active, .. } if id.is_some_and(|id| id != active.as_str()))
+        {
+            return Ok(());
+        }
+        let terminal = terminal_turn(turn);
+        if let Some(id) = id {
+            self.compact_started(r, id, terminal)?;
+        }
+        if terminal && self.manual_compaction.is_some() {
+            self.compaction_summary(turn);
+            self.turn_completed(r, turn)?;
+        }
+        Ok(())
+    }
+
+    fn close_compaction(&mut self, r: &mut Wire, success: bool) -> Result<()> {
+        if let Some(summary) = self.manual_compaction.take() {
+            r.ui.emit(if success {
+                summary.event(false)
+            } else {
+                Event::CompactionInterrupted
+            })?;
+        } else if self.compactions.values().any(|done| !done) {
+            r.ui.emit(Event::CompactionInterrupted)?;
+        }
+        Ok(())
+    }
+
+    fn compaction_summary(&mut self, value: &Value) {
+        if let Some(summary) = &mut self.manual_compaction
+            && let Some(text) = value["summary"].as_str()
+        {
+            *summary = super::CompactionSummary::default();
+            summary.extend([text]);
+        }
+    }
+
+    fn peer_status(r: &mut Wire, error: &Value, retry: bool) -> Result<()> {
+        if !retry {
+            r.ui.complete_thinking()?;
+        }
+        if let Some(status) = peer_status(error, retry, str::to_owned) {
+            r.ui.emit(status)?;
+        }
+        Ok(())
+    }
+    fn turn_error(&mut self, r: &mut Wire, params: &Value) -> Result<()> {
+        let retry = !is_terminal("error", params);
+        if !retry {
+            self.close_compaction(r, false)?;
+            self.finish_turn(r);
+        }
+        Self::peer_status(
+            r,
+            params
+                .get("error")
+                .filter(|v| !v.is_null())
+                .unwrap_or(params),
+            retry,
+        )?;
+        if retry {
+            Ok(())
+        } else {
+            r.error(AiError::PeerError)
+        }
+    }
+
+    fn turn_completed(&mut self, r: &mut Wire, turn: &Value) -> Result<()> {
+        self.close_compaction(r, turn["status"] == "completed")?;
+        self.finish_turn(r);
+        match turn["status"].as_str() {
+            Some("completed") => r.ui.emit(Event::TurnCompleted {
+                session_id: Some(self.sid.clone()),
+            }),
+            Some("interrupted" | "cancelled") => r.ui.emit(Event::TurnCancelled),
+            _ => {
+                Self::peer_status(
+                    r,
+                    turn.get("error").filter(|v| !v.is_null()).unwrap_or(turn),
+                    false,
+                )?;
+                r.error(AiError::TurnFailed)
+            }
+        }
+    }
     fn steer(
         &self,
         r: &mut Wire,
@@ -545,7 +679,11 @@ impl Codex {
         quotes: Vec<QuoteAnchor>,
         images: Vec<ImageAttachment>,
     ) -> Result<()> {
-        let Some(id) = self.turn.steer_id() else {
+        let Some(id) = self
+            .turn
+            .steer_id()
+            .filter(|_| self.manual_compaction.is_none())
+        else {
             return r.ui.emit(Event::SteerRejected(AiError::TurnNotActive));
         };
         // An interrupt must still fit if the peer leaves every steering request pending.
@@ -583,7 +721,8 @@ impl Codex {
         };
         let (cancelling, mut early) = (*cancelling, std::mem::take(early));
         // Codex v2 returns the initial turn independently of subsequent approvals.
-        let Ok(id) = required(&result.unwrap_or(&Value::Null)["turn"], "id") else {
+        let turn = &result.unwrap_or(&Value::Null)["turn"];
+        let Ok(id) = required(turn, "id") else {
             self.finish_turn(r);
             early.discard(r, false)?;
             return r.error(AiError::TurnStartFailed);
@@ -596,6 +735,13 @@ impl Codex {
         if cancelling {
             self.interrupt(r)?;
         }
+        self.replay_early(r, early)?;
+        if self.turn_active() && terminal_turn(turn) {
+            self.turn_completed(r, turn)?;
+        }
+        Ok(())
+    }
+    fn replay_early(&mut self, r: &mut Wire, early: EarlyFrames) -> Result<()> {
         for frame in early.frames {
             if self.turn_active() {
                 let (method, params): (String, Value) =
@@ -620,6 +766,7 @@ impl Codex {
     fn reset_turn(&mut self) {
         self.auto_approve = false;
         self.compactions.clear();
+        self.manual_compaction = None;
         self.turn = CodexTurn::Idle;
         self.approvals.clear();
         self.questions.clear();
@@ -628,7 +775,12 @@ impl Codex {
         self.thinking = Thinking::default();
     }
     fn finish_turn(&mut self, r: &mut Wire) {
-        r.discard_pending(|pending| matches!(pending, Pending::Steer(_) | Pending::Interrupt(_)));
+        r.discard_pending(|pending| {
+            matches!(
+                pending,
+                Pending::Steer(_) | Pending::Interrupt(_) | Pending::Compact
+            )
+        });
         self.reset_turn();
     }
     fn interrupt_response(&mut self, generation: u64, result: Option<&Value>) -> Option<AiError> {
@@ -815,7 +967,10 @@ fn show_question(r: &mut Wire, request_id: String, q: &Value) -> Result<()> {
         prompt: required(q, "question")?,
         allow_custom: options.is_empty() || q["isOther"] == true,
         options,
-        multi_select: false,
+        multi_select: q["multiSelect"]
+            .as_bool()
+            .or_else(|| q["isMultiSelect"].as_bool())
+            .unwrap_or(false),
     }))
 }
 
@@ -904,6 +1059,7 @@ impl Client for Codex {
             }
             Cmd::NewSession => self.open(r, None),
             Cmd::ResumeSession { session_id } => self.open(r, Some(session_id)),
+            Cmd::CompactSession => self.compact(r),
             Cmd::SetConfigOption { option_id, value } => {
                 if !valid(&self.options, &option_id, &value) {
                     return r.ui.command_error(Some(option_id), AiError::UnknownOption);
@@ -936,6 +1092,12 @@ impl Client for Codex {
     fn response(&mut self, r: &mut Wire, req: Pending, result: Option<&Value>) -> Result<()> {
         match (req, result) {
             (Pending::Start, result) => self.start_response(r, result),
+            (Pending::Compact, Some(v)) => self.compact_response(r, v),
+            (Pending::Compact, None) => {
+                self.close_compaction(r, false)?;
+                self.finish_turn(r);
+                r.error(AiError::TurnStartFailed)
+            }
             (Pending::Init, None) => Err(Fault::Local(AiError::InitializationFailed)),
             (Pending::Open(previous), None) => self.open_failed(r, previous),
             (Pending::Steer(generation), result) => self
@@ -1020,6 +1182,7 @@ impl Client for Codex {
                         supports_steer: true,
                     },
                 })?;
+                publish_title(r, &v["thread"])?;
                 self.configs(r)?;
                 self.publish_commands(r)?;
                 thread_history(&v["thread"]["turns"]).emit(r.ui)
@@ -1029,10 +1192,25 @@ impl Client for Codex {
             }
         }
     }
-    fn response_error(&mut self, r: &mut Wire, req: Pending, code: Option<i64>) -> Result<()> {
-        if matches!(req, Pending::Policy) && code == Some(-32601) {
+    fn response_error(&mut self, r: &mut Wire, req: Pending, error: &Value) -> Result<()> {
+        if matches!(req, Pending::Policy) && error["code"].as_i64() == Some(-32601) {
             self.unrestricted = true;
             return Ok(());
+        }
+        if matches!(req, Pending::Compact) {
+            self.close_compaction(r, false)?;
+            self.finish_turn(r);
+            Self::peer_status(r, error, false)?;
+            return r.error(AiError::TurnStartFailed);
+        }
+        if !matches!(&req, Pending::Steer(generation) | Pending::Interrupt(generation)
+            if *generation != self.turn_generation || !self.turn_active())
+        {
+            if matches!(req, Pending::Start) {
+                Self::peer_status(r, error, false)?;
+            } else if let Some(status) = peer_status(error, false, str::to_owned) {
+                r.ui.emit(status)?;
+            }
         }
         self.response(r, req, None)
     }
@@ -1048,6 +1226,33 @@ impl Client for Codex {
         let nested_id = p["turn"]["id"].as_str();
         let turn_id = top_id.or(nested_id);
         let thread_matches = !self.sid.is_empty() && thread_id == Some(self.sid.as_str());
+        if method == "thread/name/updated" && id.is_none() && thread_matches {
+            return publish_title(r, p);
+        }
+        if self.manual_compaction.is_some() && id.is_none() && thread_matches {
+            let starting = matches!(self.turn, CodexTurn::Starting { .. });
+            match method {
+                "turn/started" => {
+                    if let Some(turn) = nested_id.filter(|id| !id.is_empty())
+                        && top_id.is_none_or(|id| id == turn)
+                    {
+                        return self.compact_started(r, turn, false);
+                    }
+                }
+                "thread/compacted" if starting && p["turnId"].is_null() && nested_id.is_none() => {
+                    self.compaction_summary(p);
+                    self.close_compaction(r, true)?;
+                    self.finish_turn(r);
+                    return r.ui.emit(Event::TurnCompleted {
+                        session_id: Some(self.sid.clone()),
+                    });
+                }
+                "error" if starting && p["turnId"].is_null() && nested_id.is_none() => {
+                    return self.turn_error(r, p);
+                }
+                _ => {}
+            }
+        }
         if method == "serverRequest/resolved" && id.is_none() && thread_matches && turn_id.is_none()
         {
             if let Ok(resolved) = RpcId::parse(&p["requestId"]) {
@@ -1083,7 +1288,15 @@ impl Client for Codex {
                     if thread_compaction || turn_id.is_some_and(|id| !id.is_empty()) =>
                 {
                     // Cancellation keeps only lifecycle events that can end the turn.
-                    let defer = if *cancelling {
+                    let defer = if self.manual_compaction.is_some() {
+                        thread_matches
+                            && id.is_none()
+                            && matches!(
+                                method,
+                                "error" | "turn/completed" | "thread/compacted" | "item/completed"
+                            )
+                            && (!*cancelling || is_terminal(method, p))
+                    } else if *cancelling {
                         id.is_none() && is_terminal(method, p)
                     } else {
                         method != "turn/started" || id.is_some()
@@ -1129,6 +1342,10 @@ impl Client for Codex {
             };
         }
         match method {
+            "thread/compacted" if thread_matches && self.manual_compaction.is_some() => {
+                self.compaction_summary(p);
+                Ok(())
+            }
             "thread/compacted"
                 if streaming
                     && thread_matches
@@ -1137,16 +1354,8 @@ impl Client for Codex {
                 r.ui.emit(compaction(false, p["summary"].as_str()))
             }
             "skills/changed" => self.skills(r, true),
-            "turn/completed" if self.turn_active() && is_terminal(method, p) => {
-                let t = &p["turn"];
-                self.finish_turn(r);
-                match t["status"].as_str() {
-                    Some("completed") => r.ui.emit(Event::TurnCompleted {
-                        session_id: Some(self.sid.clone()),
-                    }),
-                    Some("interrupted" | "cancelled") => r.ui.emit(Event::TurnCancelled),
-                    _ => r.error(AiError::TurnFailed),
-                }
+            "turn/completed" if thread_matches && self.turn_active() && is_terminal(method, p) => {
+                self.turn_completed(r, &p["turn"])
             }
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
@@ -1193,6 +1402,12 @@ impl Client for Codex {
                 let item = &p["item"];
                 let kind = item["type"].as_str().unwrap_or_default();
                 if kind == "contextCompaction" && thread_matches && top_id == self.turn.steer_id() {
+                    if self.manual_compaction.is_some() {
+                        if method == "item/completed" {
+                            self.compaction_summary(item);
+                        }
+                        return Ok(());
+                    }
                     return self.compaction_item(r, item, method == "item/completed");
                 }
                 if !is_tool_item(kind) {
@@ -1220,9 +1435,11 @@ impl Client for Codex {
                 }
                 Ok(())
             }
-            "error" if self.turn_active() && is_terminal(method, p) => {
-                self.finish_turn(r);
-                r.error(AiError::PeerError)
+            "error"
+                if thread_matches
+                    && matches!(&self.turn, CodexTurn::Active { id, .. } if turn_id == Some(id.as_str())) =>
+            {
+                self.turn_error(r, p)
             }
             _ => Ok(()),
         }

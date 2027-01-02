@@ -12,7 +12,7 @@ use super::{
 use crate::{
     AiError, ApprovalAction, ApprovalKind, ApprovalMode, ApprovalOption, ApprovalRequest,
     ApprovalTitle, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption,
-    ProtocolKind, SessionCapabilities, SlashCommand, ToolKind,
+    McpRemoteServer, McpServerSpec, ProtocolKind, SessionCapabilities, SlashCommand, ToolKind,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -83,6 +83,7 @@ pub(super) enum Pending {
 pub(super) struct Acp {
     agent: String,
     approval_mode: ApprovalMode,
+    mcp_servers: Vec<McpServerSpec>,
     caps: SessionCapabilities,
     load: bool,
     open_generation: u64,
@@ -97,12 +98,18 @@ pub(super) struct Acp {
     thinking: Thinking,
     compacting: Option<(String, CompactionSummary)>,
     compacted: HashSet<String>,
+    manual_compaction: bool,
 }
 impl Acp {
-    pub(super) fn new(agent: String, approval_mode: ApprovalMode) -> Self {
+    pub(super) fn new(
+        agent: String,
+        approval_mode: ApprovalMode,
+        mcp_servers: Vec<McpServerSpec>,
+    ) -> Self {
         Self {
             agent,
             approval_mode,
+            mcp_servers,
             caps: SessionCapabilities::default(),
             load: false,
             open_generation: 0,
@@ -117,10 +124,12 @@ impl Acp {
             thinking: Thinking::default(),
             compacting: None,
             compacted: HashSet::new(),
+            manual_compaction: false,
         }
     }
     fn open(&mut self, r: &mut Wire, id: Option<String>) -> Result<()> {
-        let mut params = json!({"cwd":r.cwd,"mcpServers":[]});
+        let servers = serde_json::to_value(&self.mcp_servers).map_err(|_| INVALID)?;
+        let mut params = json!({"cwd":r.cwd,"mcpServers":servers});
         let method = if let Some(ref sid) = id {
             if !self.caps.supports_resume_session {
                 return r
@@ -169,6 +178,70 @@ impl Acp {
             r.ui.emit(Event::TurnStarted { turn_id: None })?;
         }
         Ok(())
+    }
+    fn current_request(&self, req: &Pending) -> bool {
+        match req {
+            Pending::Set(key, ..) | Pending::List(key) => {
+                key.generation == self.open_generation
+                    && self.active_session_id.as_ref() == Some(&key.id)
+            }
+            _ => true,
+        }
+    }
+    fn prompt(&mut self, r: &mut Wire, blocks: Vec<Value>, compact: bool) -> Result<()> {
+        if r.pending_count() >= MAX_PENDING_REQUESTS {
+            return if compact {
+                r.ui.command_error(None, AiError::TooManyRequests)
+            } else {
+                r.error(AiError::TooManyRequests)
+            };
+        }
+        r.call(
+            "session/prompt",
+            json!({"sessionId":self.active_session_id,"prompt":blocks}),
+            Pending::Prompt,
+        )?;
+        self.turn = Turn::Awaiting;
+        self.tools = ToolCalls::default();
+        self.thinking = Thinking::default();
+        self.manual_compaction = compact;
+        if compact {
+            self.accepted(r)?;
+            r.ui.emit(super::compaction(true, []))?;
+        }
+        Ok(())
+    }
+
+    fn peer_status(&self, error: &Value, retry: bool) -> Option<Event> {
+        peer_status(error, retry, |detail| {
+            let fields = [
+                error.as_str(),
+                error["message"].as_str(),
+                error["additionalDetails"].as_str(),
+                error["data"]["message"].as_str(),
+            ];
+            let exposed = |secret: &str| {
+                !secret.is_empty()
+                    && fields.into_iter().flatten().any(|field| {
+                        let end = tools::LIMIT.saturating_add(secret.len());
+                        tools::prefix(field, end).contains(secret)
+                    })
+            };
+            let sensitive = self.mcp_servers.iter().any(|server| match server {
+                McpServerSpec::Remote(
+                    McpRemoteServer::Http { url, headers, .. }
+                    | McpRemoteServer::Sse { url, headers, .. },
+                ) => exposed(url) || headers.iter().any(|header| exposed(&header.value)),
+                McpServerSpec::Stdio { args, env, .. } => {
+                    args.iter().any(|arg| exposed(arg)) || env.iter().any(|var| exposed(&var.value))
+                }
+            });
+            if sensitive {
+                "[redacted]".into()
+            } else {
+                detail.into()
+            }
+        })
     }
     fn options(&self) -> impl Iterator<Item = &ConfigOption> {
         self.native
@@ -276,6 +349,10 @@ impl Acp {
     fn update(&mut self, r: &mut Wire, u: &Value, history: Option<&mut History>) -> Result<()> {
         let active = matches!(self.turn, Turn::Awaiting | Turn::Streaming);
         match (u["sessionUpdate"].as_str(), history) {
+            (Some("session_info_update"), _) => publish_title(r, u)?,
+            (Some("error" | "error_update"), None) if self.turn_active() => {
+                self.prompt_error(r, u)?;
+            }
             (Some("available_commands_update"), _) => self.commands(r, &u["availableCommands"])?,
             (Some("config_option_update"), _) => {
                 self.native = parse_options(&u["configOptions"]);
@@ -395,17 +472,85 @@ impl Acp {
             summary.extend(text_parts(replacement));
         }
         let event = match status {
-            "in_progress" if first => CompactionSummary::default().event(true),
+            "in_progress" if first && !self.manual_compaction => {
+                CompactionSummary::default().event(true)
+            }
             "in_progress" => return Ok(()),
             "completed" => summary.event(false),
             _ => Event::CompactionInterrupted,
         };
         if status != "in_progress" {
+            self.manual_compaction = false;
             self.compacting = None;
             self.compacted.insert(id.into());
         }
         self.accepted(r)?;
         r.ui.emit(event)
+    }
+
+    fn finish_prompt(
+        &mut self,
+        r: &mut Wire,
+        result: Option<&Value>,
+        error: Option<&Value>,
+    ) -> Result<()> {
+        let cancelled =
+            self.turn == Turn::Cancelling || result.is_some_and(|v| v["stopReason"] == "cancelled");
+        let failed = error.is_some()
+            || result.is_none_or(|v| matches!(v["stopReason"].as_str(), Some("failed" | "error")));
+        if !failed && !cancelled {
+            self.accepted(r)?;
+        }
+        if self.manual_compaction || self.compacting.is_some() {
+            let event = if failed || cancelled || !self.manual_compaction {
+                Event::CompactionInterrupted
+            } else {
+                super::compaction(false, result.and_then(|v| v["summary"].as_str()))
+            };
+            r.ui.emit(event)?;
+        }
+        self.approvals.clear();
+        self.manual_compaction = false;
+        self.compacting = None;
+        self.compacted.clear();
+        self.tools = ToolCalls::default();
+        self.edits.clear();
+        self.thinking = Thinking::default();
+        self.turn = Turn::Idle;
+        if let Some(v) = result {
+            publish_usage(r, &v["_meta"]["turnUsage"])?;
+        }
+        if cancelled {
+            r.ui.emit(Event::TurnCancelled)
+        } else if failed {
+            r.ui.complete_thinking()?;
+            if let Some(status) = error
+                .or(result)
+                .and_then(|error| self.peer_status(error, false))
+            {
+                r.ui.emit(status)?;
+            }
+            r.error(AiError::TurnFailed)
+        } else {
+            r.ui.emit(Event::TurnCompleted {
+                session_id: self.active_session_id.clone(),
+            })
+        }
+    }
+
+    fn prompt_error(&mut self, r: &mut Wire, update: &Value) -> Result<()> {
+        let error = update
+            .get("error")
+            .filter(|v| !v.is_null())
+            .unwrap_or(update);
+        if update["willRetry"] == true || error["willRetry"] == true {
+            if let Some(status) = self.peer_status(error, true) {
+                r.ui.emit(status)?;
+            }
+            return Ok(());
+        }
+        r.discard_pending(|pending| matches!(pending, Pending::Prompt));
+        self.finish_prompt(r, None, Some(error))
     }
 
     fn file_request(&mut self, r: &mut Wire, id: &RpcId, p: &Value, write: bool) -> Result<()> {
@@ -648,13 +793,10 @@ impl Client for Acp {
                 ) {
                     return r.error(error);
                 }
-                let mut params = json!({"sessionId":self.active_session_id});
-                params["prompt"] = Value::Array(blocks);
-                r.call("session/prompt", params, Pending::Prompt)?;
-                self.turn = Turn::Awaiting;
-                self.tools = ToolCalls::default();
-                self.thinking = Thinking::default();
-                Ok(())
+                self.prompt(r, blocks, false)
+            }
+            Cmd::CompactSession => {
+                self.prompt(r, vec![json!({"type":"text","text":"/compact"})], true)
             }
             Cmd::SetConfigOption {
                 option_id: id,
@@ -685,37 +827,12 @@ impl Client for Acp {
         }
     }
     fn response(&mut self, r: &mut Wire, req: Pending, result: Option<&Value>) -> Result<()> {
-        if let Pending::Set(key, ..) | Pending::List(key) = &req
-            && (key.generation != self.open_generation
-                || self.active_session_id.as_ref() != Some(&key.id))
-        {
+        if !self.current_request(&req) {
             return Ok(());
         }
         if matches!(req, Pending::Prompt) {
-            self.approvals.clear();
-            self.compacting = None;
-            self.compacted.clear();
-            self.tools = ToolCalls::default();
-            self.edits.clear();
-            self.thinking = Thinking::default();
-            let cancelled = self.turn == Turn::Cancelling
-                || result.is_some_and(|v| v["stopReason"] == "cancelled");
-            if result.is_some() && !cancelled {
-                self.accepted(r)?;
-            }
-            self.turn = Turn::Idle;
-            if let Some(v) = result {
-                publish_usage(r, &v["_meta"]["turnUsage"])?;
-            }
-            return if cancelled {
-                r.ui.emit(Event::TurnCancelled)
-            } else if result.is_none() {
-                r.error(AiError::TurnFailed)
-            } else {
-                r.ui.emit(Event::TurnCompleted {
-                    session_id: self.active_session_id.clone(),
-                })
-            };
+            let error = result.and_then(|v| v.get("error").filter(|e| !e.is_null()));
+            return self.finish_prompt(r, result, error);
         }
         let Some(v) = result else {
             return match req {
@@ -777,6 +894,8 @@ impl Client for Acp {
                     agent_name: self.agent.clone(),
                     capabilities: self.caps.clone(),
                 })?;
+                publish_title(r, v)?;
+                publish_title(r, &v["sessionInfo"])?;
                 self.configs(r)?;
                 if v["availableCommands"].is_array()
                     || !buffered
@@ -813,6 +932,18 @@ impl Client for Acp {
             Pending::Prompt => Err(INVALID),
         }
     }
+    fn response_error(&mut self, r: &mut Wire, req: Pending, error: &Value) -> Result<()> {
+        if !self.current_request(&req) {
+            return Ok(());
+        }
+        if matches!(req, Pending::Prompt) {
+            return self.finish_prompt(r, None, Some(error));
+        }
+        if let Some(status) = self.peer_status(error, false) {
+            r.ui.emit(status)?;
+        }
+        self.response(r, req, None)
+    }
     fn incoming(
         &mut self,
         r: &mut Wire,
@@ -835,6 +966,9 @@ impl Client for Acp {
                 }
                 _ => r.reject(id),
             };
+        }
+        if method == "error" && matches && self.turn_active() {
+            return self.prompt_error(r, p);
         }
         if method == "session/update"
             && let Some(sid) = sid
@@ -993,7 +1127,7 @@ mod tests {
 
     #[test]
     fn native_config_options_shadow_extensions_by_id_or_category() {
-        let mut acp = Acp::new(String::new(), ApprovalMode::Ask);
+        let mut acp = Acp::new(String::new(), ApprovalMode::Ask, Vec::new());
         acp.extensions = extensions(&json!({
             "models": {"availableModels": [{"modelId": "extension-model"}]},
             "modes": {"availableModes": [{"id": "extension-mode"}]}
@@ -1057,7 +1191,7 @@ mod tests {
 
     #[test]
     fn acp_turn_stays_active_until_idle() {
-        let mut acp = Acp::new(String::new(), ApprovalMode::Ask);
+        let mut acp = Acp::new(String::new(), ApprovalMode::Ask, Vec::new());
         assert!(!acp.turn_active());
         for turn in [Turn::Awaiting, Turn::Streaming, Turn::Cancelling] {
             acp.turn = turn;

@@ -548,31 +548,6 @@ impl Workbench {
     }
     pub(super) fn harness_browser(&self, layout: ui::SheetLayout, detail: Div, cx: &mut Cx) -> Div {
         let c = &self.settings;
-        let approval = self.property_row(
-            layout,
-            &catalog::Entry {
-                page: Category::Agent,
-                section: None,
-                field: catalog::Field::Profiles,
-                title: self.t(K::AiApprovalMode),
-                hint: self.t(K::AiApprovalMode),
-                aliases: String::new(),
-            },
-            self.dropdown(
-                "ai-approval-mode",
-                c.agent.approval_mode,
-                [
-                    (ApprovalMode::FullAccess, self.t(K::AiFullAccess)),
-                    (ApprovalMode::Ask, self.t(K::AiAsk)),
-                ],
-                cx,
-                |s, mode, w, cx| {
-                    s.change_settings(w, cx, |c| c.agent.approval_mode = mode);
-                    s.sync_chat(w, cx);
-                    s.notify_harness_settings(cx);
-                },
-            ),
-        );
         let removable = c.agent.detail().is_some_and(|p| !p.builtin);
         let actions = row()
             .debug_selector(|| "harness-actions".into())
@@ -651,7 +626,7 @@ impl Workbench {
                     })
                 }))
             }));
-        col().gap(px(12.)).child(approval).child(
+        col().child(
             self.master_detail(layout, actions, rows, detail)
                 .debug_selector(|| "agent-settings".into()),
         )
@@ -715,6 +690,22 @@ impl Workbench {
     pub(super) fn harness_control(&self, entry: &catalog::Entry, cx: &mut Cx) -> Div {
         use catalog::Field as F;
         let c = &self.settings;
+        if entry.field == F::ApprovalMode {
+            return self.dropdown(
+                "ai-approval-mode",
+                c.agent.approval_mode,
+                [
+                    (ApprovalMode::FullAccess, self.t(K::AiFullAccess)),
+                    (ApprovalMode::Ask, self.t(K::AiAsk)),
+                ],
+                cx,
+                |s, mode, w, cx| {
+                    s.change_settings(w, cx, |c| c.agent.approval_mode = mode);
+                    s.sync_chat(w, cx);
+                    s.notify_harness_settings(cx);
+                },
+            );
+        }
         let Some(p) = c.agent.detail() else {
             return div();
         };

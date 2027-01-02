@@ -12,7 +12,7 @@ use std::sync::{
 pub mod adapters;
 mod images;
 
-pub use adapters::HarnessRegistry;
+pub use adapters::{HarnessRegistry, valid_session_id};
 pub use images::ImageAttachment;
 
 /// A local harness failure without raw process output or peer error text.
@@ -160,6 +160,8 @@ pub struct HarnessProfile {
     /// Each entry is one argument, including any embedded spaces.
     #[serde(default)]
     pub extra_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerSpec>,
     #[serde(default)]
     pub default_model: String,
     pub effort: ThinkingEffort,
@@ -169,6 +171,46 @@ pub struct HarnessProfile {
     pub approval_mode: ApprovalMode,
     pub enabled: bool,
     pub builtin: bool,
+}
+
+/// An MCP server supplied to an ACP session.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpServerSpec {
+    Remote(McpRemoteServer),
+    Stdio {
+        name: String,
+        command: PathBuf,
+        args: Vec<String>,
+        env: Vec<McpServerVariable>,
+    },
+}
+
+impl fmt::Debug for McpServerSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("McpServerSpec([redacted])")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum McpRemoteServer {
+    Http {
+        name: String,
+        url: String,
+        headers: Vec<McpServerVariable>,
+    },
+    Sse {
+        name: String,
+        url: String,
+        headers: Vec<McpServerVariable>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct McpServerVariable {
+    pub name: String,
+    pub value: String,
 }
 
 /// Where installation detection located a harness executable.
@@ -558,6 +600,7 @@ pub enum SessionEvent {
     SessionsListed(Vec<SessionSummary>),
     /// One replay snapshot in transcript order, emitted only for nonempty history.
     HistoryLoaded(Vec<HistoryTurn>),
+    TitleUpdated(String),
     UsageUpdated(ContextUsage),
     Compaction {
         in_progress: bool,
@@ -621,6 +664,12 @@ pub enum SessionEvent {
     SessionSwitchFailed(AiError),
     /// The harness rejected an interrupt and the active turn can continue.
     InterruptRejected(AiError),
+    /// Bounded display detail from the harness. A retry leaves the turn active.
+    PeerStatus {
+        detail: String,
+        rate_limited: bool,
+        will_retry: bool,
+    },
     /// Terminal turn or session failure.
     Error(AiError),
     /// The connection closed, with a cause when one is known.
@@ -664,6 +713,7 @@ pub enum SessionCommand {
         session_id: String,
     },
     ListSessions,
+    CompactSession,
     Shutdown,
 }
 

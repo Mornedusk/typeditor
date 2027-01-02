@@ -29,9 +29,11 @@
 
 固定参数后逐项追加 `extra_args`。项目根转为绝对路径 `root`。子进程 `current_dir` 取 `profile.working_dir.as_ref().unwrap_or(&root)`，两个目录均须存在。协议内 `cwd` 仍为 UTF-8 项目根。进程使用管道 stdin/stdout，stderr 接空设备。工作目录本身不提供权限隔离。
 
+ACP 配置可在 `settings.json` 的对应 profile 中设置 `mcp_servers`，支持 stdio、HTTP 和 SSE。打开 ACP 会话时以协议字段 `mcpServers` 传递配置，省略设置时传空列表。
+
 探测结果以 `ProbeReport.code: ProbeCode` 区分路径、超时、退出码与可用状态，`DetectedInstallation.source` 以 `InstallationSource::{Path, CommonLocation}` 标注来源。
 
-「设置 → AI → 权限模式」全局生效。默认「完全权限」，也可选「每次询问」。ACP 在完全权限下优先选取对端提供的 `allow_always`，其次为 `allow_once`，使用选项 ID 原样回复。每次询问将后续审批请求送入工作台。`allow_always` 的保存、作用范围和有效期由对端决定，切换到每次询问无法撤销已保存的选择。[ACP 权限选项](https://agentclientprotocol.com/protocol/v1/tool-calls#permission-options)
+在设置中搜索 `权限` 或 `approval` 可打开「AI → 权限模式」。该选项全局生效，默认「完全权限」，也可选「每次询问」。ACP 在完全权限下优先选取对端提供的 `allow_always`，其次为 `allow_once`，使用选项 ID 原样回复。每次询问将后续审批请求送入工作台。`allow_always` 的保存、作用范围和有效期由对端决定，切换到每次询问无法撤销已保存的选择。[ACP 权限选项](https://agentclientprotocol.com/protocol/v1/tool-calls#permission-options)
 
 Codex 在 `configRequirements/read` 确认托管条件允许 `never` 和 `danger-full-access` 时，完全权限模式在 `turn/start` 发出相应的审批及沙箱策略。生效后，命令和文件变更审批优先回复对端提供的 `accept`，其次回复 `decline`，缺少选项列表时沿用默认 `accept`，没有支持的选项时返回 RPC 错误。旧版对端返回 `-32601` 时，视为不支持该查询且无托管限制。查询未返回时，当前轮次继承对端策略，随后收到的权限结果从下一轮开始生效。受管权限配置、网络限制或自动审核继续由对端执行。每次询问沿用对端审批策略并呈现收到的请求。Raw CLI 的权限由进程本身配置。
 
@@ -48,21 +50,23 @@ Codex 在 `configRequirements/read` 确认托管条件允许 `never` 和 `danger
 
 ### 双向消息
 
-`SessionCapabilities` 记录列举、恢复、图片、取消和追加输入能力。只有 Codex v2 的 `supports_steer` 为 true。`supports_images` 是连接建立时的快照，Codex 每次提交或追加输入时重新检查当前模型。输入区的模型、思考级别、快速模式和命令以本次连接公布的选项为准。权限模式统一在 AI 设置中调整。
+`SessionCapabilities` 记录列举、恢复、图片、取消和追加输入能力。只有 Codex v2 的 `supports_steer` 为 true。`supports_images` 是连接建立时的快照，Codex 每次提交或追加输入时重新检查当前模型。输入区的模型、思考级别、快速模式取自当前连接，命令补全合并本地和对端条目。权限模式统一在 AI 设置中调整。
 
 `Error`、`SessionSwitchFailed`、`InterruptRejected`、`CommandError.message` 和 `Disconnected` 的可选原因使用 `AiError`。配置名称、选项标签、审批标题和操作分别使用 `ConfigName`、`ChoiceLabel`、`ApprovalTitle` 和 `ApprovalAction`。内建变体供界面本地化，对端显示文本保留在 `Peer(String)` 中。
 
+`PeerStatus` 携带脱敏详情及 `rate_limited`、`will_retry` 标志。`will_retry` 为 true 时以临时横幅显示限流或重试状态，保留当前轮次，收到新的流式内容或本轮结束时清除横幅。`will_retry` 为 false 时清除横幅，保留可用详情供后续终止错误显示。
+
 | 来源与事件 | UI 投影与返回命令 |
 |---|---|
-| `Connected`、`SessionsListed(Vec<SessionSummary>)` | 会话头显示助手连接状态、历史、新建与关闭入口。支持列举时打开历史才发 `ListSessions`，`NewSession` 或 `ResumeSession` 仅在就绪且空闲时切换。切换期间隔离旧事件，`SessionSwitchFailed` 解除切换状态并保留原会话。 |
+| `Connected`、`SessionsListed(Vec<SessionSummary>)` | 会话头显示助手连接状态、历史、新建与关闭入口。支持列举时打开历史才发 `ListSessions`，显式 `NewSession` 或 `ResumeSession` 仅在就绪且空闲时切换。切换期间隔离旧事件，`SessionSwitchFailed` 解除切换状态并保留原会话。 |
 | `ConfigOptionsUpdated(Vec<ConfigOption>)` | 显示类别、当前值与可选项。`SetConfigOption` 提交 ID 和值，回报前保留待确认项。ACP 使用 `session/set_config_option` 或相应的 `session/set_model`、`session/set_mode`。Codex 将已选参数随下一次 `turn/start` 发送。`CommandError` 清除对应待确认项并显示错误。 |
 | `CommandsUpdated(Vec<SlashCommand>)` | ACP 从 `available_commands_update` 保留触发字符，无符号的字母数字名称默认用 `/`。Codex 将可用命令映射到 `/`，启用的技能映射到 `$`，`skills/changed` 触发刷新。 |
 | `UsageUpdated(ContextUsage)` | `crates/app/src/shell/settings/composer.rs` 的 `usage_pill` 优先使用有效百分比，否则在上限为正时计算 `100 × used_tokens / max_tokens`。百分比向下取整，未知时显示已用量。未收到用量时隐藏。 |
 | `TurnStarted`、`ThinkingDelta`、`TextDelta`、`ToolActivity` | 分别维护轮次、思考摘要、回复与工具步骤。工作台按 `call_id` 更新工具卡。 |
-| `Compaction { in_progress, summary }`、`CompactionInterrupted` | 保留首次压缩事件的时间线位置，合并重复开始和完成通知，后续完成通知可补齐摘要。压缩失败、取消或轮次结束时清理未完成的提示。 |
+| `Compaction { in_progress, summary }`、`CompactionInterrupted` | 保留首次压缩事件的时间线位置，合并重复通知，后续完成通知可补齐摘要。独立压缩成功时保留完成标记，失败或取消时清除进行中提示。轮次结束时清理尚未收束的提示。 |
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
 | `ApprovalResolved { request_id }` | Codex `serverRequest/resolved` 结束相应的未决审批并使卡片失去交互，无需用户操作。 |
-| `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项、多选标志及自定义回答。收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
+| `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项及自定义回答。根据对端 `multiSelect` 或 `isMultiSelect` 标志显示多选控件，收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
 | `InterruptRejected(AiError)` | 点击停止后进入 `Cancelling`，暂时禁用待处理请求卡的交互，保留卡片与已填内容。只有当前取消请求被拒绝才恢复 `Streaming`，重新启用卡片并显示本地化错误。普通 `CommandError` 不改变轮次状态。 |
 | `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。轮次终止时请求后台更新已知路径的审阅状态。 |
 
@@ -115,11 +119,16 @@ AI crate 仅处理请求指定的路径及协议携带的变更，不扫描目�
 
 以下为工作台行为。表中路径相对 `crates/app/src/shell/`。
 
+设置中的 `last_ai_sessions` 保存最多 64 个 `(工作区与传输配置的范围哈希, 最近会话 ID)`。连接先建立新会话并收到 `Connected`，随后在对端支持恢复且记录的 ID 不同时尝试恢复一次。恢复不可用或失败时沿用已建立的新会话。ACP 的 `session_info_update` 与 Codex 的 `thread/name/updated` 更新当前会话标题。
+
+连接失败或断开时可在聊天内重连。重试纯文本提示时复用原消息，保留输入框中的新草稿。为限制附件占用，每个会话最多缓存四条带图片、上下文或引用的失败请求供原样重试。向上滚动离开末尾后，可用悬浮按钮返回最新消息并恢复贴底。
+
 | 入口 | 行为 |
 |---|---|
-| `assistant.rs`、`chat/prompt.rs` | 会话头、历史菜单和输入区随连接更新。`@file` 补全、拖入文件、选区与引用以原子 `InlineToken` 插入，发送时冻结为有序消息节点与可读文本。隐式选区仅在发送时捕获。 |
+| `assistant.rs`、`chat/prompt.rs` | 会话头、历史菜单和输入区随连接更新。`@file` 补全、拖入的非图片文件、选区与引用以原子 `InlineToken` 插入，发送时冻结为有序消息节点与可读文本。非图片拖入项须解析为规范化工作区根内的普通文件，大小至多 16 MiB，并以工作区相对路径插入。隐式选区仅在发送时捕获。 |
 | `chat/images.rs`、`chat/live.rs` | 图片预检通过后可随输入发送。支持追加输入的已确认轮次可提交追加请求，其他进行中的轮次将输入存入可编辑的后续队列。 |
-| `assistant/slash.rs` | 光标前当前词按已公布触发符筛选，名称及描述模糊匹配，前缀优先。更新后按触发符、类型与名称保持选中项。输入法预编辑、会话切换、引用令牌内部及路径式斜线输入均抑制弹层。同一位置只显示一个补全菜单。↑ / ↓ 循环选择，Enter / Tab 替换当前词，Esc 关闭。 |
+| `assistant/slash.rs` | 补全按触发符筛选，名称及描述模糊匹配，前缀优先。整条输入处的本地命令覆盖同名对端条目。更新后按触发符、类型与名称保持选中项。输入法预编辑、会话切换、引用令牌内部及路径式斜线输入均抑制弹层。↑ / ↓ 循环选择，Enter / Tab 补全当前词，Esc 关闭。整条输入去除首尾空白后若精确匹配本地命令，Enter 直接提交命令。 |
+| 本地斜杠命令 | `/new` 和 `/clear` 均开启新会话。`/compact` 在 Codex 调用 `thread/compact/start`，在 ACP 通过 `session/prompt` 发送字面文本 `/compact`。对端支持取消时，可在输入区停止手动压缩。压缩完成、取消或失败后，提交期间暂存的配置变更。 |
 | `assistant.rs` | 可用的发送、追加及排队按钮使用主题主蓝色，停止按钮使用红色。禁用时统一使用中性底色。 |
 | `chat.rs`、`chat/cards.rs`、`chat/tools.rs` | 工具以扁平卡片显示本地化状态和规范化的路径，展开后查看脱敏的命令、输出及差异。同一工作段以「工作了 X 秒 · N 步」折叠，思考标题为「已思考」。压缩进行中显示内联提示，经 140 ms 渐入后停止请求帧，减少动效时立即显示。完成后以两侧细线标记「上下文已压缩」，可悬停查看摘要。审批与问答卡按连接代次和请求句柄关联。 |
 | `HistoryLoaded` · `chat/live.rs`、`chat/timeline.rs` | 会话空闲时，快照可填充空时间线，或在本地已结束且获接受的轮次少于快照时替换时间线。历史提示冻结为已发送内容，助手的工作段与正文按快照顺序显示为已结束的记录。输入草稿保留，接纳快照后视图定位到末尾并保持贴底。 |

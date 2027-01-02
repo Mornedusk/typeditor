@@ -164,6 +164,10 @@ fn acp_load_history_is_an_ordered_snapshot_before_the_next_live_turn() -> io::Re
             session_id: "missing".into(),
         },
     )?;
+    assert_eq!(
+        next(&s)?,
+        super::session_status::status("Missing session", false, false)
+    );
     assert_eq!(next(&s)?, E::SessionSwitchFailed(AiError::SwitchFailed));
     send(&s, prompt("retry"))?;
     assert_eq!(next(&s)?, E::TurnStarted { turn_id: None });

@@ -7,6 +7,8 @@ mod jsonrpc;
 mod raw_cli;
 mod tools;
 
+pub use tools::valid_id as valid_session_id;
+
 use super::probe;
 use crate::{
     AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigCategory,
@@ -120,6 +122,11 @@ pub(super) fn open(
     let kind = profile.protocol;
     let name = profile.display_name.clone();
     let approval_mode = profile.approval_mode;
+    let mcp_servers = if kind == ProtocolKind::Acp {
+        profile.mcp_servers.clone()
+    } else {
+        Vec::new()
+    };
     let (commands, incoming) = bounded(COMMAND_CAPACITY);
     let (events, receiver) = bounded(128);
     let (overflow, cancel) = bounded(1);
@@ -143,9 +150,12 @@ pub(super) fn open(
         .spawn(move || {
             let result = match kind {
                 ProtocolKind::Cli => raw_cli::run(&mut cmd, &mut ui, name),
-                ProtocolKind::Acp => {
-                    jsonrpc::run(&mut cmd, &mut ui, root, acp::Acp::new(name, approval_mode))
-                }
+                ProtocolKind::Acp => jsonrpc::run(
+                    &mut cmd,
+                    &mut ui,
+                    root,
+                    acp::Acp::new(name, approval_mode, mcp_servers),
+                ),
                 ProtocolKind::AppServerJsonl => jsonrpc::run(
                     &mut cmd,
                     &mut ui,
@@ -704,6 +714,7 @@ fn event_heap_bytes(event: &Event) -> usize {
             session.session_id.capacity() + session.title.capacity() + optional(&session.updated_at)
         }),
         Event::HistoryLoaded(turns) => array(turns, history_turn_heap_bytes),
+        Event::TitleUpdated(title) | Event::PeerStatus { detail: title, .. } => title.capacity(),
         Event::Compaction { summary, .. } => optional(summary),
         Event::TurnStarted { turn_id } => optional(turn_id),
         Event::TurnCompleted { session_id } => optional(session_id),

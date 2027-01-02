@@ -57,6 +57,7 @@ pub(super) enum Field {
     Zoom,
     Resources,
     Profiles,
+    ApprovalMode,
     Detection,
     Name,
     Command,
@@ -564,6 +565,17 @@ impl Workbench {
                     t(K::HarnessReset),
                     t(K::HarnessDelete)
                 ),
+            },
+        );
+        rows.insert(
+            first + 1,
+            Entry {
+                page: Agent,
+                section: None,
+                field: F::ApprovalMode,
+                title: t(K::AiApprovalMode),
+                hint: t(K::AiApprovalMode),
+                aliases: "approval 权限".into(),
             },
         );
         for section in [

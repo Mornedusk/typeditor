@@ -1670,6 +1670,46 @@ mod sheet {
     }
 
     #[test]
+    fn approval_search_opens_the_ai_setting_in_both_languages() {
+        use super::super::catalog::Field;
+
+        let _lane = WORKFLOW.lock();
+        for english in [false, true] {
+            let (_tmp, app, mut v, shell) = project_window("Hello");
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.settings.english = english;
+                    s.apply_settings(w, cx);
+                    assert_eq!(
+                        s.settings_catalog()
+                            .iter()
+                            .filter(|entry| entry.field == Field::ApprovalMode)
+                            .count(),
+                        1
+                    );
+                    s.show(Modal::Settings, w, cx);
+                });
+            });
+            v.run_until_parked();
+            assert!(v.debug_bounds("ai-approval-mode").is_none());
+
+            for query in ["权限", "approval"] {
+                find(&mut v, query);
+                assert!(v.debug_bounds("settings-count").is_some(), "{query}");
+                assert!(v.debug_bounds("breadcrumb-Agent").is_some(), "{query}");
+                assert!(v.debug_bounds("ai-approval-mode").is_some(), "{query}");
+                keys(&mut v, "escape");
+                assert!(v.debug_bounds("theme-select").is_some(), "{query}");
+                assert!(v.debug_bounds("ai-approval-mode").is_none(), "{query}");
+            }
+            find(&mut v, "wrap");
+            assert!(v.debug_bounds("check-Wrap").is_some());
+            assert!(v.debug_bounds("ai-approval-mode").is_none());
+            app.quit();
+        }
+    }
+
+    #[test]
     fn approval_setting_replaces_the_active_transport_in_both_directions() {
         use typeditor_ai::{ApprovalMode, SessionCommand};
 
@@ -1710,6 +1750,39 @@ mod sheet {
         }
         app.quit();
     }
+}
+
+#[test]
+fn harness_profile_edits_preserve_configured_mcp_servers() -> serde_json::Result<()> {
+    let mut saved = serde_json::to_value(AppSettings::default())?;
+    let profiles = saved["agent"]["profiles"].as_array_mut().unwrap();
+    let dsh = profiles.iter_mut().find(|p| p["id"] == "dsh").unwrap();
+    assert!(dsh.get("mcp_servers").is_none());
+    let servers = serde_json::json!([
+        {"name": "local", "command": "workspace-mcp", "args": ["--stdio"], "env": []},
+        {"type": "http", "name": "remote", "url": "https://example.com/mcp", "headers": []}
+    ]);
+    dsh["mcp_servers"] = servers.clone();
+    saved["agent"]["active"] = "dsh".into();
+
+    let mut settings: AppSettings = serde_json::from_value(saved)?;
+    settings.normalize();
+    assert_eq!(settings.agent.detail_id(), "dsh");
+    assert!(settings.agent.edit_field(EditField::AgentName, "Edited"));
+    assert!(
+        settings
+            .agent
+            .edit_field(EditField::AgentArg(0), "--custom")
+    );
+    settings.normalize();
+
+    let round_trip = serde_json::to_value(settings)?;
+    let profiles = round_trip["agent"]["profiles"].as_array().unwrap();
+    let dsh = profiles.iter().find(|p| p["id"] == "dsh").unwrap();
+    assert_eq!(dsh["display_name"], "Edited");
+    assert_eq!(dsh["extra_args"], serde_json::json!(["--custom"]));
+    assert_eq!(dsh["mcp_servers"], servers);
+    Ok(())
 }
 
 #[test]

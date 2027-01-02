@@ -34,10 +34,8 @@ pub(super) trait Client {
         &mut self,
         r: &mut Rpc<Self::Pending>,
         pending: Self::Pending,
-        _code: Option<i64>,
-    ) -> Result<()> {
-        self.response(r, pending, None)
-    }
+        error: &Value,
+    ) -> Result<()>;
     fn incoming(
         &mut self,
         r: &mut Rpc<Self::Pending>,
@@ -136,11 +134,114 @@ impl<T> Rpc<'_, T> {
             if v["error"].is_null() {
                 c.response(self, req, v.get("result"))?;
             } else {
-                c.response_error(self, req, v["error"]["code"].as_i64())?;
+                c.response_error(self, req, &v["error"])?;
             }
         }
         Ok(())
     }
+}
+
+pub(super) fn peer_status(
+    error: &Value,
+    will_retry: bool,
+    display: impl FnOnce(&str) -> String,
+) -> Option<Event> {
+    use super::tools::{LIMIT, REDACTED, credential_key, lines};
+
+    let data = &error["data"];
+    let codex = &error["codexErrorInfo"];
+    let message = error.as_str().or_else(|| error["message"].as_str());
+    let extra = error["additionalDetails"]
+        .as_str()
+        .or_else(|| data["message"].as_str());
+    let rate_limited = [
+        &error["code"],
+        &data["code"],
+        &data["status"],
+        &error["status"],
+        &error["httpStatusCode"],
+        &data["httpStatusCode"],
+    ]
+    .into_iter()
+    .chain(
+        codex
+            .as_object()
+            .into_iter()
+            .flat_map(|variants| variants.values())
+            .map(|variant| &variant["httpStatusCode"]),
+    )
+    .any(|v| v.as_u64() == Some(429) || v.as_str() == Some("429"))
+        || [codex, &error["code"], &data["code"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .chain(
+                codex
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|variants| variants.keys())
+                    .map(String::as_str),
+            )
+            .chain(message)
+            .chain(extra)
+            .any(|s| {
+                let key: String = s
+                    .chars()
+                    .take(LIMIT)
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                [
+                    "ratelimit",
+                    "toomanyrequests",
+                    "usagelimit",
+                    "resourceexhausted",
+                    "quotaexceeded",
+                    "http429",
+                    "status429",
+                ]
+                .iter()
+                .any(|kind| key.contains(kind))
+            });
+    // A diagnostic carrying credential fields can repeat them in free text.
+    let sensitive = data
+        .as_object()
+        .is_some_and(|data| data.keys().any(|key| credential_key(key)));
+    let detail = if sensitive {
+        String::new()
+    } else {
+        lines(
+            [message, extra]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+        )
+        .filter(|detail| detail.lines().any(|line| line != REDACTED))
+        .map_or_else(String::new, |detail| display(&detail))
+    };
+    (rate_limited || will_retry || !detail.is_empty()).then_some(Event::PeerStatus {
+        detail,
+        rate_limited,
+        will_retry,
+    })
+}
+
+pub(super) fn publish_title<T>(r: &mut Rpc<'_, T>, value: &Value) -> Result<()> {
+    if let Some(title) = ["title", "name", "threadName"]
+        .into_iter()
+        .filter_map(|key| value.get(key))
+        .find_map(|title| {
+            if title.is_null() {
+                Some("")
+            } else {
+                title.as_str()
+            }
+        })
+    {
+        r.ui.emit(Event::TitleUpdated(
+            super::tools::lines([title]).unwrap_or_default(),
+        ))?;
+    }
+    Ok(())
 }
 
 pub(super) fn run<C: Client>(
@@ -370,6 +471,36 @@ pub(super) fn sessions(v: &Value, id: &str, name: &str) -> Vec<SessionSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_status_bounds_utf8_and_keeps_rate_signals_without_sensitive_detail() {
+        let limit = super::super::tools::LIMIT;
+        let text = "界".repeat(limit);
+        assert_eq!(
+            peer_status(&json!({"message":text}), false, str::to_owned),
+            Some(Event::PeerStatus {
+                detail: "界".repeat(limit / "界".len()),
+                rate_limited: false,
+                will_retry: false,
+            })
+        );
+        let error = json!({
+            "message": "Bearer secret",
+            "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}}
+        });
+        assert_eq!(
+            peer_status(&error, true, str::to_owned),
+            Some(Event::PeerStatus {
+                detail: String::new(),
+                rate_limited: true,
+                will_retry: true,
+            })
+        );
+        assert_eq!(
+            peer_status(&json!({"message":"token=secret"}), false, str::to_owned),
+            None
+        );
+    }
 
     #[test]
     fn ordinary_frames_keep_their_exact_limit() -> Result<()> {

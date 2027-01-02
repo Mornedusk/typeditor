@@ -15,7 +15,7 @@ mod timeline;
 mod tools;
 pub(super) use live::{Connection, Submission};
 pub(super) use review::{Comment, CommentEditor, Excerpt, Review};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use timeline::{ToolStep, TurnSegment};
 use typeditor_theme::contracts::{MotionKind, MotionTransition};
 
@@ -150,6 +150,7 @@ pub(super) struct Conversation {
     pub(super) math: math::MathCache,
     pub(super) images: images::ImageState,
     pub(super) followups: queue::FollowUps,
+    retry: VecDeque<(usize, live::RetryPrompt)>,
     selection_segment: Option<(usize, Option<usize>)>,
     pub(super) scroll: ListState,
 }
@@ -161,6 +162,7 @@ impl Default for Conversation {
             math: Default::default(),
             images: Default::default(),
             followups: Default::default(),
+            retry: VecDeque::new(),
             selection_segment: None,
             scroll: ListState::new(0, ListAlignment::Top, px(90.)),
         }
@@ -195,6 +197,9 @@ impl Turn {
 
 struct Flight {
     pending_submission: Option<live::Backup>,
+    retry: live::RetryPrompt,
+    retrying: bool,
+    accepted: bool,
 }
 #[derive(Default)]
 struct Message<R = Vec<cards::Request>> {
@@ -213,6 +218,7 @@ struct Message<R = Vec<cards::Request>> {
     // index, so quotes, tool cards, math plans and review anchors stay valid.
     divider_after: Option<SharedString>,
     unaccepted: bool,
+    retry_plain: bool,
 }
 
 impl<R> Message<R> {
@@ -231,6 +237,7 @@ impl<R> Message<R> {
             error: self.error,
             divider_after: self.divider_after,
             unaccepted: self.unaccepted,
+            retry_plain: self.retry_plain,
         }
     }
 }
@@ -295,6 +302,9 @@ impl Conversation {
     }
     pub fn running(&self) -> bool {
         !matches!(self.turn, Turn::Idle)
+    }
+    pub(in crate::shell) fn has_pending_followups(&self) -> bool {
+        !self.followups.is_empty()
     }
     pub fn waiting(&self) -> bool {
         matches!(self.turn, Turn::Streaming(_))
@@ -983,6 +993,25 @@ impl Workbench {
             .when_some(m.error.as_ref(), |d, e| {
                 d.child(div().text_color(rgb(ui.diagnostic_error)).child(e.clone()))
             })
+            .when(
+                m.retry_plain || chat.retry.iter().any(|(row, _)| *row == i),
+                |d| {
+                    let generation = self.live.generation;
+                    let label = self.t(K::AiRetry);
+                    let retry = self.can_retry_prompt().then_some(
+                        move |s: &mut Self, w: &mut Window, cx: &mut Cx| {
+                            s.retry_prompt(i, generation, w, cx);
+                        },
+                    );
+                    d.child(
+                        row().child(
+                            self.outlined_frame(("retry-turn", i), label.clone(), cx, retry)
+                                .debug_selector(move || format!("retry-turn-{i}"))
+                                .child(label),
+                        ),
+                    )
+                },
+            )
             .children(m.divider_after.iter().map(|label| {
                 let rule = || div().flex_1().h(px(1.)).bg(rgb(ui.border_subtle));
                 row()

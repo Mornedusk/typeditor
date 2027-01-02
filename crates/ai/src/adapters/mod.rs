@@ -13,6 +13,7 @@ pub use agy::AgyHarness;
 pub use codex::CodexHarness;
 pub use custom::CustomHarness;
 pub use dsh::DshHarness;
+pub use protocol::valid_session_id;
 
 use crate::{
     AiError, HarnessAdapter, HarnessProfile, LiveSession, ProbeCode, ProbeReport, ThinkingEffort,
@@ -36,6 +37,7 @@ fn profile_for(adapter: &dyn HarnessAdapter, builtin: bool) -> HarnessProfile {
         executable_path: None,
         working_dir: None,
         extra_args: Vec::new(),
+        mcp_servers: Vec::new(),
         default_model: String::new(),
         effort: ThinkingEffort::High,
         fast_mode: false,

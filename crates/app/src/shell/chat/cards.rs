@@ -158,7 +158,7 @@ impl Workbench {
                 let reduced = self.settings.reduce
                     || cx.reduce_motion()
                     || !w.is_visible()
-                    || !self.assistant.chat.streaming();
+                    || (!self.assistant.chat.streaming() && !self.live.compacting);
                 let spec = MotionTokens::standard().resolve(
                     MotionKind::Modal,
                     MotionPhase::Enter,

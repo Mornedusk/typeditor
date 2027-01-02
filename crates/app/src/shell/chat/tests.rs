@@ -5,6 +5,209 @@ use super::{
 use typeditor_ai::{SessionCommand as Cmd, SessionEvent as Ev, *};
 
 #[::core::prelude::v1::test]
+fn failed_turn_retry_click_replays_original_attachment_and_keeps_new_draft() {
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Hello");
+    let image = dir.0.join("retry.png");
+    ::image::RgbaImage::from_pixel(12, 12, ::image::Rgba([31, 61, 91, 255]))
+        .save(&image)
+        .expect("write image attachment");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.live.snapshot.caps.supports_images = true;
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Original", w, cx));
+            s.attach_reference(w, cx);
+            s.attach_chat_images(vec![image], w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| shell.update(cx, |s, cx| s.submit_prompt(false, w, cx)));
+    v.run_until_parked();
+    let original = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let original = s
+                .live
+                .test_commands
+                .as_ref()
+                .expect("test port")
+                .try_recv()
+                .expect("original prompt");
+            assert!(matches!(&original, Cmd::SendPrompt { prompt, images, .. }
+                if prompt.contains("@main.typ") && images.len() == 1));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(Ev::TitleUpdated("Peer title".into()), w, cx);
+            assert_eq!(s.live.snapshot.title.as_deref(), Some("Peer title"));
+            s.consume(
+                Ev::PeerStatus {
+                    detail: "Temporary limit".into(),
+                    rate_limited: true,
+                    will_retry: true,
+                },
+                w,
+                cx,
+            );
+            assert!(s.live.retry_notice.as_deref().is_some_and(|notice| {
+                notice.contains(&s.t(K::AiRateLimited)) && notice.contains("Temporary limit")
+            }));
+            assert!(s.assistant.chat.running());
+            s.consume(Ev::TextDelta("Partial reply".into()), w, cx);
+            assert!(s.live.retry_notice.is_none());
+            s.consume(
+                Ev::PeerStatus {
+                    detail: "Redacted peer failure".into(),
+                    rate_limited: false,
+                    will_retry: false,
+                },
+                w,
+                cx,
+            );
+            s.consume(Ev::Error(AiError::PeerError), w, cx);
+            assert_eq!(
+                s.assistant.chat.messages[0].error.as_deref(),
+                Some("Redacted peer failure")
+            );
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Another prompt", w, cx));
+            s.submit_prompt(false, w, cx);
+            original
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(
+                matches!(s.live.test_commands.as_ref().expect("test port").try_recv(),
+                Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "Another prompt")
+            );
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(Ev::Error(AiError::TurnFailed), w, cx);
+            assert_eq!(s.assistant.chat.retry.len(), 1);
+            assert!(s.assistant.chat.messages[1].retry_plain);
+            s.consume(Ev::Disconnected(None), w, cx);
+            assert_eq!(
+                s.live.error.as_deref(),
+                s.assistant.chat.messages[1].error.as_deref()
+            );
+            assert!(!s.can_retry_prompt());
+            assert!(s.can_reconnect_chat());
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Newer draft", w, cx));
+            s.test_live(w, cx);
+            s.live.snapshot.caps.supports_images = true;
+            s.notify_assistant(cx);
+        })
+    });
+    click_chat(&mut v, "retry-turn-0");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let rx = s.live.test_commands.as_ref().expect("test port");
+            assert_eq!(rx.try_recv().expect("retried prompt"), original);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(s.assistant.draft.read(cx).value(), "Newer draft");
+            assert!(s.assistant.chat.retry.is_empty());
+            assert!(s.assistant.chat.messages[1].retry_plain);
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            assert!(s.assistant.chat.retry.is_empty());
+            assert!(s.assistant.chat.messages[1].retry_plain);
+        })
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn requested_compaction_blocks_prompt_until_terminal_and_recovers_after_rejection() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("/compact", w, cx));
+            s.submit_prompt(false, w, cx);
+            assert!(matches!(
+                s.live.test_commands.as_ref().expect("test port").try_recv(),
+                Ok(Cmd::CompactSession)
+            ));
+            assert!(s.live.compacting);
+            assert!(!s.assistant.chat.running());
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(
+                Ev::Compaction {
+                    in_progress: true,
+                    summary: None,
+                },
+                w,
+                cx,
+            );
+            s.consume(
+                Ev::CommandError {
+                    option_id: None,
+                    message: AiError::RequestFailed,
+                },
+                w,
+                cx,
+            );
+            assert!(s.live.compacting);
+            assert_eq!(s.assistant.chat.scroll.item_count(), 1);
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Still editing", w, cx));
+            s.submit_prompt(false, w, cx);
+            assert!(
+                s.live
+                    .test_commands
+                    .as_ref()
+                    .expect("test port")
+                    .try_recv()
+                    .is_err()
+            );
+            assert_eq!(s.assistant.draft.read(cx).value(), "Still editing");
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("compaction-running-0-0").is_some());
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.consume(Ev::Compaction { in_progress: false, summary: Some("Summary".into()) }, w, cx);
+            assert!(s.live.compacting);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            assert!(!s.live.compacting);
+            assert!(matches!(&s.assistant.chat.messages[0].segments[0],
+                TurnSegment::Compaction(timeline::Compaction::Completed(Some(text))) if text.as_ref() == "Summary"));
+            assert!(s.live.send(Cmd::CompactSession, &s.tr));
+            assert!(matches!(s.live.test_commands.as_ref().expect("test port").try_recv(), Ok(Cmd::CompactSession)));
+            s.consume(Ev::CommandError { option_id: None, message: AiError::TurnBusy }, w, cx);
+            assert!(!s.live.compacting);
+            assert!(s.live.send(Cmd::CompactSession, &s.tr));
+            assert!(matches!(s.live.test_commands.as_ref().expect("test port").try_recv(), Ok(Cmd::CompactSession)));
+            s.consume(Ev::Compaction { in_progress: true, summary: None }, w, cx);
+            s.consume(Ev::CompactionInterrupted, w, cx);
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(!s.live.compacting);
+            assert_eq!(s.assistant.chat.messages.len(), 1);
+            s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(matches!(
+            shell.read(cx).live.test_commands.as_ref().expect("test port").try_recv(),
+            Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "Still editing"
+        ))
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
 fn compaction_renders_in_place_and_unfinished_rows_disappear_at_turn_end() {
     let _lane = WORKFLOW.lock();
     for cancelled in [false, true] {
@@ -885,11 +1088,14 @@ fn wave7_interactive_requests_review_and_vector_math() {
                 Ev::QuestionRequested(QuestionRequest {
                     request_id: "2".into(),
                     prompt: "Choose".into(),
-                    options: vec![QuestionOption {
-                        label: "choice".into(),
-                        value: "foo".into(),
-                        description: None,
-                    }],
+                    options: ["foo", "bar"]
+                        .into_iter()
+                        .map(|value| QuestionOption {
+                            label: value.into(),
+                            value: value.into(),
+                            description: None,
+                        })
+                        .collect(),
                     multi_select: true,
                     allow_custom: true,
                 }),
@@ -909,7 +1115,12 @@ fn wave7_interactive_requests_review_and_vector_math() {
     for id in ["request-0-0-0", "request-0-1-submit"] {
         assert_eq!(v.debug_bounds(id).unwrap().size.height, px(28.));
     }
-    for id in ["request-0-0-0", "request-0-1-0", "request-0-1-submit"] {
+    for id in [
+        "request-0-0-0",
+        "request-0-1-0",
+        "request-0-1-1",
+        "request-0-1-submit",
+    ] {
         click(&mut v, id)
     }
     for id in ["request-0-0-settled", "request-0-1-settled"] {
@@ -923,7 +1134,7 @@ fn wave7_interactive_requests_review_and_vector_math() {
             let command = rx.try_recv().unwrap();
             assert!(matches!(command,Cmd::RespondApproval{option_id,..} if option_id=="ok"));
             let command = rx.try_recv().unwrap();
-            assert!(matches!(command,Cmd::RespondQuestion{answers,..} if answers==["foo"]));
+            assert!(matches!(command,Cmd::RespondQuestion{answers,..} if answers==["foo", "bar"]));
             assert!(!s.assistant.chat.messages[0].requests[1].has_custom());
             s.consume(Ev::TextDelta(body.into()), w, cx);
             s.consume(Ev::TurnCompleted { session_id: None }, w, cx);

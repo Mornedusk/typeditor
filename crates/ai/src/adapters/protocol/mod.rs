@@ -26,7 +26,7 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -119,6 +119,7 @@ pub(super) fn open(
         .stderr(Stdio::null());
     let kind = profile.protocol;
     let name = profile.display_name.clone();
+    let approval_mode = profile.approval_mode;
     let (commands, incoming) = bounded(COMMAND_CAPACITY);
     let (events, receiver) = bounded(128);
     let (overflow, cancel) = bounded(1);
@@ -128,6 +129,7 @@ pub(super) fn open(
         events,
         cancel,
         pid: session.pid.clone(),
+        dropped: session.dropped.clone(),
         queued: VecDeque::new(),
         batch: None,
         thinking_open: false,
@@ -141,15 +143,53 @@ pub(super) fn open(
         .spawn(move || {
             let result = match kind {
                 ProtocolKind::Cli => raw_cli::run(&mut cmd, &mut ui, name),
-                ProtocolKind::Acp => jsonrpc::run(&mut cmd, &mut ui, root, acp::Acp::new(name)),
-                ProtocolKind::AppServerJsonl => {
-                    jsonrpc::run(&mut cmd, &mut ui, root, codex_app_server::Codex::default())
+                ProtocolKind::Acp => {
+                    jsonrpc::run(&mut cmd, &mut ui, root, acp::Acp::new(name, approval_mode))
                 }
+                ProtocolKind::AppServerJsonl => jsonrpc::run(
+                    &mut cmd,
+                    &mut ui,
+                    root,
+                    codex_app_server::Codex::new(approval_mode),
+                ),
             };
             ui.finish(result);
         })
         .map_err(|_| AiError::ThreadSpawn)?;
     Ok(session)
+}
+
+fn compaction<'a>(in_progress: bool, parts: impl IntoIterator<Item = &'a str>) -> Event {
+    let mut summary = CompactionSummary::default();
+    summary.extend(parts);
+    summary.event(in_progress)
+}
+
+#[derive(Default)]
+struct CompactionSummary {
+    text: String,
+    truncated: bool,
+}
+
+impl CompactionSummary {
+    fn extend<'a>(&mut self, parts: impl IntoIterator<Item = &'a str>) {
+        for part in parts {
+            if self.truncated {
+                break;
+            }
+            let prefix = tools::prefix(part, tools::LIMIT - self.text.len());
+            self.text.push_str(prefix);
+            self.truncated = prefix.len() < part.len();
+        }
+    }
+
+    fn event(&self, in_progress: bool) -> Event {
+        Event::Compaction {
+            in_progress,
+            summary: (!self.text.trim().is_empty())
+                .then(|| tools::replay_text(&self.text, self.truncated).into()),
+        }
+    }
 }
 
 enum Dispatch {
@@ -174,6 +214,7 @@ struct Ui {
     events: Sender<Event>,
     cancel: Receiver<()>,
     pid: Arc<AtomicU32>,
+    dropped: Arc<AtomicBool>,
     queued: VecDeque<Cmd>,
     batch: Option<(Instant, Event)>,
     thinking_open: bool,
@@ -449,6 +490,8 @@ impl Ui {
             Event::ThinkingCompleted => return self.complete_thinking(),
             Event::TextDelta(_)
             | Event::ToolActivity { .. }
+            | Event::Compaction { .. }
+            | Event::CompactionInterrupted
             | Event::ApprovalRequested(_)
             | Event::QuestionRequested(_)
             | Event::TurnStarted { .. }
@@ -661,9 +704,11 @@ fn event_heap_bytes(event: &Event) -> usize {
             session.session_id.capacity() + session.title.capacity() + optional(&session.updated_at)
         }),
         Event::HistoryLoaded(turns) => array(turns, history_turn_heap_bytes),
+        Event::Compaction { summary, .. } => optional(summary),
         Event::TurnStarted { turn_id } => optional(turn_id),
         Event::TurnCompleted { session_id } => optional(session_id),
         Event::SteerAccepted { turn_id } => turn_id.capacity(),
+        Event::ApprovalResolved { request_id } => request_id.capacity(),
         Event::CommandError { option_id, .. } => optional(option_id),
         Event::TextDelta(text) | Event::ThinkingDelta(text) => text.capacity(),
         Event::PlanUpdated(steps) => plan_heap_bytes(steps),
@@ -722,6 +767,7 @@ fn event_heap_bytes(event: &Event) -> usize {
                 })
         }
         Event::UsageUpdated(_)
+        | Event::CompactionInterrupted
         | Event::ThinkingCompleted
         | Event::TurnCancelled
         | Event::SteerRejected(_)
@@ -917,6 +963,7 @@ impl OutputSpill {
 fn with_process(
     cmd: &mut Command,
     pid: Arc<AtomicU32>,
+    dropped: Arc<AtomicBool>,
     run: impl FnOnce(Pipes) -> Result<()>,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -943,6 +990,9 @@ fn with_process(
             .name("harness-writer".into())
             .spawn_scoped(scope, move || {
                 for data in writes {
+                    if dropped.load(Ordering::Acquire) {
+                        break;
+                    }
                     if stdin.write_all(&data).and_then(|_| stdin.flush()).is_err() {
                         return errors.send(Output::WriteFailed);
                     }
@@ -1051,6 +1101,7 @@ mod tests {
                 events,
                 cancel,
                 pid: Arc::default(),
+                dropped: Arc::default(),
                 queued: VecDeque::new(),
                 batch: None,
                 thinking_open: false,
@@ -1078,6 +1129,27 @@ mod tests {
                 Ok(Ok(Dispatch::Command(Cmd::ListSessions)))
             ));
         });
+    }
+
+    #[test]
+    fn compaction_bounds_utf8_and_charges_the_retained_event() {
+        let prefix = "x".repeat(tools::LIMIT - 1);
+        let event = compaction(false, [prefix.as_str(), "章"]);
+        assert_eq!(event_heap_bytes(&event), prefix.len());
+        assert_eq!(
+            event,
+            Event::Compaction {
+                in_progress: false,
+                summary: Some(prefix),
+            }
+        );
+        assert_eq!(
+            compaction(false, ["api", "Key=hidden"]),
+            Event::Compaction {
+                in_progress: false,
+                summary: Some("[REDACTED]".into()),
+            }
+        );
     }
 
     #[test]

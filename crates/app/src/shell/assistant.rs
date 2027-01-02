@@ -13,6 +13,8 @@ const PANEL_INSET: f32 = typeditor_theme::contracts::PANE_PADDING_X;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
 const CARD_PADDING: f32 = 6.;
+// The build Stop red gives the white glyph 4.6:1 and clears 3:1 on dark elevated.
+const STOP_FILL: u32 = 0xC64C56;
 
 #[derive(Clone, Copy)]
 enum ComposerAction {
@@ -910,6 +912,66 @@ impl Workbench {
         }
     }
 
+    fn composer_button(
+        &self,
+        id: &'static str,
+        label: String,
+        action: ComposerAction,
+        enabled: bool,
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
+        let ui = self.ui();
+        let mode = self.theme.mode();
+        let colors = mode.surfaces();
+        let stopping = matches!(action, ComposerAction::Stop);
+        let fill = if stopping { STOP_FILL } else { colors.primary };
+        row()
+            .id(id)
+            .map(|d| keyboard_focus(d, mode))
+            .size(px(ICON_BUTTON))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded(px(TAB_RADIUS))
+            .icon_hint(label)
+            .child(icon(
+                if stopping { "stop" } else { "send" },
+                14.,
+                if enabled {
+                    colors.primary_button_fg
+                } else {
+                    ui.text_muted
+                },
+            ))
+            .when(!enabled, |d| {
+                d.bg(rgb(ui.bg_elevated))
+                    .border_color(rgb(ui.border_subtle))
+                    .aria_description(self.t(K::Disabled))
+            })
+            .when(enabled, |d| {
+                d.bg(rgb(fill))
+                    .when(!stopping, |d| {
+                        d.hover(move |d| d.bg(rgb(colors.primary_hover)))
+                            .active(move |d| d.bg(rgb(colors.primary_pressed)))
+                    })
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation()
+                    })
+                    .on_click(cx.listener(move |s, _: &ClickEvent, w, cx| {
+                        cx.stop_propagation();
+                        match action {
+                            ComposerAction::Stop => s.stop_turn(cx),
+                            ComposerAction::Send if s.can_submit_composer(cx) => {
+                                s.submit_prompt(false, w, cx)
+                            }
+                            _ => {}
+                        }
+                    }))
+            })
+    }
+
     fn composer_actions(&self, width: f32, cx: &mut Cx) -> Div {
         let usage = self.live.snapshot.usage;
         let running = self.assistant.chat.running();
@@ -976,36 +1038,22 @@ impl Workbench {
                     .aria_label(attach.clone())
                     .tooltip(move |w, cx| Tooltip::new(attach.clone()).build(w, cx)),
             )
+            .child(spacer())
             .child(ComposerControls {
                 owner: cx.weak_entity(),
                 width: controls,
             })
-            .child(spacer())
             .when_some(usage, |d, u| d.child(self.usage_pill(u)))
             .when(secondary_stop, |d| {
-                let enabled = self.can_stop();
                 d.child(
-                    self.outlined_frame(
+                    self.composer_button(
                         "stop-chat",
-                        "",
+                        stop_label.clone(),
+                        ComposerAction::Stop,
+                        self.can_stop(),
                         cx,
-                        enabled
-                            .then_some(|s: &mut Self, _: &mut Window, cx: &mut Cx| s.stop_turn(cx)),
                     )
-                    .debug_selector(|| "stop-chat".into())
-                    .size(px(ICON_BUTTON))
-                    .p_0()
-                    .rounded(px(TAB_RADIUS))
-                    .icon_hint(stop_label.clone())
-                    .child(icon(
-                        "stop",
-                        14.,
-                        if enabled {
-                            self.ui().text_secondary
-                        } else {
-                            self.ui().text_muted
-                        },
-                    )),
+                    .debug_selector(|| "stop-chat".into()),
                 )
             })
             .child(if matches!(action, ComposerAction::Copy) {
@@ -1021,36 +1069,16 @@ impl Workbench {
                 .bg(rgb(self.ui().bg_editor))
             } else {
                 let enabled = self.can_send_or_stop(cx);
-                let (id, glyph, label) = match action {
-                    ComposerAction::Stop => ("primary-stop-chat", "stop", stop_label),
+                let (id, label) = match action {
+                    ComposerAction::Stop => ("primary-stop-chat", stop_label),
                     ComposerAction::Send if running && self.can_steer() => {
-                        ("send-chat", "send", self.t(K::ChatSteer))
+                        ("send-chat", self.t(K::ChatSteer))
                     }
-                    ComposerAction::Send if running => ("send-chat", "send", self.t(K::ChatQueue)),
-                    _ => ("send-chat", "send", self.t(K::Send)),
+                    ComposerAction::Send if running => ("send-chat", self.t(K::ChatQueue)),
+                    _ => ("send-chat", self.t(K::Send)),
                 };
-                self.primary_action_if(
-                    id,
-                    "",
-                    glyph,
-                    cx,
-                    // Bind the rendered intent. A stale Stop click after
-                    // cancellation must never become a new Send.
-                    enabled.then_some(
-                        move |s: &mut Self, w: &mut Window, cx: &mut Cx| match action {
-                            ComposerAction::Stop => s.stop_turn(cx),
-                            ComposerAction::Send if s.can_submit_composer(cx) => {
-                                s.submit_prompt(false, w, cx)
-                            }
-                            _ => {}
-                        },
-                    ),
-                )
-                .debug_selector(|| "send-chat".into())
-                .size(px(ICON_BUTTON))
-                .p_0()
-                .rounded(px(TAB_RADIUS))
-                .icon_hint(label)
+                self.composer_button(id, label, action, enabled, cx)
+                    .debug_selector(|| "send-chat".into())
             })
     }
 
@@ -1522,6 +1550,144 @@ fn running_composer_keeps_send_and_stop_accessible_at_minimum_width() {
     assert!(v.debug_bounds("queued-0").is_some());
     assert!(v.debug_bounds("stop-chat").is_none());
     app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn composer_paints_accessible_send_and_stop_in_both_themes() {
+    use gpui::{InputEvent as _, KeyUpEvent, Keystroke};
+    use typeditor_ai::{SessionCommand, SessionEvent};
+
+    let luminance = |color: u32| {
+        let linear = |shift: u32| {
+            let c = f64::from((color >> shift) & 255) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    };
+    let contrast = |a, b| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let assert_paint = |v: &mut VisualTestContext, fill: u32, edge: Option<u32>| {
+        let bounds = v.debug_bounds("send-chat").unwrap();
+        v.update(|w, _| {
+            let bounds = w.pixel_snap_bounds(bounds).scale(w.scale_factor());
+            let quads = w.painted_quads();
+            assert!(
+                quads
+                    .iter()
+                    .any(|q| { q.bounds == bounds && q.background == rgb(fill).into() }),
+                "missing composer fill {fill:06x} at {bounds:?}"
+            );
+            let mut strokes = quads
+                .iter()
+                .filter(|q| q.bounds == bounds && q.border_color.a > 0.);
+            if let Some(edge) = edge {
+                assert!(
+                    strokes.clone().any(|q| q.border_color == rgb(edge).into()),
+                    "missing composer stroke {edge:06x} on {fill:06x}"
+                );
+            } else {
+                assert_eq!(
+                    strokes.clone().count(),
+                    0,
+                    "unexpected stroke on {fill:06x}"
+                );
+            }
+            assert!(!strokes.any(|q| q.border_color == rgb(0xffffff).into()));
+        });
+        bounds
+    };
+    let activate = |v: &mut VisualTestContext| {
+        v.simulate_keystrokes("enter");
+        v.update(|w, cx| {
+            w.dispatch_event(
+                KeyUpEvent {
+                    keystroke: Keystroke::parse("enter").unwrap(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        v.run_until_parked();
+    };
+
+    let _lane = tests::WORKFLOW.lock();
+    for light in [false, true] {
+        let (_dir, app, mut v, shell) = tests::project_window("Hello");
+        let (ui, colors) = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.settings.light = light;
+                s.apply_settings(w, cx);
+                s.assistant.open = true;
+                cx.notify();
+                (s.ui(), s.theme.mode().surfaces())
+            })
+        });
+        v.run_until_parked();
+        let send = assert_paint(&mut v, ui.bg_elevated, Some(ui.border_subtle));
+        assert!(contrast(ui.text_muted, ui.bg_elevated) >= 4.5);
+        for fill in [
+            colors.primary,
+            colors.primary_hover,
+            colors.primary_pressed,
+            STOP_FILL,
+        ] {
+            assert!(
+                contrast(colors.primary_button_fg, fill) >= 4.5,
+                "{fill:06x}"
+            );
+        }
+        assert!(contrast(STOP_FILL, ui.bg_elevated) >= 3.);
+
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant
+                    .draft
+                    .update(cx, |d, cx| d.insert("First", w, cx));
+                w.focus(&s.assistant.draft.focus_handle(cx), cx);
+                cx.notify();
+            });
+        });
+        v.run_until_parked();
+        assert_paint(&mut v, colors.primary, None);
+        v.simulate_mouse_move(send.center(), None, Default::default());
+        v.run_until_parked();
+        assert_paint(&mut v, colors.primary_hover, None);
+        tab_to_painted_focus(&mut v, "send-chat", colors.focus, "tab");
+        assert_paint(&mut v, colors.primary, Some(colors.focus));
+        activate(&mut v);
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(matches!(
+                    s.live.test_commands.as_ref().unwrap().try_recv(),
+                    Ok(SessionCommand::SendPrompt { prompt, .. }) if prompt == "First"
+                ));
+                s.consume(SessionEvent::TurnStarted { turn_id: None }, w, cx);
+                w.focus(&s.assistant.draft.focus_handle(cx), cx);
+                cx.notify();
+            });
+        });
+        v.run_until_parked();
+        assert_paint(&mut v, STOP_FILL, None);
+        tab_to_painted_focus(&mut v, "send-chat", colors.focus, "tab");
+        assert_paint(&mut v, STOP_FILL, Some(colors.focus));
+        activate(&mut v);
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.assistant.chat.cancelling());
+            assert_eq!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(SessionCommand::CancelTurn)
+            );
+        });
+        app.quit();
+    }
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

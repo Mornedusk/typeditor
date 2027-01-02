@@ -124,7 +124,7 @@ fn acp_file_reads_preserve_utf8_and_original_line_endings() -> io::Result<()> {
     assert_eq!(frames[0]["method"], "initialize");
     assert_eq!(
         frames[0]["params"]["clientCapabilities"],
-        json!({"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false})
+        json!({"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false,"session":{"compaction":{}}})
     );
     for (frame, (id, content)) in frames[2..6].iter().zip([
         ("whole", EXISTING),

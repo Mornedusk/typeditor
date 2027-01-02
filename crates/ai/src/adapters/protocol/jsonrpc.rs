@@ -30,6 +30,14 @@ pub(super) trait Client {
         pending: Self::Pending,
         result: Option<&Value>,
     ) -> Result<()>;
+    fn response_error(
+        &mut self,
+        r: &mut Rpc<Self::Pending>,
+        pending: Self::Pending,
+        _code: Option<i64>,
+    ) -> Result<()> {
+        self.response(r, pending, None)
+    }
     fn incoming(
         &mut self,
         r: &mut Rpc<Self::Pending>,
@@ -89,6 +97,12 @@ impl<T> Rpc<'_, T> {
     pub fn reply(&self, id: &RpcId, result: Value) -> Result<()> {
         self.write(json!({"id":id,"result":result}))
     }
+    pub fn reply_approval(&self, id: &RpcId, result: Value) -> Result<()> {
+        if self.ui.dropped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Fault::Stop);
+        }
+        self.reply(id, result)
+    }
     pub fn reject(&self, id: &RpcId) -> Result<()> {
         self.reject_with(id, -32601, "Method not supported")
     }
@@ -119,12 +133,11 @@ impl<T> Rpc<'_, T> {
         }
         let id = v["id"].as_u64().ok_or(INVALID)?;
         if let Some(req) = self.pending.remove(&id) {
-            let result = if v["error"].is_null() {
-                v.get("result")
+            if v["error"].is_null() {
+                c.response(self, req, v.get("result"))?;
             } else {
-                None
-            };
-            c.response(self, req, result)?;
+                c.response_error(self, req, v["error"]["code"].as_i64())?;
+            }
         }
         Ok(())
     }
@@ -139,7 +152,7 @@ pub(super) fn run<C: Client>(
     let cwd = root
         .to_str()
         .ok_or(Fault::Local(AiError::InvalidProjectEncoding))?;
-    with_process(cmd, ui.pid.clone(), |pipes| {
+    with_process(cmd, ui.pid.clone(), ui.dropped.clone(), |pipes| {
         let mut r = Rpc {
             ui,
             cwd,
@@ -294,7 +307,7 @@ pub(super) enum RpcId {
     Str(String),
 }
 impl RpcId {
-    fn parse(id: &Value) -> Result<Self> {
+    pub(super) fn parse(id: &Value) -> Result<Self> {
         match id {
             Value::String(s) => Ok(Self::Str(s.clone())),
             Value::Number(n) => n.as_i64().map(Self::Num).ok_or(INVALID),

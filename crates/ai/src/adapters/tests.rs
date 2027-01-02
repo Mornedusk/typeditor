@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigName,
+    AiError, ApprovalAction, ApprovalMode, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigName,
     DetectedInstallation, FileEditRecord, HarnessCapabilities, HistorySegment, HistoryTurn,
     PlanStep, PlanStepStatus, ProbeCode, ProtocolKind, ToolKind, ToolLocation,
 };
@@ -14,6 +14,12 @@ mod file_edits;
 mod file_system;
 mod history;
 mod multimodal;
+mod permissions;
+
+fn ask(mut profile: HarnessProfile) -> HarnessProfile {
+    profile.approval_mode = ApprovalMode::Ask;
+    profile
+}
 
 pub(super) struct TempDir(pub(super) PathBuf);
 
@@ -750,11 +756,7 @@ fn acp_tool_credentials_and_safe_text() -> io::Result<()> {
             check_tool_case(event, command, true);
         }
     }
-    for expected in [
-        "Bea\nBea",
-        "[REDACTED]\n[REDACTED]",
-        "[REDACTED]\n[REDACTED]",
-    ] {
+    for expected in ["Bea", "[REDACTED]", "[REDACTED]"] {
         assert!(
             matches!(tool_snapshot(&s,"split",false)?, E::ToolActivity {output:Some(o),..} if o==expected)
         );
@@ -1258,7 +1260,7 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
     let dir = TempDir::new()?;
     let s = peer(
         &dir,
-        DshHarness.default_profile(),
+        ask(DshHarness.default_profile()),
         r#"
 >
 {"id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"test"},"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{}}}}}
@@ -1399,7 +1401,7 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
     let dir = TempDir::new()?;
     let s = peer(
         &dir,
-        CodexHarness.default_profile(),
+        ask(CodexHarness.default_profile()),
         r#"
 >
 {"id":1,"result":{"userAgent":"test"}}
@@ -1690,8 +1692,9 @@ fn codex_cancel_before_confirmation_interrupts_once_and_reuses_connection() -> i
 {{"id":{id},{outcome}}}
 >"#, id + 1).expect("write to String");
     }
+    let unrestricted = CODEX_AUDIT_THREAD.replace(r#"{"allowedSandboxModes":[]}"#, "null");
     let steps = format!(
-        "{CODEX_AUDIT_THREAD}{failures}{}",
+        "{unrestricted}{failures}{}",
         r#"
 >
 {"id":"cancel","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"first","command":"cancelled"}}
@@ -1738,6 +1741,7 @@ fn codex_cancel_before_confirmation_interrupts_once_and_reuses_connection() -> i
     let frames = trace(&dir, &s)?;
     for (start, id) in [(6, json!(6)), (9, json!(8)), (12, json!("cancel"))] {
         assert_rpc_methods(&frames[start..start + 2], &["turn/start", "thread/list"]);
+        assert_eq!(frames[start]["params"]["approvalPolicy"], "never");
         assert_eq!(frames[start + 2], audit_rejection(id));
     }
     assert_rpc_methods(
@@ -2089,7 +2093,7 @@ fn codex_failed_interrupt_preserves_active_approval_and_resumes_streaming() -> i
     );
     steps.push_str(&audit_finish_steps(8, "next"));
     steps.push_str(&audit_list_steps(9));
-    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    let s = peer(&dir, ask(CodexHarness.default_profile()), &steps)?;
     audit_connected(&s, "thread")?;
     let accept = audit_cancel_active_approval(&s)?;
     assert_eq!(next(&s)?, E::InterruptRejected(AiError::RequestFailed));
@@ -2125,7 +2129,7 @@ fn codex_accepted_interrupt_expires_active_approval_before_completion() -> io::R
     );
     steps.push_str(&audit_finish_steps(10, "next"));
     steps.push_str(&audit_list_steps(11));
-    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    let s = peer(&dir, ask(CodexHarness.default_profile()), &steps)?;
     audit_connected(&s, "thread")?;
     let accept = audit_cancel_active_approval(&s)?;
     // The first list follows the interrupt acknowledgement, with the turn still active.
@@ -2319,7 +2323,7 @@ fn codex_audit_regression_replays_current_frames_after_retirement_saturation() -
     steps.push_str(&audit_approval_steps(approval_id, "approval", &stale));
     steps.push_str(&audit_switch_steps(approval_id + 4));
     steps.push_str(&audit_approval_steps(approval_id + 6, "reopened", &stale));
-    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    let s = peer(&dir, ask(CodexHarness.default_profile()), &steps)?;
     audit_connected(&s, "thread")?;
     let pid = s.pid().expect("live Codex peer");
     for index in 0..COMPLETED_TURNS {
@@ -2947,7 +2951,7 @@ fn codex_empty_catalog_typed_ids_and_patch_completion() -> io::Result<()> {
     let dir = TempDir::new()?;
     let s = peer(
         &dir,
-        CodexHarness.default_profile(),
+        ask(CodexHarness.default_profile()),
         r#"
 >
 {"id":1,"result":{}}

@@ -734,7 +734,19 @@ fn assert_composer(v: &mut gpui::VisualTestContext) {
             "{selector} {b:?} after {end:?} in {footer:?}"
         );
         if selector == "assistant-model" {
-            assert_eq!(b.left() - end, px(super::assistant::GAP));
+            let gap = px(super::assistant::GAP);
+            let attach = v.debug_bounds("attach-current").unwrap();
+            let last_control = ["assistant-more", "assistant-fast", "assistant-effort"]
+                .into_iter()
+                .find_map(|id| v.debug_bounds(id))
+                .unwrap_or(b);
+            let next_control = ["chat-usage", "stop-chat", "send-chat", "copy-fallback"]
+                .into_iter()
+                .find_map(|id| v.debug_bounds(id))
+                .unwrap();
+            assert_eq!(attach.left(), footer.left());
+            assert_eq!(next_control.left() - last_control.right(), gap);
+            assert!(b.left() - attach.right() >= gap);
         }
         if selector == "send-chat" {
             assert_eq!(b.right(), footer.right());

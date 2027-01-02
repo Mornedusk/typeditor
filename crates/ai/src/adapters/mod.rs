@@ -39,6 +39,7 @@ fn profile_for(adapter: &dyn HarnessAdapter, builtin: bool) -> HarnessProfile {
         default_model: String::new(),
         effort: ThinkingEffort::High,
         fast_mode: false,
+        approval_mode: Default::default(),
         enabled: true,
         builtin,
     }

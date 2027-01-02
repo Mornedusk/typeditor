@@ -31,7 +31,7 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
                     continue;
                 }
                 let body = compose(prompt, prior_context, contexts, quotes);
-                match with_process(cmd, ui.pid.clone(), |pipes| {
+                match with_process(cmd, ui.pid.clone(), ui.dropped.clone(), |pipes| {
                     ui.emit(Event::TurnStarted { turn_id: None })?;
                     turn(pipes, ui, body)
                 }) {

@@ -247,6 +247,7 @@ impl Connection {
                     && a.executable_path == b.executable_path
                     && a.working_dir == b.working_dir
                     && a.extra_args == b.extra_args
+                    && a.approval_mode == b.approval_mode
             }
             (None, None) => true,
             _ => false,
@@ -1117,8 +1118,16 @@ impl Workbench {
         let is_request = matches!(&event, Ev::ApprovalRequested(_) | Ev::QuestionRequested(_));
         let f = match &mut chat.turn {
             Turn::Streaming(f) => f,
-            // Requests already in the FIFO can reach the UI after Stop.
-            Turn::Cancelling(f) if is_request => f,
+            // Requests and their resolutions can reach the UI after Stop.
+            Turn::Cancelling(f)
+                if is_request
+                    || matches!(
+                        event,
+                        Ev::CompactionInterrupted | Ev::ApprovalResolved { .. }
+                    ) =>
+            {
+                f
+            }
             _ => return,
         };
         let Some(m) = chat.messages.last_mut() else {
@@ -1127,7 +1136,10 @@ impl Workbench {
         let prior_cards = m.requests.len();
         if is_request
             || matches!(&event, Ev::TextDelta(s)|Ev::ThinkingDelta(s) if !s.is_empty())
-            || matches!(&event, Ev::ToolActivity { .. } | Ev::PlanUpdated(_))
+            || matches!(
+                &event,
+                Ev::ToolActivity { .. } | Ev::PlanUpdated(_) | Ev::Compaction { .. }
+            )
         {
             if let Some(backup) = f.pending_submission.take() {
                 retire(backup, cx);
@@ -1144,8 +1156,13 @@ impl Workbench {
             | Ev::TextDelta(_)
             | Ev::ToolActivity { .. }
             | Ev::PlanUpdated(_) => m.observe(event, Instant::now()),
+            Ev::Compaction { .. } => m.observe(event, cx.background_executor().now()),
+            Ev::CompactionInterrupted => m.observe(event, Instant::now()),
             Ev::ApprovalRequested(r) => {
                 cards::Request::approval(&mut m.requests, self.live.generation, r)
+            }
+            Ev::ApprovalResolved { request_id } => {
+                cards::Request::resolve_approval(&mut m.requests, self.live.generation, &request_id)
             }
             Ev::QuestionRequested(r) => cards::Request::question(
                 &mut m.requests,

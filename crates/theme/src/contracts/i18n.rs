@@ -890,6 +890,17 @@ catalog! {
     BibExpectedValue => ("缺少字段值", "Expected a field value"),
     BibUnterminatedBrace => ("字段值的花括号未闭合", "Unterminated braced value"),
     BibUnterminatedQuote => ("字段值的引号未闭合", "Unterminated quoted value"),
+
+    // AI overhaul keys
+    AiApprovalMode => ("权限模式", "Approval mode"),
+    AiFullAccess => ("完全权限 (默认)", "Full access (default)"),
+    AiAsk => ("每次询问", "Ask each time"),
+    AiToolCompleted => ("已完成", "Completed"),
+    AiToolRunning => ("运行中", "Running"),
+    AiToolFailed => ("失败", "Failed"),
+    AiCompactionRunning => ("正在压缩上下文…", "Compacting context…"),
+    AiCompactionCompleted => ("上下文已压缩", "Context compacted"),
+    AiThought => ("已思考", "Thought"),
 }
 
 pub trait Translator: Send + Sync {

@@ -238,7 +238,7 @@ fn codex_records_only_authoritative_completed_file_changes() -> io::Result<()> {
         writeln!(steps, "{frame}").expect("write to String");
     }
 
-    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    let s = peer(&dir, ask(CodexHarness.default_profile()), &steps)?;
     begin_tool_turn(&s)?;
     audit_completed(&s)?;
     send(&s, prompt("edit chapters"))?;

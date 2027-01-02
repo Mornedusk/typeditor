@@ -5,6 +5,119 @@ use super::{
 use typeditor_ai::{SessionCommand as Cmd, SessionEvent as Ev, *};
 
 #[::core::prelude::v1::test]
+fn compaction_renders_in_place_and_unfinished_rows_disappear_at_turn_end() {
+    let _lane = WORKFLOW.lock();
+    for cancelled in [false, true] {
+        let (_dir, app, mut v, shell) = project_window("Hi");
+        start(&mut v, &shell);
+        let compaction = |in_progress, summary: Option<&str>| Ev::Compaction {
+            in_progress,
+            summary: summary.map(str::to_owned),
+        };
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.settings.reduce = true;
+                s.consume(Ev::TextDelta("前文".into()), w, cx);
+                s.consume(compaction(true, None), w, cx);
+                s.consume(compaction(true, None), w, cx);
+                s.consume(Ev::TextDelta("后文".into()), w, cx);
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("compaction-running-0-1").is_some());
+        assert!(v.debug_bounds("compaction-completed-0-1").is_none());
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                if cancelled {
+                    s.consume(Ev::CompactionInterrupted, w, cx);
+                    assert!(s.assistant.chat.streaming());
+                    assert!(matches!(
+                        s.assistant.chat.messages[0].segments[1],
+                        TurnSegment::Compaction(timeline::Compaction::Interrupted)
+                    ));
+                    s.consume(compaction(false, None), w, cx);
+                    s.consume(Ev::TurnCancelled, w, cx);
+                } else {
+                    s.consume(compaction(false, None), w, cx);
+                    s.consume(compaction(false, Some("摘要 📝")), w, cx);
+                    s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+                }
+                // A replay after the terminal event must never add a row.
+                s.consume(compaction(true, None), w, cx);
+                s.consume(compaction(false, Some("过时")), w, cx);
+                let message = &s.assistant.chat.messages[0];
+                let [TurnSegment::Prose(before), TurnSegment::Compaction(state), TurnSegment::Prose(after)] =
+                    message.segments.as_slice()
+                else {
+                    panic!("expected one compaction between the two prose segments");
+                };
+                assert_eq!(before.display().as_ref(), "前文");
+                assert_eq!(after.display().as_ref(), "后文");
+                assert!(if cancelled {
+                    matches!(state, timeline::Compaction::Interrupted)
+                } else {
+                    matches!(state, timeline::Compaction::Completed(Some(summary)) if summary.as_ref() == "摘要 📝")
+                });
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("compaction-running-0-1").is_none());
+        assert_eq!(
+            v.debug_bounds("compaction-completed-0-1").is_some(),
+            !cancelled
+        );
+        app.quit();
+    }
+}
+
+#[::core::prelude::v1::test]
+fn expanded_ai_disclosures_only_paint_a_background_on_hover() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    start(&mut v, &shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.reduce = true;
+            s.consume(Ev::ThinkingDelta("Check the heading".into()), w, cx);
+            s.consume(Ev::TextDelta("Here is the reply".into()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    click_chat(&mut v, "worked-0-0");
+    click_chat(&mut v, "thinking-0-0");
+    assert!(v.debug_bounds("reasoning-0-0").is_some());
+    for selector in ["worked-0-0", "thinking-0-0"] {
+        let bounds = v.debug_bounds(selector).expect(selector);
+        for hovered in [true, false] {
+            let pointer = if hovered {
+                bounds.center()
+            } else {
+                point(px(0.), px(0.))
+            };
+            v.simulate_mouse_move(pointer, None, Default::default());
+            v.run_until_parked();
+            v.update(|w, cx| {
+                let theme = &shell.read(cx).theme;
+                let rect = w.pixel_snap_bounds(bounds).scale(w.scale_factor());
+                let quads = w.painted_quads();
+                let paints = |color| {
+                    quads
+                        .iter()
+                        .any(|quad| quad.bounds == rect && quad.background == rgb(color).into())
+                };
+                assert_eq!(paints(theme.toolbar_hover_bg()), hovered, "{selector}");
+                assert!(!paints(theme.selected_bg()), "{selector}");
+            });
+        }
+    }
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
 fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
@@ -5313,7 +5426,7 @@ fn display_math_preserves_the_left_edge_and_centers_short_expressions() {
 }
 
 #[::core::prelude::v1::test]
-fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
+fn composer_effort_menu_has_a_noninteractive_heading_and_choice_descriptions() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
     v.update(|w, cx| {
@@ -5321,10 +5434,10 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
             s.assistant.open = true;
             s.settings.assistant_width = Some(540.);
             let choices = [
-                ("allow_all", "Default", None),
-                ("custom", "Plan", None),
-                ("mode_3", "Other", Some("Harness-provided description")),
-                ("mode_4", "自动", Some("  ")),
+                ("medium", "Default", None),
+                ("high", "High", None),
+                ("custom", "Other", Some("Harness-provided description")),
+                ("auto", "自动", Some("  ")),
             ]
             .into_iter()
             .map(|(value, name, description)| ConfigChoice {
@@ -5335,20 +5448,36 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
             })
             .collect();
             s.consume(
-                Ev::ConfigOptionsUpdated(vec![ConfigOption {
-                    name: ConfigName::Mode,
-                    id: "mode".into(),
-                    category: ConfigCategory::Mode,
-                    choices,
-                    current_value: "allow_all".into(),
-                }]),
+                Ev::ConfigOptionsUpdated(vec![
+                    ConfigOption {
+                        name: ConfigName::Peer("Reasoning".into()),
+                        id: "effort".into(),
+                        category: ConfigCategory::ThoughtLevel,
+                        choices,
+                        current_value: "medium".into(),
+                    },
+                    ConfigOption {
+                        name: ConfigName::Mode,
+                        id: "mode".into(),
+                        category: ConfigCategory::Mode,
+                        choices: vec![ConfigChoice {
+                            label: ChoiceLabel::Peer("Default".into()),
+                            value: "allow_all".into(),
+                            group: None,
+                            description: None,
+                        }],
+                        current_value: "allow_all".into(),
+                    },
+                ]),
                 w,
                 cx,
             );
             cx.notify();
         })
     });
-    click_chat(&mut v, "assistant-mode");
+    v.run_until_parked();
+    assert!(v.debug_bounds("assistant-mode").is_none());
+    click_chat(&mut v, "assistant-effort");
     let heading = v.debug_bounds("menu-heading-0").unwrap();
     let label = v.debug_bounds("menu-heading-label-0").unwrap();
     assert_eq!(label.left(), heading.left() + px(8.));
@@ -5367,8 +5496,8 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
         assert_eq!(
             rx.try_recv().unwrap(),
             Cmd::SetConfigOption {
-                option_id: "mode".into(),
-                value: "custom".into()
+                option_id: "effort".into(),
+                value: "high".into()
             }
         );
     });

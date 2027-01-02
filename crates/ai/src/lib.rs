@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 pub mod adapters;
@@ -139,6 +139,14 @@ pub struct HarnessCapabilities {
     pub supports_model_selection: bool,
 }
 
+/// Controls how a live harness session handles approval requests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalMode {
+    #[default]
+    FullAccess,
+    Ask,
+}
+
 /// Multiple named profiles can share the same adapter implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessProfile {
@@ -157,6 +165,8 @@ pub struct HarnessProfile {
     pub effort: ThinkingEffort,
     #[serde(default)]
     pub fast_mode: bool,
+    #[serde(skip)]
+    pub approval_mode: ApprovalMode,
     pub enabled: bool,
     pub builtin: bool,
 }
@@ -549,6 +559,11 @@ pub enum SessionEvent {
     /// One replay snapshot in transcript order, emitted only for nonempty history.
     HistoryLoaded(Vec<HistoryTurn>),
     UsageUpdated(ContextUsage),
+    Compaction {
+        in_progress: bool,
+        summary: Option<String>,
+    },
+    CompactionInterrupted,
     TurnStarted {
         turn_id: Option<String>,
     },
@@ -581,6 +596,9 @@ pub enum SessionEvent {
     /// Source data for a file change reported by the adapter.
     FileEdited(Box<FileEditRecord>),
     ApprovalRequested(ApprovalRequest),
+    ApprovalResolved {
+        request_id: String,
+    },
     QuestionRequested(QuestionRequest),
     TurnCompleted {
         session_id: Option<String>,
@@ -656,6 +674,7 @@ pub struct LiveSession {
     events: Option<Receiver<SessionEvent>>,
     cancel: Sender<()>,
     pid: Arc<AtomicU32>,
+    dropped: Arc<AtomicBool>,
 }
 
 impl LiveSession {
@@ -672,6 +691,7 @@ impl LiveSession {
             events: Some(events),
             cancel,
             pid: Arc::default(),
+            dropped: Arc::default(),
         }
     }
 
@@ -705,6 +725,7 @@ impl LiveSession {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
         // Closing both senders on drop also wakes a backpressured worker.
         drop(self.commands.try_send(SessionCommand::Shutdown));
     }

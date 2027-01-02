@@ -342,7 +342,7 @@ mod tests {
         history.user_message_parts(["", "steer", "ed"].into_iter());
         history.tool(Some("tool"), true, |call| {
             call.acp_output(&json!("zation: example-secret"));
-            call.acp_content(["more output"].into_iter());
+            call.acp_content([&json!("more output")].into_iter());
         });
         history.tool(Some("tool"), false, |call| call.exit_code = Some(0));
         for id in [None, Some("sk-example")] {
@@ -368,7 +368,8 @@ mod tests {
             panic!("unexpected first turn: {first:?}");
         };
         assert_eq!(call.call_id.as_deref(), Some("tool"));
-        assert_eq!(call.detail, "waiting");
+        assert!(call.detail.is_empty());
+        assert_eq!(call.status.as_deref(), Some("waiting"));
         assert_eq!(call.exit_code, Some(0));
         assert_eq!(call.output.as_deref(), Some("[REDACTED]\nmore output"));
         assert_eq!(text, "between updates");

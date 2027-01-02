@@ -1,15 +1,16 @@
 //! Codex v2 app-server stdio. Model and skill choices come from this process.
 use super::{
-    Cmd, Event, Fault, INVALID, Result, Thinking, Ui, compose,
+    Cmd, Event, Fault, INVALID, Result, Thinking, Ui, compaction, compose,
     history::{History, TURN_BYTES, text_parts},
     jsonrpc::*,
     tools::{self, ToolCalls},
 };
 use crate::{
-    AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
-    ChatContextItem, ChoiceLabel, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName,
-    ConfigOption, FileEditRecord, ImageAttachment, PlanStep, PlanStepStatus, ProtocolKind,
-    QuestionOption, QuestionRequest, QuoteAnchor, SessionCapabilities, SlashCommand, ToolKind,
+    AiError, ApprovalAction, ApprovalKind, ApprovalMode, ApprovalOption, ApprovalRequest,
+    ApprovalTitle, ChatContextItem, ChoiceLabel, CommandKind, ConfigCategory as Cat, ConfigChoice,
+    ConfigName, ConfigOption, FileEditRecord, ImageAttachment, PlanStep, PlanStepStatus,
+    ProtocolKind, QuestionOption, QuestionRequest, QuoteAnchor, SessionCapabilities, SlashCommand,
+    ToolKind,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +20,9 @@ type Wire<'a> = Rpc<'a, Pending>;
 struct EarlyFrame {
     payload: Box<[u8]>,
     id: Option<RpcId>,
+    bytes: usize,
     terminal: bool,
+    approval: bool,
 }
 
 #[derive(Default)]
@@ -48,7 +51,9 @@ impl EarlyFrames {
         self.frames.push(EarlyFrame {
             payload: payload.into_boxed_slice(),
             id: id.cloned(),
+            bytes,
             terminal: id.is_none() && is_terminal(method, params),
+            approval: id.is_some() && is_approval(method),
         });
         Ok(())
     }
@@ -58,13 +63,33 @@ impl EarlyFrames {
             .frames
             .extract_if(.., |f| !keep_terminals || !f.terminal)
         {
+            self.bytes -= frame.bytes;
             if let Some(id) = frame.id {
                 r.reject(&id)?;
             }
         }
-        self.bytes = self.frames.iter().map(|f| f.payload.len()).sum();
         Ok(())
     }
+
+    fn resolve(&mut self, id: &RpcId) {
+        self.frames.retain(|frame| {
+            if frame.approval && frame.id.as_ref() == Some(id) {
+                self.bytes -= frame.bytes;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn is_approval(method: &str) -> bool {
+    matches!(
+        method,
+        "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval"
+    )
 }
 
 fn is_terminal(method: &str, params: &Value) -> bool {
@@ -127,6 +152,12 @@ impl CodexTurn {
 struct Questions {
     handles: HashMap<String, String>,
     answers: Value,
+}
+
+struct PendingApproval {
+    id: RpcId,
+    permissions: Option<Value>,
+    decisions: Vec<&'static str>,
 }
 
 struct StartedChanges {
@@ -208,6 +239,10 @@ impl FileChanges {
 #[derive(Default)]
 pub(super) struct Codex {
     sid: String,
+    approval_mode: ApprovalMode,
+    unrestricted: bool,
+    managed_sandbox: bool,
+    auto_approve: bool,
     turn: CodexTurn,
     // Steering and interrupt replies can outlive their turns.
     turn_generation: u64,
@@ -220,14 +255,22 @@ pub(super) struct Codex {
     allowed_modes: Vec<ConfigChoice>,
     skills: HashMap<String, String>,
     commands: Option<Vec<SlashCommand>>,
-    approvals: HashMap<String, (RpcId, Option<Value>)>,
+    approvals: HashMap<String, PendingApproval>,
     questions: HashMap<RpcId, Questions>,
     tools: ToolCalls,
     file_changes: FileChanges,
     thinking: Thinking,
+    compactions: HashMap<String, bool>,
 }
 
 impl Codex {
+    pub(super) fn new(approval_mode: ApprovalMode) -> Self {
+        Self {
+            approval_mode,
+            ..Self::default()
+        }
+    }
+
     fn open(&mut self, r: &mut Wire, resume: Option<String>) -> Result<()> {
         let previous = std::mem::take(&mut self.sid);
         let mut p = json!({"cwd":r.cwd});
@@ -465,8 +508,12 @@ impl Codex {
         }
         let mut params = json!({"threadId":self.sid});
         params["input"] = input;
-        // Inherit managed policy unless the server listed this exact mode.
-        if valid(&self.options, "mode", &self.mode)
+        let auto_approve = self.approval_mode == ApprovalMode::FullAccess && self.unrestricted;
+        if auto_approve {
+            params["approvalPolicy"] = json!("never");
+            params["sandboxPolicy"] = json!({"type":"dangerFullAccess"});
+        } else if !self.managed_sandbox
+            && valid(&self.options, "mode", &self.mode)
             && let Some(sandbox) = sandbox_type(&self.mode)
         {
             params["sandboxPolicy"] = json!({"type":sandbox});
@@ -481,6 +528,8 @@ impl Codex {
             }
         }
         r.call("turn/start", params, Pending::Start)?;
+        // An in-flight requirements response cannot change this turn's policy.
+        self.auto_approve = auto_approve;
         self.turn_generation += 1;
         self.turn = CodexTurn::Starting {
             cancelling: false,
@@ -569,6 +618,8 @@ impl Codex {
         Ok(())
     }
     fn reset_turn(&mut self) {
+        self.auto_approve = false;
+        self.compactions.clear();
         self.turn = CodexTurn::Idle;
         self.approvals.clear();
         self.questions.clear();
@@ -597,11 +648,41 @@ impl Codex {
         }
     }
     fn approval(&mut self, r: &mut Wire, id: &RpcId, p: &Value, kind: ApprovalKind) -> Result<()> {
-        let request_id = r.handle();
-        if self.approvals.values().any(|(pending, _)| pending == id) || self.approvals.len() >= 64 {
+        if self.approvals.values().any(|pending| &pending.id == id) || self.approvals.len() >= 64 {
             return r.reject(id);
         }
-        let permissions = (kind == ApprovalKind::Permission).then(|| p["permissions"].clone());
+        let permissions = if kind == ApprovalKind::Permission {
+            if !p["permissions"].is_object() {
+                return r.reject_params(id);
+            }
+            Some(&p["permissions"])
+        } else {
+            None
+        };
+        let offered = &p["availableDecisions"];
+        let offered_decision = |decision: &str| {
+            permissions.is_some() || offered.is_null() || items(offered).any(|v| v == decision)
+        };
+        if self.auto_approve {
+            let decision = if offered_decision("accept") {
+                "accept"
+            } else if offered_decision("decline") {
+                "decline"
+            } else {
+                return r.reject(id);
+            };
+            return r.reply_approval(id, approval_result(decision, permissions));
+        }
+        let options: Vec<_> = [
+            ("accept", ApprovalAction::Allow),
+            ("decline", ApprovalAction::Deny),
+        ]
+        .into_iter()
+        .filter(|(id, _)| offered_decision(id))
+        .collect();
+        if options.is_empty() {
+            return r.reject(id);
+        }
         let title = match kind {
             ApprovalKind::Command => ApprovalTitle::Command,
             ApprovalKind::FileChange => ApprovalTitle::FileChange,
@@ -609,26 +690,32 @@ impl Codex {
         };
         let mut details = Vec::new();
         for k in ["command", "cwd", "grantRoot", "reason"] {
-            if let Some(text) = p[k].as_str() {
-                details.push(text.to_owned())
+            if p[k].is_string()
+                && let Some(text) = tools::snippet(&p[k])
+            {
+                details.push(text);
             }
         }
-        if let Some(grants) = &permissions {
-            details.push(grants.to_string());
+        if let Some(grants) = permissions.and_then(tools::snippet) {
+            details.push(grants);
         }
-        self.approvals
-            .insert(request_id.clone(), (id.clone(), permissions));
-        let options = [
-            ("accept", ApprovalAction::Allow, true),
-            ("decline", ApprovalAction::Deny, false),
-        ]
-        .into_iter()
-        .map(|(id, label, allow)| ApprovalOption {
-            id: id.into(),
-            label,
-            allow,
-        })
-        .collect();
+        let request_id = r.handle();
+        self.approvals.insert(
+            request_id.clone(),
+            PendingApproval {
+                id: id.clone(),
+                permissions: permissions.cloned(),
+                decisions: options.iter().map(|(id, _)| *id).collect(),
+            },
+        );
+        let options = options
+            .into_iter()
+            .map(|(id, label)| ApprovalOption {
+                id: id.into(),
+                label,
+                allow: id == "accept",
+            })
+            .collect();
         r.ui.emit(Event::ApprovalRequested(ApprovalRequest {
             request_id,
             kind,
@@ -637,6 +724,23 @@ impl Codex {
             options,
         }))
     }
+    fn compaction_item(&mut self, r: &mut Wire, item: &Value, done: bool) -> Result<()> {
+        let Some(id) = item["id"].as_str().filter(|id| tools::valid_id(id)) else {
+            return Ok(());
+        };
+        if let Some(completed) = self.compactions.get_mut(id) {
+            if *completed || !done {
+                return Ok(());
+            }
+            *completed = true;
+        } else if self.compactions.len() < MAX_PENDING_REQUESTS {
+            self.compactions.insert(id.into(), done);
+        } else {
+            return Ok(());
+        }
+        r.ui.emit(compaction(!done, item["summary"].as_str()))
+    }
+
     fn ask(&mut self, r: &mut Wire, id: &RpcId, p: &Value) -> Result<()> {
         let mut ids = HashSet::new();
         let questions = items(&p["questions"]).collect::<Vec<_>>();
@@ -669,6 +773,18 @@ impl Codex {
         Ok(())
     }
 }
+fn approval_result(decision: &str, permissions: Option<&Value>) -> Value {
+    match permissions {
+        Some(grants) if decision == "accept" => json!({"permissions":grants,"scope":"turn"}),
+        Some(_) => json!({"permissions":{},"scope":"turn"}),
+        None => json!({"decision":decision}),
+    }
+}
+
+fn allows(list: &Value, value: &str) -> bool {
+    list.is_null() || items(list).any(|entry| entry == value)
+}
+
 fn sandbox_type(mode: &str) -> Option<&'static str> {
     match mode {
         "read-only" => Some("readOnly"),
@@ -729,16 +845,20 @@ impl Client for Codex {
                 request_id,
                 option_id,
             } => {
-                let Some((id, permissions)) = self.approvals.remove(&request_id) else {
+                let Some(pending) = self.approvals.get(&request_id) else {
                     return r.ui.command_error(None, AiError::ApprovalExpired);
                 };
-                let accept = option_id == "accept";
-                let result = if let Some(grants) = permissions {
-                    json!({"permissions":if accept{grants}else{json!({})},"scope":"turn"})
-                } else {
-                    json!({"decision":if accept{"accept"}else{"decline"}})
-                };
-                r.reply(&id, result)
+                if self.turn.steer_id().is_none() {
+                    return r.ui.command_error(None, AiError::ApprovalExpired);
+                }
+                if !pending.decisions.contains(&option_id.as_str()) {
+                    return r.ui.command_error(None, AiError::UnknownOption);
+                }
+                let pending = self.approvals.remove(&request_id).ok_or(INVALID)?;
+                r.reply_approval(
+                    &pending.id,
+                    approval_result(&option_id, pending.permissions.as_ref()),
+                )
             }
             Cmd::RespondQuestion {
                 request_id,
@@ -849,7 +969,19 @@ impl Client for Codex {
             }
             (Pending::Skills, Some(v)) => self.commands(r, v),
             (Pending::Policy, Some(v)) => {
-                self.allowed_modes = items(&v["requirements"]["allowedSandboxModes"])
+                let requirements = &v["requirements"];
+                let sandbox_modes = &requirements["allowedSandboxModes"];
+                self.managed_sandbox =
+                    ["allowedPermissionProfiles", "defaultPermissions", "network"]
+                        .iter()
+                        .any(|key| !requirements[*key].is_null());
+                self.unrestricted = v.is_object()
+                    && (requirements.is_null() || requirements.is_object())
+                    && !self.managed_sandbox
+                    && requirements["autoReview"].is_null()
+                    && allows(sandbox_modes, "danger-full-access")
+                    && allows(&requirements["allowedApprovalPolicies"], "never");
+                self.allowed_modes = items(sandbox_modes)
                     .filter_map(|value| {
                         let mode = value.as_str()?;
                         sandbox_type(mode)?;
@@ -897,6 +1029,13 @@ impl Client for Codex {
             }
         }
     }
+    fn response_error(&mut self, r: &mut Wire, req: Pending, code: Option<i64>) -> Result<()> {
+        if matches!(req, Pending::Policy) && code == Some(-32601) {
+            self.unrestricted = true;
+            return Ok(());
+        }
+        self.response(r, req, None)
+    }
     fn incoming(
         &mut self,
         r: &mut Wire,
@@ -908,12 +1047,40 @@ impl Client for Codex {
         let top_id = p["turnId"].as_str();
         let nested_id = p["turn"]["id"].as_str();
         let turn_id = top_id.or(nested_id);
+        let thread_matches = !self.sid.is_empty() && thread_id == Some(self.sid.as_str());
+        if method == "serverRequest/resolved" && id.is_none() && thread_matches && turn_id.is_none()
+        {
+            if let Ok(resolved) = RpcId::parse(&p["requestId"]) {
+                if let CodexTurn::Starting { early, .. } = &mut self.turn {
+                    early.resolve(&resolved);
+                }
+                let removed = self
+                    .approvals
+                    .extract_if(|_, pending| pending.id == resolved)
+                    .next();
+                if let Some((request_id, _)) = removed {
+                    return r.ui.emit(Event::ApprovalResolved { request_id });
+                }
+            }
+            return Ok(());
+        }
+        if let Some(id) = id
+            && is_approval(method)
+            && (!thread_matches || top_id.is_none_or(str::is_empty))
+        {
+            return r.reject(id);
+        }
+        let thread_compaction = method == "thread/compacted"
+            && id.is_none()
+            && thread_matches
+            && p["turnId"].is_null()
+            && nested_id.is_none();
         let foreign = thread_id.is_some_and(|id| id != self.sid)
             || matches!((top_id, nested_id), (Some(top), Some(nested)) if top != nested);
         let allowed = !foreign
             && match &mut self.turn {
                 CodexTurn::Starting { cancelling, early }
-                    if turn_id.is_some_and(|id| !id.is_empty()) =>
+                    if thread_compaction || turn_id.is_some_and(|id| !id.is_empty()) =>
                 {
                     // Cancellation keeps only lifecycle events that can end the turn.
                     let defer = if *cancelling {
@@ -962,6 +1129,13 @@ impl Client for Codex {
             };
         }
         match method {
+            "thread/compacted"
+                if streaming
+                    && thread_matches
+                    && (thread_compaction || top_id == self.turn.steer_id()) =>
+            {
+                r.ui.emit(compaction(false, p["summary"].as_str()))
+            }
             "skills/changed" => self.skills(r, true),
             "turn/completed" if self.turn_active() && is_terminal(method, p) => {
                 let t = &p["turn"];
@@ -1018,6 +1192,9 @@ impl Client for Codex {
             "item/started" | "item/completed" if streaming => {
                 let item = &p["item"];
                 let kind = item["type"].as_str().unwrap_or_default();
+                if kind == "contextCompaction" && thread_matches && top_id == self.turn.steer_id() {
+                    return self.compaction_item(r, item, method == "item/completed");
+                }
                 if !is_tool_item(kind) {
                     return Ok(());
                 }
@@ -1186,18 +1363,21 @@ fn apply_tool(call: &mut tools::Call, kind: &str, item: &Value) {
     let (detail, input, output) = match kind {
         "commandExecution" => {
             call.kind = ToolKind::Execute;
-            let command = item["command"].as_str();
+            let command = tools::command(item);
             if item["cwd"].is_string() {
                 call.cwd = tools::snippet(&item["cwd"]);
             }
-            if let Some(code) = tools::exit_code(&item["exitCode"]) {
+            if let Some(code) = tools::result_exit_code(item)
+                .or_else(|| tools::result_exit_code(&item["aggregatedOutput"]))
+                .or_else(|| tools::result_exit_code(&item["output"]))
+            {
                 call.exit_code = Some(code);
             }
-            (
-                command,
-                tools::snippet(&item["command"]),
-                tools::snippet(&item["aggregatedOutput"]),
-            )
+            if let Some(command) = &command {
+                call.detail = tools::header(command);
+            }
+            call.command_output(item);
+            (None, command, None)
         }
         "mcpToolCall" => {
             call.kind = ToolKind::Mcp;
@@ -1254,7 +1434,13 @@ fn apply_tool(call: &mut tools::Call, kind: &str, item: &Value) {
         }
         _ => (None, None, None),
     };
-    if let Some(detail) = detail {
+    if let Some(summary) = tools::tool_summary(item)
+        .or_else(|| tools::tool_summary(&item["command"]))
+        .or_else(|| tools::tool_summary(&item["aggregatedOutput"]))
+        .or_else(|| tools::tool_summary(&item["output"]))
+    {
+        call.summary = Some(summary);
+    } else if let Some(detail) = detail {
         call.detail = tools::header(detail);
     }
     if input.is_some() {
@@ -1640,7 +1826,14 @@ mod tests {
                 cancelling: false,
             },
             turn_generation: 2,
-            approvals: HashMap::from([("approval".into(), (RpcId::Num(1), None))]),
+            approvals: HashMap::from([(
+                "approval".into(),
+                PendingApproval {
+                    id: RpcId::Num(1),
+                    permissions: None,
+                    decisions: vec!["accept"],
+                },
+            )]),
             questions: HashMap::from([(
                 question_id.clone(),
                 Questions {
@@ -1652,8 +1845,8 @@ mod tests {
         };
         let assert_pending = |codex: &Codex| {
             assert_eq!(
-                codex.approvals.get("approval"),
-                Some(&(RpcId::Num(1), None))
+                codex.approvals.get("approval").map(|pending| &pending.id),
+                Some(&RpcId::Num(1))
             );
             let group = &codex.questions[&question_id];
             assert_eq!(
@@ -1778,7 +1971,14 @@ mod tests {
                 cancelling: true,
                 early,
             },
-            approvals: HashMap::from([("approval".into(), (RpcId::Num(1), None))]),
+            approvals: HashMap::from([(
+                "approval".into(),
+                PendingApproval {
+                    id: RpcId::Num(1),
+                    permissions: None,
+                    decisions: vec!["accept"],
+                },
+            )]),
             questions: HashMap::from([(
                 RpcId::Num(2),
                 Questions {

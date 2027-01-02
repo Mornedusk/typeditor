@@ -719,9 +719,11 @@ fn assistant_trigger_renders_complete_profile_and_model_names_at_each_scale() {
 #[test]
 fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
     use crate::shell::tests::{WORKFLOW, project_window};
-    use gpui::px;
+    use gpui::{px, size};
+    use typeditor_ai::ContextUsage;
     let _lane = WORKFLOW.lock();
     let (_tmp, app, mut v, shell) = project_window("Hello");
+    v.simulate_resize(size(px(1920.), px(900.)));
     let mut widths = Vec::new();
     for label in ["o3", "a-very-long-custom-model-name-that-must-ellipsize"] {
         v.update(|_, cx| {
@@ -730,23 +732,46 @@ fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
                 s.assistant.open = true;
                 s.live.snapshot.options[0].choices[0].label =
                     typeditor_ai::ChoiceLabel::Peer(label.to_owned());
+                s.live.snapshot.usage = Some(ContextUsage {
+                    used_tokens: 500,
+                    max_tokens: 1000,
+                    percent: None,
+                });
                 cx.notify();
             })
         });
         v.run_until_parked();
         let attach = v.debug_bounds("attach-current").unwrap();
         let model = v.debug_bounds("assistant-model").unwrap();
+        let context = v.debug_bounds("chat-usage").unwrap();
         let send = v
             .debug_bounds("send-chat")
             .or_else(|| v.debug_bounds("copy-fallback"))
             .unwrap();
         let footer = v.debug_bounds("assistant-actions").unwrap();
-        assert_eq!(
-            model.left() - attach.right(),
-            px(crate::shell::assistant::GAP)
-        );
+        let gap = px(crate::shell::assistant::GAP);
+        assert_eq!(attach.left(), footer.left());
+        assert!(model.left() - attach.right() >= gap);
+        let last = if let Some(more) = v.debug_bounds("assistant-more") {
+            assert_ne!(
+                label, "o3",
+                "short labels should leave room for reasoning and Fast"
+            );
+            assert_eq!(more.left() - model.right(), gap);
+            more
+        } else {
+            let effort = v.debug_bounds("assistant-effort").unwrap();
+            let fast = v.debug_bounds("assistant-fast").unwrap();
+            assert_eq!(effort.left() - model.right(), gap);
+            assert_eq!(fast.left() - effort.right(), gap);
+            fast
+        };
+        if label == "o3" {
+            assert!(model.left() - attach.right() > gap);
+        }
+        assert_eq!(context.left() - last.right(), gap);
+        assert_eq!(send.left() - context.right(), gap);
         assert_eq!(send.right(), footer.right());
-        assert!(model.right() < send.left());
         widths.push(model.size.width);
     }
     assert!(widths[0] < widths[1], "{widths:?}");
@@ -1643,6 +1668,82 @@ mod sheet {
         });
         app.quit();
     }
+
+    #[test]
+    fn approval_setting_replaces_the_active_transport_in_both_directions() {
+        use typeditor_ai::{ApprovalMode, SessionCommand};
+
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.update(|w, cx| shell.update(cx, |s, cx| s.configure_harness(w, cx)));
+        v.run_until_parked();
+
+        for (from, to, key) in [
+            (ApprovalMode::FullAccess, ApprovalMode::Ask, "down enter"),
+            (ApprovalMode::Ask, ApprovalMode::FullAccess, "up enter"),
+        ] {
+            let (generation, commands) = v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    assert_eq!(s.settings.current_profile().unwrap().approval_mode, from);
+                    if !s.live.connected() {
+                        s.test_live(w, cx);
+                    }
+                    (
+                        s.live.generation,
+                        s.live.test_commands.as_ref().unwrap().clone(),
+                    )
+                })
+            });
+            click(&mut v, "ai-approval-mode");
+            keys(&mut v, key);
+            v.update(|_, cx| {
+                let s = shell.read(cx);
+                assert!(s.settings.profiles().iter().all(|p| p.approval_mode == to));
+                assert!(s.live.generation > generation);
+                assert!(!s.live.connected());
+            });
+            assert_eq!(commands.try_recv(), Ok(SessionCommand::Shutdown));
+            assert_eq!(
+                commands.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Disconnected)
+            );
+        }
+        app.quit();
+    }
+}
+
+#[test]
+fn global_approval_mode_defaults_and_round_trips_without_profile_overrides()
+-> serde_json::Result<()> {
+    use typeditor_ai::ApprovalMode;
+
+    let defaults: AppSettings = serde_json::from_str(r#"{"agent":{"active":"codex"}}"#)?;
+    let mut saved = serde_json::to_value(defaults)?;
+    assert_eq!(saved["agent"]["approval_mode"], "FullAccess");
+    for (mode, expected) in [
+        ("Ask", ApprovalMode::Ask),
+        ("FullAccess", ApprovalMode::FullAccess),
+    ] {
+        saved["agent"]["approval_mode"] = mode.into();
+        saved["agent"]["profiles"][0]["approval_mode"] = "ignored".into();
+        let mut restored: AppSettings = serde_json::from_value(saved.clone())?;
+        restored.normalize();
+        assert_eq!(restored.current_profile().unwrap().approval_mode, expected);
+        assert!(
+            restored
+                .profiles()
+                .iter()
+                .all(|p| p.approval_mode == expected)
+        );
+        let round_trip = serde_json::to_value(restored)?;
+        assert_eq!(round_trip["agent"]["approval_mode"], mode);
+        assert!(
+            round_trip["agent"]["profiles"][0]
+                .get("approval_mode")
+                .is_none()
+        );
+    }
+    Ok(())
 }
 
 #[test]

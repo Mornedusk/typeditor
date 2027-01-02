@@ -185,7 +185,7 @@ fn codex_peer(dir: &TempDir, modalities: &[&str], turns: &str) -> io::Result<Liv
         json!({"id":2,"result":{"data":[{"id":"m","model":"m","inputModalities":modalities}]}});
     peer(
         dir,
-        CodexHarness.default_profile(),
+        ask(CodexHarness.default_profile()),
         &format!(
             r#"
 >
@@ -197,7 +197,7 @@ fn codex_peer(dir: &TempDir, modalities: &[&str], turns: &str) -> io::Result<Liv
 >
 {models}
 {{"id":3,"result":{{"data":[]}}}}
-{{"id":5,"result":{{"requirements":{{"allowedSandboxModes":[]}}}}}}
+{{"id":5,"result":{{"requirements":null}}}}
 {{"id":4,"result":{{"thread":{{"id":"thread"}},"model":"m"}}}}
 {turns}"#
         ),
@@ -392,6 +392,8 @@ fn codex_steer_replies_preserve_stream_approval_and_question() -> io::Result<()>
         &frames[6..10],
         &["turn/start", "thread/list", "turn/steer", "turn/steer"],
     );
+    assert!(frames[6]["params"].get("approvalPolicy").is_none());
+    assert!(frames[6]["params"].get("sandboxPolicy").is_none());
     assert_eq!(
         frames[8],
         json!({"id":8,"method":"turn/steer","params":{

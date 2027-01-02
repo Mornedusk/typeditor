@@ -3,19 +3,19 @@
 mod files;
 
 use super::{
-    Cmd, Event, Fault, INVALID, Result, Thinking, compose,
+    Cmd, CompactionSummary, Event, Fault, INVALID, Result, Thinking, compose,
     edits::AcpEdits,
     history::{History, TURN_BYTES, text_parts},
     jsonrpc::*,
     tools::{self, ToolCalls},
 };
 use crate::{
-    AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
-    CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption, ProtocolKind,
-    SessionCapabilities, SlashCommand, ToolKind,
+    AiError, ApprovalAction, ApprovalKind, ApprovalMode, ApprovalOption, ApprovalRequest,
+    ApprovalTitle, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption,
+    ProtocolKind, SessionCapabilities, SlashCommand, ToolKind,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
 type Wire<'a> = Rpc<'a, Pending>;
@@ -82,6 +82,7 @@ pub(super) enum Pending {
 }
 pub(super) struct Acp {
     agent: String,
+    approval_mode: ApprovalMode,
     caps: SessionCapabilities,
     load: bool,
     open_generation: u64,
@@ -94,11 +95,14 @@ pub(super) struct Acp {
     tools: ToolCalls,
     edits: AcpEdits,
     thinking: Thinking,
+    compacting: Option<(String, CompactionSummary)>,
+    compacted: HashSet<String>,
 }
 impl Acp {
-    pub(super) fn new(agent: String) -> Self {
+    pub(super) fn new(agent: String, approval_mode: ApprovalMode) -> Self {
         Self {
             agent,
+            approval_mode,
             caps: SessionCapabilities::default(),
             load: false,
             open_generation: 0,
@@ -111,6 +115,8 @@ impl Acp {
             tools: ToolCalls::default(),
             edits: AcpEdits::default(),
             thinking: Thinking::default(),
+            compacting: None,
+            compacted: HashSet::new(),
         }
     }
     fn open(&mut self, r: &mut Wire, id: Option<String>) -> Result<()> {
@@ -204,12 +210,41 @@ impl Acp {
         r.ui.emit(Event::CommandsUpdated(commands))
     }
     fn permission(&mut self, r: &mut Wire, id: &RpcId, p: &Value) -> Result<()> {
-        let request_id = r.handle();
         if self.approvals.len() >= 64
             || self.approvals.values().any(|(pending, _)| pending == id)
             || matches!(self.turn, Turn::Idle | Turn::Cancelling)
         {
             return cancelled(r, id);
+        }
+        if self.approval_mode == ApprovalMode::FullAccess {
+            let mut ids = HashSet::new();
+            let mut always = None;
+            let mut once = None;
+            for option in items(&p["options"]) {
+                let Some(option_id) = option["optionId"].as_str().filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                if !ids.insert(option_id) {
+                    return cancelled(r, id);
+                }
+                match option["kind"].as_str() {
+                    Some("allow_always") => {
+                        always.get_or_insert(option_id);
+                    }
+                    Some("allow_once") => {
+                        once.get_or_insert(option_id);
+                    }
+                    _ => {}
+                }
+            }
+            return match always.or(once).filter(|_| p["toolCall"].is_object()) {
+                Some(option_id) => {
+                    self.accepted(r)?;
+                    selected(r, id, option_id)
+                }
+                None => cancelled(r, id),
+            };
         }
         self.accepted(r)?;
         let options: Vec<_> = items(&p["options"])
@@ -224,6 +259,7 @@ impl Acp {
         if options.is_empty() {
             return cancelled(r, id);
         }
+        let request_id = r.handle();
         self.approvals.insert(
             request_id.clone(),
             (id.clone(), options.iter().map(|o| o.id.clone()).collect()),
@@ -318,9 +354,58 @@ impl Acp {
                 }
             }
             (Some("usage_update"), _) => publish_usage(r, u)?,
+            (Some("compaction_update" | "compaction_summary_chunk"), None) if active => {
+                self.compaction_update(r, u)?
+            }
             _ => {}
         }
         publish_usage(r, &u["_meta"]["turnUsage"])
+    }
+
+    fn compaction_update(&mut self, r: &mut Wire, u: &Value) -> Result<()> {
+        let Some(id) = u["compactionId"].as_str().filter(|id| tools::valid_id(id)) else {
+            return Ok(());
+        };
+        if self.compacted.contains(id)
+            || self.compacted.len() >= MAX_PENDING_REQUESTS
+            || self
+                .compacting
+                .as_ref()
+                .is_some_and(|(active, _)| active != id)
+        {
+            return Ok(());
+        }
+        let chunk = u["sessionUpdate"] == "compaction_summary_chunk";
+        let status = if chunk {
+            "in_progress"
+        } else {
+            match u["status"].as_str() {
+                Some(status @ ("in_progress" | "completed" | "failed" | "cancelled")) => status,
+                _ => return Ok(()),
+            }
+        };
+        let first = self.compacting.is_none();
+        let (_, summary) = self
+            .compacting
+            .get_or_insert_with(|| (id.into(), CompactionSummary::default()));
+        if chunk {
+            summary.extend(text_parts(&u["content"]));
+        } else if let Some(replacement) = u.get("summary") {
+            *summary = CompactionSummary::default();
+            summary.extend(text_parts(replacement));
+        }
+        let event = match status {
+            "in_progress" if first => CompactionSummary::default().event(true),
+            "in_progress" => return Ok(()),
+            "completed" => summary.event(false),
+            _ => Event::CompactionInterrupted,
+        };
+        if status != "in_progress" {
+            self.compacting = None;
+            self.compacted.insert(id.into());
+        }
+        self.accepted(r)?;
+        r.ui.emit(event)
     }
 
     fn file_request(&mut self, r: &mut Wire, id: &RpcId, p: &Value, write: bool) -> Result<()> {
@@ -400,9 +485,6 @@ fn apply_tool(call: &mut tools::Call, u: &Value) {
     {
         call.cwd = tools::snippet(cwd);
     }
-    if !input.is_null() {
-        call.input = tools::snippet(input);
-    }
     if !output.is_null() {
         call.acp_output(output);
     }
@@ -415,33 +497,56 @@ fn apply_tool(call: &mut tools::Call, u: &Value) {
         }
         call.acp_content(
             items(&u["content"]).filter_map(|block| match block["type"].as_str()? {
-                "content" => block["content"]["text"].as_str(),
-                "text" => block["text"].as_str(),
-                "terminal" => block["output"].as_str().or_else(|| block["text"].as_str()),
-                "diff" => block["path"].as_str(),
+                "content" => Some(&block["content"]["text"]),
+                "text" => Some(&block["text"]),
+                "terminal" => Some(
+                    if block["output"].is_null()
+                        && block["stdout"].is_null()
+                        && block["stderr"].is_null()
+                    {
+                        &block["text"]
+                    } else {
+                        block
+                    },
+                ),
+                "diff" => Some(&block["path"]),
                 _ => None,
             }),
         );
     }
-    if let Some(detail) = input["command"]
-        .as_str()
-        .or_else(|| input["path"].as_str())
-        .or_else(|| input["query"].as_str())
-        .or_else(|| input.as_str())
-        .or_else(|| u["locations"][0]["path"].as_str())
-        .or_else(|| items(&u["content"]).find_map(|b| b["path"].as_str()))
-    {
-        call.detail = tools::header(detail);
+    let summary = [u, input, output].into_iter().find_map(tools::tool_summary);
+    if call.kind == ToolKind::Execute {
+        if let Some(command) = tools::command(input).or_else(|| tools::command(u)) {
+            call.detail = tools::header(&command);
+            call.input = Some(command);
+        } else if !input.is_null() {
+            call.input = None;
+        }
+    } else {
+        if !input.is_null() {
+            call.input = tools::snippet(input);
+        }
+        if let Some(detail) = input["command"]
+            .as_str()
+            .or_else(|| input["path"].as_str())
+            .or_else(|| input["query"].as_str())
+            .or_else(|| input.as_str())
+            .or_else(|| u["locations"][0]["path"].as_str())
+            .or_else(|| items(&u["content"]).find_map(|b| b["path"].as_str()))
+        {
+            call.detail = tools::header(detail);
+        }
     }
-    if let Some(code) = tools::exit_code(&output["exitCode"])
-        .or_else(|| tools::exit_code(&output["exit_code"]))
-        .or_else(|| tools::exit_code(&output["exitStatus"]["exitCode"]))
+    if summary.is_some() {
+        call.summary = summary;
+    }
+    if let Some(code) = tools::result_exit_code(output)
+        .or_else(|| tools::result_exit_code(u))
         .or_else(|| {
             items(&u["content"])
                 .filter(|b| b["type"] == "terminal")
                 .find_map(|b| {
-                    tools::exit_code(&b["exitStatus"]["exitCode"])
-                        .or_else(|| tools::exit_code(&b["exitCode"]))
+                    tools::result_exit_code(b).or_else(|| tools::result_exit_code(&b["output"]))
                 })
         })
     {
@@ -451,6 +556,12 @@ fn apply_tool(call: &mut tools::Call, u: &Value) {
 
 fn cancelled(r: &Wire, id: &RpcId) -> Result<()> {
     r.reply(id, json!({"outcome":{"outcome":"cancelled"}}))
+}
+fn selected(r: &Wire, id: &RpcId, option_id: &str) -> Result<()> {
+    r.reply_approval(
+        id,
+        json!({"outcome":{"outcome":"selected","optionId":option_id}}),
+    )
 }
 impl Client for Acp {
     type Pending = Pending;
@@ -466,7 +577,11 @@ impl Client for Acp {
             json!({
                 "protocolVersion":1,
                 "clientInfo":{"name":"typeditor","version":env!("CARGO_PKG_VERSION")},
-                "clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false}
+                "clientCapabilities":{
+                    "fs":{"readTextFile":true,"writeTextFile":true},
+                    "terminal":false,
+                    "session":{"compaction":{}}
+                }
             }),
             Pending::Init,
         )
@@ -498,10 +613,7 @@ impl Client for Acp {
                 if !ids.contains(&option_id) {
                     return cancelled(r, &id);
                 }
-                r.reply(
-                    &id,
-                    json!({"outcome":{"outcome":"selected","optionId":option_id}}),
-                )
+                selected(r, &id, &option_id)
             }
             Cmd::NewSession | Cmd::ResumeSession { .. }
                 if self.active_session_id.is_none() || self.turn_active() =>
@@ -581,6 +693,8 @@ impl Client for Acp {
         }
         if matches!(req, Pending::Prompt) {
             self.approvals.clear();
+            self.compacting = None;
+            self.compacted.clear();
             self.tools = ToolCalls::default();
             self.edits.clear();
             self.thinking = Thinking::default();
@@ -711,6 +825,7 @@ impl Client for Acp {
         if let Some(id) = id {
             return match method {
                 "session/request_permission" if matches => self.permission(r, id, p),
+                "session/request_permission" => cancelled(r, id),
                 "fs/read_text_file" | "fs/write_text_file" if !matches => r.reject_params(id),
                 "fs/read_text_file" | "fs/write_text_file" if self.turn == Turn::Cancelling => {
                     r.reject_file(id)
@@ -866,7 +981,7 @@ mod tests {
         );
 
         assert_eq!(call.diff.as_deref(), Some("doc.typ\n+++\nnew"));
-        assert_eq!(call.content.as_deref(), Some("Saved"));
+        assert_eq!(call.snapshot(None, true).output.as_deref(), Some("Saved"));
         assert_eq!(call.status.as_deref(), Some("completed"));
         assert_eq!(call.exit_code, Some(0));
         assert_eq!(call.kind, ToolKind::Edit);
@@ -878,7 +993,7 @@ mod tests {
 
     #[test]
     fn native_config_options_shadow_extensions_by_id_or_category() {
-        let mut acp = Acp::new(String::new());
+        let mut acp = Acp::new(String::new(), ApprovalMode::Ask);
         acp.extensions = extensions(&json!({
             "models": {"availableModels": [{"modelId": "extension-model"}]},
             "modes": {"availableModes": [{"id": "extension-mode"}]}
@@ -942,7 +1057,7 @@ mod tests {
 
     #[test]
     fn acp_turn_stays_active_until_idle() {
-        let mut acp = Acp::new(String::new());
+        let mut acp = Acp::new(String::new(), ApprovalMode::Ask);
         assert!(!acp.turn_active());
         for turn in [Turn::Awaiting, Turn::Streaming, Turn::Cancelling] {
             acp.turn = turn;

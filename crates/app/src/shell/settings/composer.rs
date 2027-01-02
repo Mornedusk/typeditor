@@ -310,9 +310,8 @@ impl Workbench {
             ("assistant-more", "more-horizontal", self.t(K::Agent))
         } else {
             match option.map(|o| &o.category) {
-                Some(Cat::ThoughtLevel) => ("assistant-effort", "brain", self.t(K::Reasoning)),
                 Some(Cat::FastMode) => ("assistant-fast", "bolt", self.t(K::Fast)),
-                _ => ("assistant-mode", "settings", self.t(K::ExecutionMode)),
+                _ => ("assistant-effort", "brain", self.t(K::Reasoning)),
             }
         };
         let Trigger {
@@ -418,7 +417,7 @@ impl Workbench {
                 .filter(move |o| o.category == cat && !o.choices.is_empty())
         };
         let models = available(Cat::Model).collect::<Vec<_>>();
-        let controls = [Cat::ThoughtLevel, Cat::Mode, Cat::FastMode]
+        let controls = [Cat::ThoughtLevel, Cat::FastMode]
             .into_iter()
             .flat_map(available)
             .collect::<Vec<_>>();
@@ -529,6 +528,12 @@ fn running_composer_stages_visible_and_overflow_options_before_followup() {
             for option in &mut options {
                 option.choices[1].label = ChoiceLabel::Peer("Enabled".into());
             }
+            let fast = &mut options[2];
+            fast.choices[1].label = ChoiceLabel::Peer("Use the fast service tier".into());
+            let mut priority = fast.choices[1].clone();
+            priority.value = "priority".into();
+            priority.label = ChoiceLabel::Peer("Always use the fast service tier".into());
+            fast.choices.push(priority);
             let mut mode = options[1].clone();
             mode.id = "mode".into();
             mode.name = ConfigName::Peer("mode".into());
@@ -564,11 +569,11 @@ fn running_composer_stages_visible_and_overflow_options_before_followup() {
         v.run_until_parked();
     };
 
-    for (id, selector) in [
-        ("model", "assistant-model"),
-        ("effort", "assistant-effort"),
-        ("mode", "assistant-mode"),
-        ("fast", "assistant-fast"),
+    assert!(v.debug_bounds("assistant-mode").is_none());
+    for (id, selector, label) in [
+        ("model", "assistant-model", "Enabled"),
+        ("effort", "assistant-effort", "Enabled"),
+        ("fast", "assistant-fast", "Use the fast service tier"),
     ] {
         let original = v.debug_bounds(selector).expect(selector).size.width;
         click(&mut v, selector);
@@ -583,7 +588,7 @@ fn running_composer_stages_visible_and_overflow_options_before_followup() {
         v.update(|w, cx| {
             let s = shell.read(cx);
             let option = s.live.snapshot.options.iter().find(|o| o.id == id).unwrap();
-            assert_eq!(s.trigger(&[option], w).label, "Enabled");
+            assert_eq!(s.trigger(&[option], w).label, label);
             assert_eq!(option.current_value, "off");
         });
     }
@@ -598,6 +603,8 @@ fn running_composer_stages_visible_and_overflow_options_before_followup() {
     assert!(v.debug_bounds("assistant-mode").is_none());
     click(&mut v, "assistant-more");
     assert!(v.debug_bounds("menu-checked-5").is_some());
+    assert!(v.debug_bounds("menu-heading-7").is_none());
+    assert!(v.debug_bounds("menu-row-7").is_none());
     click(&mut v, "menu-row-6");
     click(&mut v, "assistant-more");
     assert!(v.debug_bounds("menu-checked-6").is_some());
@@ -631,7 +638,7 @@ fn running_composer_stages_visible_and_overflow_options_before_followup() {
             assert!(s.live.snapshot.pending.is_empty());
             s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
             let mut received = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..3 {
                 let Cmd::SetConfigOption { option_id, value } = commands.try_recv().unwrap() else {
                     panic!("expected a config command before the queued prompt");
                 };
@@ -644,12 +651,7 @@ fn running_composer_stages_visible_and_overflow_options_before_followup() {
                     .iter()
                     .map(|(id, value)| (id.as_str(), value.as_str()))
                     .collect::<Vec<_>>(),
-                [
-                    ("effort", "on"),
-                    ("fast", "on"),
-                    ("mode", "auto"),
-                    ("model", "on")
-                ],
+                [("effort", "on"), ("fast", "priority"), ("model", "on")],
             );
             commands
         })

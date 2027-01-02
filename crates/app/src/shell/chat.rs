@@ -239,9 +239,16 @@ impl<R> Message<R> {
 struct Block {
     tail: String,
     frozen: SharedString,
+    markdown: std::cell::RefCell<Option<(usize, SharedString)>>,
 }
 impl Block {
+    fn adopt_frozen(&mut self, source: SharedString) {
+        self.markdown.get_mut().take();
+        self.tail = String::new();
+        self.frozen = source;
+    }
     fn finish(&mut self) {
+        self.markdown.get_mut().take();
         if !self.tail.is_empty() {
             self.frozen = std::mem::take(&mut self.tail).into();
         }
@@ -252,6 +259,25 @@ impl Block {
         } else {
             self.tail.clone().into()
         }
+    }
+    fn markdown_display(&self) -> SharedString {
+        let mut cached = self.markdown.borrow_mut();
+        if self.tail.is_empty() {
+            cached.take();
+            return self.frozen.clone();
+        }
+        let len = self.tail.len();
+        if let Some((size, display)) = cached.as_ref()
+            && *size == len
+        {
+            return display.clone();
+        }
+        let display: SharedString = match math::stabilize_streaming_markdown(&self.tail) {
+            std::borrow::Cow::Borrowed(source) => source.into(),
+            std::borrow::Cow::Owned(source) => source.into(),
+        };
+        *cached = Some((len, display.clone()));
+        display
     }
     fn is_empty(&self) -> bool {
         self.tail.is_empty() && self.frozen.is_empty()
@@ -413,7 +439,7 @@ impl Workbench {
             .scrollable(false)
             .motion(
                 TextViewMotion::default()
-                    .with_stream_fade(Duration::from_millis(u64::from(!self.settings.reduce) * 90)),
+                    .with_stream_fade(Duration::from_millis(u64::from(!reduced) * 140)),
             )
             .style(style)
             .inline_code_style(self.inline_code_style())
@@ -499,6 +525,9 @@ impl Workbench {
                 });
             })
             .on_link_click(move |href, _, w, cx| {
+                if href == math::STREAMING_LINK {
+                    return;
+                }
                 if let Some((path, lines)) = local_link(href) {
                     let _ = weak.update(cx, |s, cx| {
                         let Some(root) = s.assistant.origin.clone() else {
@@ -689,7 +718,13 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .line_height(px(21.))
-            .child(self.markdown(("answer", turn), Some(segment), block.display(), None, cx))
+            .child(self.markdown(
+                ("answer", turn),
+                Some(segment),
+                block.markdown_display(),
+                None,
+                cx,
+            ))
     }
 
     fn segment_view(
@@ -720,6 +755,9 @@ impl Workbench {
             TurnSegment::Plan(steps) => {
                 view = view.child(self.plan_card(turn, index, steps));
             }
+            TurnSegment::Compaction(state) => {
+                view = view.child(self.compaction_row(turn, index, state, w, cx));
+            }
             TurnSegment::Request(request) => {
                 if let Some(card) = message.requests.get(*request) {
                     view = view.child(self.request_card(turn, *request, card, w, cx));
@@ -744,7 +782,7 @@ impl Workbench {
                     .unwrap_or(now)
                     .saturating_duration_since(*started_at);
                 let duration = timeline::duration(&self.tr, elapsed);
-                let label = self
+                let detail = self
                     .tr
                     .text(K::ChatThought)
                     .replace("{duration}", &duration);
@@ -760,8 +798,8 @@ impl Workbench {
                                 } else {
                                     "chevron-right"
                                 },
-                                label,
-                                expanded,
+                                self.t(K::AiThought),
+                                false,
                                 cx,
                                 move |s, _, cx| {
                                     if let Some(TurnSegment::Reasoning { expanded, .. }) = s
@@ -778,6 +816,7 @@ impl Workbench {
                             )
                             .debug_selector(move || format!("thinking-{turn}-{index}"))
                             .aria_expanded(expanded)
+                            .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
                             .tab_index(0),
                         ),
                     )
@@ -794,7 +833,11 @@ impl Workbench {
                                 .child(self.markdown(
                                     ("reasoning", turn),
                                     Some(index),
-                                    text.display(),
+                                    if completed_at.is_none() {
+                                        text.markdown_display()
+                                    } else {
+                                        text.display()
+                                    },
                                     None,
                                     cx,
                                 )),
@@ -833,7 +876,7 @@ impl Workbench {
                             "chevron-right"
                         },
                         timeline::work_label(&self.tr, elapsed, range.len()),
-                        unfolded,
+                        false,
                         cx,
                         move |s, _, cx| {
                             if let Some(message) = s.assistant.chat.messages.get_mut(turn) {
@@ -850,7 +893,9 @@ impl Workbench {
                     .debug_selector(move || format!("worked-{turn}-{index}"))
                     .aria_expanded(unfolded)
                     .tab_index(0)
-                    .when(!detail.is_empty(), |d| d.icon_hint(detail)),
+                    .when(!detail.is_empty(), |d| {
+                        d.tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
+                    }),
                 ),
             )
             .when(progress > 0., |d| {

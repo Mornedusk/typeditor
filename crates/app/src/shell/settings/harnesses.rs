@@ -2,9 +2,13 @@
 use super::*;
 use crate::shell::chat::ai_text;
 use typeditor_ai::{
-    DetectedInstallation, HarnessCapabilities, HarnessProfile, HarnessRegistry, ProbeReport,
-    ProtocolKind, ThinkingEffort as Effort,
+    ApprovalMode, DetectedInstallation, HarnessCapabilities, HarnessProfile, HarnessRegistry,
+    ProbeReport, ProtocolKind, ThinkingEffort as Effort,
 };
+
+fn default_full_access() -> ApprovalMode {
+    ApprovalMode::FullAccess
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +29,8 @@ pub(super) struct AgentSettings {
     pub(super) active: String,
     profiles: Vec<HarnessProfile>,
     pub(super) implicit_selection: bool,
+    #[serde(default = "default_full_access")]
+    approval_mode: ApprovalMode,
     #[serde(skip)]
     detection: HashMap<String, Option<Detection>>,
     #[serde(skip)]
@@ -49,6 +55,7 @@ impl Default for AgentSettings {
                 profiles
             },
             implicit_selection: true,
+            approval_mode: default_full_access(),
             detection: HashMap::new(),
             busy: false,
             reprobe: false,
@@ -63,6 +70,7 @@ impl AgentSettings {
         let registry = HarnessRegistry::with_builtins();
         self.profiles = registry.reconcile_profiles(std::mem::take(&mut self.profiles));
         for p in &mut self.profiles {
+            p.approval_mode = self.approval_mode;
             if let Some(info) = metadata(p) {
                 if !info.caps.supported_protocols.contains(&p.protocol) {
                     p.protocol = info.default_protocol;
@@ -122,10 +130,15 @@ impl AgentSettings {
     }
     pub(super) fn refresh_changed_profile(&mut self, old: &Self) {
         self.detection.retain(|id, _| {
-            self.profiles
-                .iter()
-                .find(|p| &p.id == id)
-                .is_some_and(|p| old.profiles.contains(p))
+            self.profiles.iter().find(|p| &p.id == id).is_some_and(|p| {
+                if self.approval_mode == old.approval_mode {
+                    old.profiles.contains(p)
+                } else {
+                    let mut profile = p.clone();
+                    profile.approval_mode = old.approval_mode;
+                    old.profiles.contains(&profile)
+                }
+            })
         });
     }
     pub(super) fn current(&self) -> Option<&HarnessProfile> {
@@ -451,7 +464,8 @@ impl Workbench {
             |s, rows, w, cx| {
                 let a = &mut s.settings.agent;
                 a.busy = false;
-                for (p, v) in rows {
+                for (mut p, v) in rows {
+                    p.approval_mode = a.approval_mode;
                     if a.profiles.contains(&p) {
                         a.detection.insert(p.id, v);
                     }
@@ -534,6 +548,31 @@ impl Workbench {
     }
     pub(super) fn harness_browser(&self, layout: ui::SheetLayout, detail: Div, cx: &mut Cx) -> Div {
         let c = &self.settings;
+        let approval = self.property_row(
+            layout,
+            &catalog::Entry {
+                page: Category::Agent,
+                section: None,
+                field: catalog::Field::Profiles,
+                title: self.t(K::AiApprovalMode),
+                hint: self.t(K::AiApprovalMode),
+                aliases: String::new(),
+            },
+            self.dropdown(
+                "ai-approval-mode",
+                c.agent.approval_mode,
+                [
+                    (ApprovalMode::FullAccess, self.t(K::AiFullAccess)),
+                    (ApprovalMode::Ask, self.t(K::AiAsk)),
+                ],
+                cx,
+                |s, mode, w, cx| {
+                    s.change_settings(w, cx, |c| c.agent.approval_mode = mode);
+                    s.sync_chat(w, cx);
+                    s.notify_harness_settings(cx);
+                },
+            ),
+        );
         let removable = c.agent.detail().is_some_and(|p| !p.builtin);
         let actions = row()
             .debug_selector(|| "harness-actions".into())
@@ -612,7 +651,7 @@ impl Workbench {
                     })
                 }))
             }));
-        col().child(
+        col().gap(px(12.)).child(approval).child(
             self.master_detail(layout, actions, rows, detail)
                 .debug_selector(|| "agent-settings".into()),
         )

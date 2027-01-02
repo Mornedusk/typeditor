@@ -31,6 +31,10 @@
 
 探测结果以 `ProbeReport.code: ProbeCode` 区分路径、超时、退出码与可用状态，`DetectedInstallation.source` 以 `InstallationSource::{Path, CommonLocation}` 标注来源。
 
+「设置 → AI → 权限模式」全局生效。默认「完全权限」，也可选「每次询问」。ACP 在完全权限下优先选取对端提供的 `allow_always`，其次为 `allow_once`，使用选项 ID 原样回复。每次询问将后续审批请求送入工作台。`allow_always` 的保存、作用范围和有效期由对端决定，切换到每次询问无法撤销已保存的选择。[ACP 权限选项](https://agentclientprotocol.com/protocol/v1/tool-calls#permission-options)
+
+Codex 在 `configRequirements/read` 确认托管条件允许 `never` 和 `danger-full-access` 时，完全权限模式在 `turn/start` 发出相应的审批及沙箱策略。生效后，命令和文件变更审批优先回复对端提供的 `accept`，其次回复 `decline`，缺少选项列表时沿用默认 `accept`，没有支持的选项时返回 RPC 错误。旧版对端返回 `-32601` 时，视为不支持该查询且无托管限制。查询未返回时，当前轮次继承对端策略，随后收到的权限结果从下一轮开始生效。受管权限配置、网络限制或自动审核继续由对端执行。每次询问沿用对端审批策略并呈现收到的请求。Raw CLI 的权限由进程本身配置。
+
 ## 消息协议与状态转移
 
 下表文件均位于 `crates/ai/src/adapters/protocol/`。ACP 和 Codex 在同一连接的各轮间复用进程与会话标识。
@@ -39,12 +43,12 @@
 |---|---|
 | `jsonrpc.rs` | 每帧以 LF 结束，跳过纯空白行。普通入站帧含换行上限 16 MiB。仅带请求 ID 的 ACP `fs/write_text_file` 可使用更大的序列化帧上限 `MAX_FILE_WRITE_FRAME_BYTES`，用于容纳 JSON 转义与封装开销。超限或无效 JSON 终止协议处理。客户端最多 128 个未决 RPC。先按 `method` 分流请求与通知，再用本地递增 `u64` 匹配响应。服务端字符串和整数 ID 独立保存，对 UI 发独立的 `request-N` 句柄，回复时还原原始 ID。未知请求可返回 `-32601`。 |
 | `acp.rs` | `initialize` 协商 `protocolVersion = 1`，客户端声明 `fs.readTextFile` 和 `fs.writeTextFile` 为 true，`terminal` 为 false。`session/new` 创建，按能力使用 `session/list`、`session/load` 或 `session/resume`。打开期间 `EarlyUpdates` 按会话分组，以参数序列化后的实际 JSON 字节数计入 16 MiB 总限额，仅回放确认 ID 的更新。`session/prompt` 发送内容块，`session/update` 推送增量，`session/cancel` 取消并清理待审批请求。正常轮次为 `Idle → Awaiting → Streaming → Idle`，等待或流式阶段均可转入 `Cancelling`。 |
-| `codex_app_server.rs` | `initialize` 后通知 `initialized`，查询 `model/list`（分页）、`skills/list`、`configRequirements/read`。`thread/start`、`thread/list`、`thread/resume` 管理会话。`CodexTurn` 依次经历 `Idle`、`Starting`、`Active`。确认前登记取消，首次确认轮次 ID 时仅发一次 `turn/interrupt`，按轮次与代次忽略迟到的事件及响应。仅当服务端允许且能映射所选模式时发送 `sandboxPolicy`，否则继承受管策略。 |
+| `codex_app_server.rs` | `initialize` 后通知 `initialized`，查询 `model/list`（分页）、`skills/list`、`configRequirements/read`。`thread/start`、`thread/list`、`thread/resume` 管理会话。`CodexTurn` 依次经历 `Idle`、`Starting`、`Active`。确认前登记取消，首次确认轮次 ID 时仅发一次 `turn/interrupt`，按轮次与代次忽略迟到的事件及响应。 |
 | `raw_cli.rs` | 仅用于 Custom。每轮新建进程，写入组合文本后关闭 stdin，按 UTF-8 字符边界转发 stdout，保留原始文本。仅声明可取消，不解析协议消息。 |
 
 ### 双向消息
 
-`SessionCapabilities` 记录列举、恢复、图片、取消和追加输入能力。只有 Codex v2 的 `supports_steer` 为 true。`supports_images` 是连接建立时的快照，Codex 每次提交或追加输入时重新检查当前模型。模型、模式、思考级别、快速模式和命令以本次连接发布的选项为准。
+`SessionCapabilities` 记录列举、恢复、图片、取消和追加输入能力。只有 Codex v2 的 `supports_steer` 为 true。`supports_images` 是连接建立时的快照，Codex 每次提交或追加输入时重新检查当前模型。输入区的模型、思考级别、快速模式和命令以本次连接公布的选项为准。权限模式统一在 AI 设置中调整。
 
 `Error`、`SessionSwitchFailed`、`InterruptRejected`、`CommandError.message` 和 `Disconnected` 的可选原因使用 `AiError`。配置名称、选项标签、审批标题和操作分别使用 `ConfigName`、`ChoiceLabel`、`ApprovalTitle` 和 `ApprovalAction`。内建变体供界面本地化，对端显示文本保留在 `Peer(String)` 中。
 
@@ -55,7 +59,9 @@
 | `CommandsUpdated(Vec<SlashCommand>)` | ACP 从 `available_commands_update` 保留触发字符，无符号的字母数字名称默认用 `/`。Codex 将可用命令映射到 `/`，启用的技能映射到 `$`，`skills/changed` 触发刷新。 |
 | `UsageUpdated(ContextUsage)` | `crates/app/src/shell/settings/composer.rs` 的 `usage_pill` 优先使用有效百分比，否则在上限为正时计算 `100 × used_tokens / max_tokens`。百分比向下取整，未知时显示已用量。未收到用量时隐藏。 |
 | `TurnStarted`、`ThinkingDelta`、`TextDelta`、`ToolActivity` | 分别维护轮次、思考摘要、回复与工具步骤。工作台按 `call_id` 更新工具卡。 |
+| `Compaction { in_progress, summary }`、`CompactionInterrupted` | 保留首次压缩事件的时间线位置，合并重复开始和完成通知，后续完成通知可补齐摘要。压缩失败、取消或轮次结束时清理未完成的提示。 |
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
+| `ApprovalResolved { request_id }` | Codex `serverRequest/resolved` 结束相应的未决审批并使卡片失去交互，无需用户操作。 |
 | `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项、多选标志及自定义回答。收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
 | `InterruptRejected(AiError)` | 点击停止后进入 `Cancelling`，暂时禁用待处理请求卡的交互，保留卡片与已填内容。只有当前取消请求被拒绝才恢复 `Streaming`，重新启用卡片并显示本地化错误。普通 `CommandError` 不改变轮次状态。 |
 | `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。轮次终止时请求后台更新已知路径的审阅状态。 |
@@ -66,6 +72,7 @@
 - 每个历史轮次包含提示和按首次出现顺序排列的思考、工具、计划及正文段。ACP 拼接同一消息的文本块，若历史从助手内容开始则生成一个空提示轮次。工具段按调用 ID 合并部分更新并保留原位置。Codex 可读取结构化计划，也可将计划文字存为一个待处理步骤。快照仅用于展示。历史回放不产生 `FileEdited`、审批请求、实时增量或轮次事件。
 - 展示字段脱敏并按 UTF-8 边界限制为 16 KiB。每轮草稿上限为 2 MiB，最多跟踪 128 个工具调用 ID。已整理的快照保留最近至多 128 轮，总上限为 4 MiB。历史预算与传输层帧上限分别计算。
 - `ToolActivity` 按 `call_id` 合并部分更新，缺省字段沿用已有值。名称、详情、状态、输入、输出、退出码和完成标记之外，单独传递 `kind: ToolKind`（`Read`、`Edit`、`Execute`、`Search`、`Mcp`、`Web`、`Agent`、`Image`、`Other`）、`cwd: Option<String>`、`locations: Vec<ToolLocation>`（`path: String`、`line: Option<u32>`）及 `diff: Option<String>`。工具差异只用于展示，脱敏后按 UTF-8 字符边界截断，上限 16 KiB。
+- 工具快照优先从结构化命令、路径、内容和结果字段提取信息。同一调用的输出增量与最终快照在同一卡片归并，重复文本只展示一次。ACP 的 `compaction_update`、`compaction_summary_chunk` 以及 Codex 的 `contextCompaction` 条目和 `thread/compacted` 通知投影为压缩事件。
 - `PlanUpdated(Vec<PlanStep>)` 发布本轮计划快照。ACP 在当前会话的轮次等待或流式阶段读取 `sessionUpdate: "plan"` 的 `entries`，步骤文本取 `content`，进行中状态为 `in_progress`。Codex 从匹配当前活跃轮次 ID 的 `turn/plan/updated` 读取 `plan`，步骤文本取 `step`，进行中状态为 `inProgress`。每步映射为 `content: String` 和 `status: PlanStepStatus`（`Pending`、`InProgress`、`Completed`）。空数组清除计划，畸形快照整批丢弃。
 - 无载荷的 `ThinkingCompleted` 在工具事件、正文、审批、问答或轮次终止前结束当前思考段，可供界面用本地时间计算持续时长。
 
@@ -113,9 +120,10 @@ AI crate 仅处理请求指定的路径及协议携带的变更，不扫描目�
 | `assistant.rs`、`chat/prompt.rs` | 会话头、历史菜单和输入区随连接更新。`@file` 补全、拖入文件、选区与引用以原子 `InlineToken` 插入，发送时冻结为有序消息节点与可读文本。隐式选区仅在发送时捕获。 |
 | `chat/images.rs`、`chat/live.rs` | 图片预检通过后可随输入发送。支持追加输入的已确认轮次可提交追加请求，其他进行中的轮次将输入存入可编辑的后续队列。 |
 | `assistant/slash.rs` | 光标前当前词按已公布触发符筛选，名称及描述模糊匹配，前缀优先。更新后按触发符、类型与名称保持选中项。输入法预编辑、会话切换、引用令牌内部及路径式斜线输入均抑制弹层。同一位置只显示一个补全菜单。↑ / ↓ 循环选择，Enter / Tab 替换当前词，Esc 关闭。 |
-| `chat.rs`、`chat/cards.rs` | `TextViewStyle::from_theme` 驱动流式 Markdown。工具卡展开后显示脱敏快照。审批与问答卡按连接代次和请求句柄关联。 |
+| `assistant.rs` | 可用的发送、追加及排队按钮使用主题主蓝色，停止按钮使用红色。禁用时统一使用中性底色。 |
+| `chat.rs`、`chat/cards.rs`、`chat/tools.rs` | 工具以扁平卡片显示本地化状态和规范化的路径，展开后查看脱敏的命令、输出及差异。同一工作段以「工作了 X 秒 · N 步」折叠，思考标题为「已思考」。压缩进行中显示内联提示，经 140 ms 渐入后停止请求帧，减少动效时立即显示。完成后以两侧细线标记「上下文已压缩」，可悬停查看摘要。审批与问答卡按连接代次和请求句柄关联。 |
 | `HistoryLoaded` · `chat/live.rs`、`chat/timeline.rs` | 会话空闲时，快照可填充空时间线，或在本地已结束且获接受的轮次少于快照时替换时间线。历史提示冻结为已发送内容，助手的工作段与正文按快照顺序显示为已结束的记录。输入草稿保留，接纳快照后视图定位到末尾并保持贴底。 |
-| `chat/highlight.rs`、`chat/math.rs` | Syntect 5.3.0 的 `SyntaxSet::load_defaults_newlines` 提供 75 种内置语法，Typst 围栏另用 `typst_syntax`。按可见轮次解析 Markdown，排除代码区域，仅编译可见公式，`$…$`、`\(…\)` 用于行内公式，`$$…$$`、`\[…\]` 用于块级公式。美元符号内可用 `typst:` 显式指定 Typst。 |
+| `chat/highlight.rs`、`chat/math.rs` | Syntect 5.3.0 的 `SyntaxSet::load_defaults_newlines` 提供 75 种内置语法，Typst 围栏另用 `typst_syntax`。流式 Markdown 仅在展示层稳定末尾未闭合的行内构造，保留原始文本供收束、复制和交接。新增文字使用 140 ms 渐入，减少动效时立即显示。按可见轮次解析 Markdown，排除代码区域，仅编译可见公式，`$…$`、`\(…\)` 用于行内公式，`$$…$$`、`\[…\]` 用于块级公式。美元符号内可用 `typst:` 显式指定 Typst。 |
 
 ## 磁盘变更与行内审阅
 

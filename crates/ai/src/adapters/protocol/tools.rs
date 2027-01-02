@@ -3,12 +3,17 @@ use super::{Event, Fault, Result, Ui};
 use crate::{AiError, HistoryToolCall, ToolKind, ToolLocation};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 pub(super) const LIMIT: usize = 16 * 1024;
 const REDACTED: &str = "[REDACTED]";
 const IMAGE_URL: &str = "data:image/";
+// Match the nesting limit used by the JSON-RPC frame parser.
+const JSON_NESTING_LIMIT: usize = 128;
 
 pub(super) fn prefix(s: &str, limit: usize) -> &str {
     &s[..s.floor_char_boundary(limit.min(s.len()))]
@@ -121,6 +126,13 @@ fn image_mime(value: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
 }
 
+fn image_object(value: &Value) -> bool {
+    value["type"].as_str().is_some_and(image_type)
+        || ["mimeType", "mime_type"]
+            .iter()
+            .any(|key| value[*key].as_str().is_some_and(image_mime))
+}
+
 fn quoted_field(s: &str) -> Option<&str> {
     s.trim_start()
         .strip_prefix(':')?
@@ -212,6 +224,195 @@ pub(super) fn header(s: &str) -> String {
     prefix(line.trim(), 256).to_owned()
 }
 
+const COMMAND_FIELDS: [&str; 5] = ["CommandLine", "commandLine", "command", "cmd", "argv"];
+
+fn object_text(value: &Value) -> Option<Value> {
+    let text = value.as_str()?.trim_start();
+    if text.len() <= LIMIT && text.starts_with('{') {
+        serde_json::from_str(text).ok()
+    } else {
+        None
+    }
+}
+
+pub(super) fn command(value: &Value) -> Option<String> {
+    fn extract(value: &Value, depth: usize) -> Option<String> {
+        if depth == 0 {
+            return None;
+        }
+        match value {
+            Value::Object(_) => COMMAND_FIELDS
+                .into_iter()
+                .find_map(|key| extract(&value[key], depth - 1)),
+            Value::Array(args) => {
+                if !args.iter().all(Value::is_string) {
+                    return None;
+                }
+                let mut guard = HeaderGuard::default();
+                let mut hide_next = false;
+                let mut line = String::new();
+                for arg in args.iter().filter_map(Value::as_str) {
+                    let flag = credential_flag(prefix(arg, LIMIT));
+                    let text = if hide_next || flag == Some(FlagValue::Attached) {
+                        REDACTED
+                    } else if flag == Some(FlagValue::Next) {
+                        arg
+                    } else {
+                        guard.display(arg)
+                    };
+                    hide_next = flag == Some(FlagValue::Next);
+                    let text = prefix(text, LIMIT);
+                    let quoted = if text.is_empty() || text.contains(char::is_whitespace) {
+                        Cow::Owned(serde_json::to_string(text).ok()?)
+                    } else {
+                        Cow::Borrowed(text)
+                    };
+                    if quoted.len() + usize::from(!line.is_empty()) > LIMIT - line.len() {
+                        break;
+                    }
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+                    line.push_str(&quoted);
+                }
+                (!line.is_empty()).then_some(line)
+            }
+            Value::String(text) if text.trim_start().starts_with('{') => {
+                extract(&object_text(value)?, depth - 1)
+            }
+            Value::String(text) if !text.trim().is_empty() => Some(safe(text).to_owned()),
+            _ => None,
+        }
+    }
+    extract(value, JSON_NESTING_LIMIT)
+}
+
+pub(super) fn tool_summary(value: &Value) -> Option<String> {
+    let parsed = object_text(value);
+    let fields = parsed.as_ref().unwrap_or(value);
+    ["toolSummary", "description"]
+        .into_iter()
+        .filter_map(|key| fields[key].as_str())
+        .map(header)
+        .find(|summary| !summary.is_empty())
+}
+
+pub(super) fn result_exit_code(value: &Value) -> Option<i32> {
+    let parsed = object_text(value);
+    let value = parsed.as_ref().unwrap_or(value);
+    exit_code(&value["exitCode"])
+        .or_else(|| exit_code(&value["exit_code"]))
+        .or_else(|| exit_code(&value["exitStatus"]["exitCode"]))
+}
+
+fn output_body(text: &str) -> &str {
+    let text = text
+        .strip_prefix("stdout: ")
+        .or_else(|| text.strip_prefix("stderr: "))
+        .unwrap_or(text);
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
+fn block_range(output: &str, block: &str) -> Option<std::ops::Range<usize>> {
+    let block = output_body(block);
+    if block.is_empty() {
+        return None;
+    }
+    output.match_indices(block).find_map(|(start, _)| {
+        let before = &output[..start];
+        let before = before
+            .strip_suffix("stdout: ")
+            .or_else(|| before.strip_suffix("stderr: "))
+            .unwrap_or(before);
+        if !before.is_empty() && !before.ends_with('\n') {
+            return None;
+        }
+        let end = start + block.len();
+        let tail = &output[end..];
+        let newline = if tail.starts_with("\r\n") {
+            2
+        } else if tail.starts_with('\n') {
+            1
+        } else if tail.is_empty() {
+            0
+        } else {
+            return None;
+        };
+        Some(before.len()..end + newline)
+    })
+}
+
+fn result_text(value: &Value, guard: &mut HeaderGuard, depth: usize) -> Option<String> {
+    if depth == 0 || value.is_null() || value.as_str() == Some("") {
+        return None;
+    }
+    if guard.masked {
+        return Some(REDACTED.to_owned());
+    }
+    let parsed = object_text(value);
+    let fields = parsed.as_ref().unwrap_or(value);
+    if image_object(fields) {
+        return Some(REDACTED.into());
+    }
+    if [
+        "output",
+        "stdout",
+        "stderr",
+        "aggregatedOutput",
+        "exitCode",
+        "exit_code",
+        "exitStatus",
+    ]
+    .iter()
+    .any(|key| !fields[*key].is_null())
+    {
+        let mut output: Vec<_> = ["output", "aggregatedOutput"]
+            .into_iter()
+            .filter_map(|key| result_text(&fields[key], guard, depth - 1))
+            .collect();
+        if let [first, second] = output.as_slice() {
+            if block_range(first, second).is_some() {
+                output.pop();
+            } else if block_range(second, first).is_some() {
+                output.remove(0);
+            }
+        }
+        let mut streams = Vec::new();
+        for key in ["stdout", "stderr"] {
+            if let Some(text) = result_text(&fields[key], guard, depth - 1) {
+                let label = format!("{key}: ");
+                streams.push((label, text));
+            }
+        }
+        for output in &mut output {
+            for (_, text) in &streams {
+                if let Some(range) = block_range(output, text) {
+                    output.replace_range(range, "");
+                } else if block_range(text, output).is_some() {
+                    output.clear();
+                }
+            }
+        }
+        let labeled = streams
+            .iter()
+            .map(|(label, text)| format!("{label}{}", prefix(text, LIMIT - label.len())));
+        let labeled: Vec<_> = labeled.collect();
+        return join(
+            labeled
+                .iter()
+                .chain(&output)
+                .map(String::as_str)
+                .filter(|text| !text.is_empty()),
+        );
+    }
+    match value {
+        Value::String(text) => Some(guard.display(text).to_owned()),
+        _ => snippet(value),
+    }
+}
+
 // Redact before serializing so nested credentials cannot escape through
 // JSON quoting, while unrelated arguments and result fields remain visible.
 struct DisplayJson<'a>(&'a Value);
@@ -220,15 +421,7 @@ impl Serialize for DisplayJson<'_> {
         match self.0 {
             Value::Object(map) => {
                 use serde::ser::SerializeMap;
-                let image = map
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(image_type)
-                    || ["mimeType", "mime_type"].iter().any(|key| {
-                        map.get(*key)
-                            .and_then(Value::as_str)
-                            .is_some_and(image_mime)
-                    });
+                let image = image_object(self.0);
                 let mut out = serializer.serialize_map(None)?;
                 for (key, value) in map {
                     if key == "_meta" {
@@ -350,6 +543,9 @@ fn join<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut out = None;
     for part in parts {
         let s = out.get_or_insert_with(String::new);
+        if s.len() == LIMIT {
+            break;
+        }
         if !s.is_empty() && !s.ends_with('\n') {
             s.push('\n');
         }
@@ -363,7 +559,10 @@ fn join<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
 }
 
 pub(super) fn exit_code(value: &Value) -> Option<i32> {
-    value.as_i64().and_then(|n| n.try_into().ok())
+    value
+        .as_i64()
+        .and_then(|n| n.try_into().ok())
+        .or_else(|| value.as_str()?.parse().ok())
 }
 
 // Carry marker prefixes across fragments so split authorization and image
@@ -411,7 +610,14 @@ impl HeaderGuard {
             .unwrap_or_default();
         let pending =
             |key: &str, assigned| AUTH_MARKERS.contains(&key) || (assigned && credential_key(key));
-        self.masked = pending(last, trailing.ends_with([':', '=']))
+        self.masked = credential_flag(
+            trailing
+                .split_whitespace()
+                .next_back()
+                .unwrap_or_default()
+                .trim_matches(['\'', '"']),
+        ) == Some(FlagValue::Next)
+            || pending(last, trailing.ends_with([':', '=']))
             || (continued
                 && pending(
                     &joined,
@@ -440,6 +646,7 @@ impl HeaderGuard {
 pub(super) struct Call {
     pub name: String,
     pub detail: String,
+    pub summary: Option<String>,
     pub status: Option<String>,
     pub input: Option<String>,
     pub output: Option<String>,
@@ -449,7 +656,7 @@ pub(super) struct Call {
     pub locations: Vec<ToolLocation>,
     pub diff: Option<String>,
     // ACP content is independent of rawOutput.
-    pub content: Option<String>,
+    content: Vec<String>,
     output_guard: HeaderGuard,
     content_guard: HeaderGuard,
     output_full: bool,
@@ -461,37 +668,43 @@ impl Call {
             + self.detail.capacity()
             + [
                 &self.status,
+                &self.summary,
                 &self.input,
                 &self.output,
                 &self.cwd,
                 &self.diff,
-                &self.content,
             ]
             .into_iter()
             .flatten()
             .map(String::capacity)
             .sum::<usize>()
+            + self.content.capacity() * size_of::<String>()
+            + self.content.iter().map(String::capacity).sum::<usize>()
             + locations_heap_bytes(&self.locations)
             + self.output_guard.tail.capacity()
             + self.content_guard.tail.capacity()
     }
 
     pub(super) fn snapshot(&self, id: Option<String>, done: bool) -> HistoryToolCall {
+        let raw = self.displayed_output(done);
+        let content_is_superset = raw.is_some_and(|raw| {
+            self.content
+                .iter()
+                .any(|part| block_range(part, raw).is_some() && block_range(raw, part).is_none())
+        });
+        let raw = raw.filter(|_| !content_is_superset);
+        let mut emitted = HashSet::new();
+        let content = self.content.iter().map(String::as_str).filter(|part| {
+            !raw.is_some_and(|raw| block_range(raw, part).is_some())
+                && emitted.insert(output_body(part))
+        });
         HistoryToolCall {
             call_id: id,
             name: self.name.clone(),
-            detail: if self.detail.is_empty() {
-                self.status.clone().unwrap_or_default()
-            } else {
-                self.detail.clone()
-            },
+            detail: self.summary.as_ref().unwrap_or(&self.detail).clone(),
             status: self.status.clone(),
             input: self.input.clone(),
-            output: join(
-                self.displayed_output(done)
-                    .into_iter()
-                    .chain(self.content.as_deref()),
-            ),
+            output: join(raw.into_iter().chain(content)),
             exit_code: self.exit_code,
             kind: self.kind,
             cwd: self.cwd.clone(),
@@ -501,14 +714,41 @@ impl Call {
     }
 
     pub fn acp_output(&mut self, value: &Value) {
-        self.output = match value {
-            Value::String(text) => Some(self.output_guard.display(text).to_owned()),
-            _ => snippet(value),
-        };
+        if let Some(output) = result_text(value, &mut self.output_guard, JSON_NESTING_LIMIT) {
+            self.output = Some(output);
+        } else if value.as_str() == Some("") {
+            self.output = None;
+        }
     }
 
-    pub fn acp_content<'a>(&mut self, parts: impl Iterator<Item = &'a str>) {
-        self.content = join(parts.map(|text| self.content_guard.display(text)));
+    pub fn command_output(&mut self, value: &Value) {
+        if self.output.as_deref() == Some(REDACTED)
+            || ["output", "stdout", "stderr", "aggregatedOutput"]
+                .iter()
+                .all(|key| value[*key].is_null())
+        {
+            return;
+        }
+        if let Some(output) = result_text(value, &mut self.output_guard, JSON_NESTING_LIMIT) {
+            self.output = Some(output);
+        }
+    }
+
+    pub fn acp_content<'a>(&mut self, parts: impl Iterator<Item = &'a Value>) {
+        self.content.clear();
+        let mut remaining = LIMIT;
+        for value in parts {
+            let Some(room) = remaining.checked_sub(size_of::<String>()) else {
+                break;
+            };
+            if let Some(text) = result_text(value, &mut self.content_guard, JSON_NESTING_LIMIT) {
+                let text = prefix(&text, room);
+                if !text.is_empty() {
+                    self.content.push(text.to_owned());
+                    remaining = room - text.len();
+                }
+            }
+        }
     }
 
     fn displayed_output(&self, done: bool) -> Option<&str> {
@@ -631,6 +871,114 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn tool_commands_extract_aliases_and_redact_argv_within_budget() {
+        for key in COMMAND_FIELDS {
+            let input = json!({(key): ["pwsh", "-Command", "Get-Item file.typ"]});
+            for input in [input.clone(), json!(input.to_string())] {
+                assert_eq!(
+                    command(&input).as_deref(),
+                    Some(r#"pwsh -Command "Get-Item file.typ""#)
+                );
+            }
+        }
+        let input =
+            json!({"command": {"argv": ["curl", "--token", "SENTINEL", "http://127.0.0.1/path"]}});
+        assert_eq!(
+            command(&input).as_deref(),
+            Some("curl --token [REDACTED] http://127.0.0.1/path")
+        );
+        for malformed in [
+            json!(r#"{"command":"broken"#),
+            json!({"cmd": {"unrecognized": "ls"}}),
+            json!({"argv": ["ls", {"secret":"SENTINEL"}]}),
+            json!({"argv": []}),
+        ] {
+            assert_eq!(command(&malformed), None);
+        }
+        let command_line = command(&json!(["echo", "\u{2028}".repeat(LIMIT)])).unwrap();
+        assert!(command_line.len() <= LIMIT);
+        assert_eq!(
+            tool_summary(&json!({"description": "List files\nmetadata"})).as_deref(),
+            Some("List files")
+        );
+        assert_eq!(
+            tool_summary(&json!({"toolSummary": "Authorization: SENTINEL"})).as_deref(),
+            Some(REDACTED)
+        );
+    }
+
+    #[test]
+    fn tool_output_deduplicates_complete_blocks_and_keeps_unique_stream_text() {
+        let mut call = Call::default();
+        let wrapped = json!({
+            "output": "one\none\n\nwarning\nextra\n",
+            "aggregatedOutput": "another unique block\n",
+            "stdout": "one\none\n\n",
+            "stderr": "warning\n",
+            "exit_code": "9",
+        });
+        let wrapped = json!(wrapped.to_string());
+        call.acp_output(&wrapped);
+        call.acp_content(
+            [
+                &json!("warning"),
+                &json!("more\nmore"),
+                &json!("more\nmore"),
+            ]
+            .into_iter(),
+        );
+        call.exit_code = result_exit_code(&wrapped);
+        for done in [false, true] {
+            let snapshot = call.snapshot(Some("same-call".into()), done);
+            assert_eq!(snapshot.exit_code, Some(9));
+            assert_eq!(
+                snapshot.output.as_deref(),
+                Some(
+                    "stdout: one\none\n\nstderr: warning\nextra\nanother unique block\nmore\nmore"
+                )
+            );
+        }
+        call.acp_output(&json!({"output":"shared\r\n"}));
+        call.acp_output(&json!({"exitCode": 0}));
+        call.acp_content([&json!("shared"), &json!("unique")].into_iter());
+        assert_eq!(
+            call.snapshot(None, true).output.as_deref(),
+            Some("shared\r\nunique")
+        );
+        call.acp_content([&json!("shared\r\nunique\nunique")].into_iter());
+        assert_eq!(
+            call.snapshot(None, true).output.as_deref(),
+            Some("shared\r\nunique\nunique")
+        );
+    }
+
+    #[test]
+    fn tool_output_redacts_structured_images_and_split_headers() {
+        let mut call = Call::default();
+        call.acp_output(&json!({"type": "image", "output": "SENTINEL"}));
+        assert_eq!(call.snapshot(None, true).output.as_deref(), Some(REDACTED));
+        call.acp_output(&json!(r#"{"mimeType":"image/png","stdout":"SENTINEL"}"#));
+        assert_eq!(call.snapshot(None, true).output.as_deref(), Some(REDACTED));
+        call.acp_output(&json!({"output": "Author"}));
+        call.acp_output(&json!({"output": "ization:", "stdout": "SENTINEL"}));
+        assert!(
+            !call
+                .snapshot(None, false)
+                .output
+                .unwrap()
+                .contains("SENTINEL")
+        );
+        call.acp_output(&json!({"unknown": "SENTINEL"}));
+        assert_eq!(call.snapshot(None, true).output.as_deref(), Some(REDACTED));
+
+        let mut call = Call::default();
+        call.delta("X-Api-");
+        call.delta("Key: ");
+        call.command_output(&json!({"aggregatedOutput": {"stdout": "SENTINEL"}}));
+        assert_eq!(call.snapshot(None, true).output.as_deref(), Some(REDACTED));
+    }
+
+    #[test]
     fn bounded_structured_fields_redact_nested_credentials_and_argv() {
         let input = json!({
             "args": ["curl", "--user", "SENTINEL", "--api-key", "SENTINEL"],
@@ -661,10 +1009,10 @@ mod tests {
         ] {
             let mut call = Call::default();
             for part in [first, second, "SENTINEL"] {
-                call.acp_content(std::iter::once(part));
+                call.acp_content(std::iter::once(&json!(part)));
             }
             call.acp_output(&json!("token count: 27"));
-            assert_eq!(call.content.as_deref(), Some(REDACTED));
+            assert_eq!(call.content, [REDACTED]);
             assert_eq!(call.output.as_deref(), Some("token count: 27"));
         }
     }

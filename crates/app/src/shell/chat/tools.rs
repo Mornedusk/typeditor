@@ -32,7 +32,8 @@ impl Workbench {
             ToolKind::Other => "more-horizontal",
         };
         let failed = step.failed();
-        let active = running && !step.done && !failed && step.status.as_deref() != Some("pending");
+        let status = step.status.as_deref().and_then(tool_status);
+        let active = running && !step.done && !failed && status != Some(K::ChatPlanPending);
         let (glyph, ink) = if failed {
             ("error", palette.crimson)
         } else if step.done {
@@ -56,18 +57,28 @@ impl Workbench {
             .unwrap_or_else(Instant::now)
             .saturating_duration_since(step.started_at);
         let duration = timeline::duration(&self.tr, elapsed);
-        let summary = step.summary();
-        let mut heading = step.name.to_string();
+        let raw_summary = step.summary();
+        let name = tool_title(&self.tr, step.kind, &step.name);
+        let root = self.assistant.origin.as_deref();
+        let (name, summary) = tool_heading(&self.tr, name, &raw_summary, step.kind, root);
+        let mut heading = name.clone();
         if !summary.is_empty() {
             heading.push_str(" · ");
             heading.push_str(&summary);
         }
-        if let Some(status) = &step.status
-            && status != &summary
-        {
-            heading.push_str(" · ");
-            heading.push_str(status);
-        }
+        let status = if failed {
+            K::AiToolFailed
+        } else if step.done {
+            K::AiToolCompleted
+        } else {
+            status.unwrap_or(if active {
+                K::AiToolRunning
+            } else {
+                K::ChatPlanPending
+            })
+        };
+        heading.push_str(" · ");
+        heading.push_str(self.tr.text(status));
         let header = row()
             .id(("tool-header", index))
             .debug_selector(move || format!("tool-header-{turn}-{index}"))
@@ -90,7 +101,7 @@ impl Workbench {
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(ui.text_primary))
-                    .child(step.name.clone()),
+                    .child(name),
             )
             .child(div().min_w_0().flex_1().truncate().child(summary))
             .child(div().size(px(14.)).flex_shrink_0().child(state))
@@ -99,11 +110,8 @@ impl Workbench {
                 d.child(
                     div()
                         .debug_selector(move || format!("tool-exit-{turn}-{index}-{code}"))
-                        .rounded(px(4.))
                         .flex_shrink_0()
-                        .px(px(4.))
                         .text_size(px(11.5))
-                        .bg(rgb(ui.bg_canvas))
                         .text_color(rgb(ink))
                         .child(
                             self.tr
@@ -138,8 +146,6 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .rounded(px(6.))
-            .bg(rgb(ui.bg_elevated))
             .child(header)
             .when(step.expanded, |card| {
                 card.child(self.tool_details(turn, index, step, cx))
@@ -176,12 +182,11 @@ impl Workbench {
             .overflow_y_scroll()
             .max_h(px(DETAILS_HEIGHT))
             .min_w_0()
-            .p(px(8.))
-            .gap(px(8.))
-            .rounded(px(6.))
+            .px(px(6.))
+            .pb(px(6.))
+            .gap(px(4.))
             .text_size(px(12.))
             .line_height(px(18.))
-            .bg(rgb(ui.bg_canvas))
             .text_color(rgb(ui.text_primary))
             .when_some(step.cwd.clone(), |details, cwd| {
                 details.child(
@@ -192,9 +197,6 @@ impl Workbench {
                         .flex_shrink_0()
                         .self_start()
                         .gap(px(4.))
-                        .px(px(4.))
-                        .rounded(px(4.))
-                        .bg(rgb(ui.bg_elevated))
                         .text_color(rgb(ui.text_secondary))
                         .child(chrome::icon("folder", 12., ui.text_secondary).flex_shrink_0())
                         .child(
@@ -202,26 +204,41 @@ impl Workbench {
                                 .min_w_0()
                                 .truncate()
                                 .font_family("monospace")
-                                .child(cwd),
+                                .child(display_tool_path(&cwd, self.assistant.origin.as_deref())),
                         ),
                 )
             })
             .when_some(step.input.as_ref(), |details, input| {
                 let copy = self.chat_copy(format!("tool-copy-input-{turn}-{index}"), input.clone());
-                let body = if execute {
-                    row()
-                        .items_start()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(rgb(ui.text_secondary))
-                                .child("$"),
-                        )
-                        .child(div().min_w_0().flex_1().child(input.clone()))
-                } else {
-                    div().child(input.clone())
-                };
+                if execute {
+                    return details.child(
+                        row()
+                            .debug_selector(move || format!("tool-command-{turn}-{index}"))
+                            .items_start()
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(rgb(ui.bg_elevated))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family("monospace")
+                                    .text_color(rgb(ui.text_secondary))
+                                    .child("$"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .font_family("monospace")
+                                    .child(input.clone()),
+                            )
+                            .child(copy),
+                    );
+                }
                 details.child(
                     col()
                         .flex_shrink_0()
@@ -234,7 +251,7 @@ impl Workbench {
                                 .child(spacer())
                                 .child(copy),
                         )
-                        .child(body.font_family("monospace")),
+                        .child(div().font_family("monospace").child(input.clone())),
                 )
             })
             .when_some(step.output.clone(), |details, output| {
@@ -278,15 +295,17 @@ impl Workbench {
                     .child(
                         self.chat_copy(format!("tool-copy-output-{turn}-{index}"), output.clone()),
                     );
-                details.child(
-                    col()
-                        .flex_shrink_0()
-                        .min_w_0()
-                        .child(heading)
-                        .when(!execute || step.output_open, |section| {
-                            section.child(div().font_family("monospace").child(output))
-                        }),
-                )
+                details.child(col().flex_shrink_0().min_w_0().child(heading).when(
+                    !execute || step.output_open,
+                    |section| {
+                        section.child(
+                            div()
+                                .debug_selector(move || format!("tool-output-body-{turn}-{index}"))
+                                .font_family("monospace")
+                                .child(output),
+                        )
+                    },
+                ))
             })
             .children(
                 step.locations
@@ -325,10 +344,11 @@ impl Workbench {
             .line
             .and_then(|n| n.checked_sub(1))
             .map(|n| n as usize);
+        let path_label = display_tool_path(&location.path, self.assistant.origin.as_deref());
         let label = if let Some(line) = line {
-            format!("{}:{}", location.path, line + 1)
+            format!("{path_label}:{}", line + 1)
         } else {
-            location.path.clone()
+            path_label
         };
         keyboard_focus(row().id(("tool-location", j)), mode)
             .debug_selector(move || format!("tool-location-{turn}-{index}-{j}"))
@@ -459,22 +479,125 @@ fn disclosure_icon(open: bool) -> &'static str {
     }
 }
 
-// Codex supplies the command itself. ACP can supply a JSON input object with
-// the command nested inside it. The card copies the command without the prompt.
-pub(super) fn normalize_command_input(input: String, detail: &str) -> String {
+pub(super) fn tool_status(status: &str) -> Option<K> {
+    match status.to_ascii_lowercase().as_str() {
+        "completed" | "complete" | "succeeded" | "success" => Some(K::AiToolCompleted),
+        "running" | "inprogress" | "in_progress" | "started" => Some(K::AiToolRunning),
+        "pending" | "queued" | "waiting" => Some(K::ChatPlanPending),
+        "failed" | "error" | "cancelled" | "canceled" | "denied" | "declined" | "interrupted" => {
+            Some(K::AiToolFailed)
+        }
+        _ => None,
+    }
+}
+
+fn tool_title(tr: &I18nBundle, kind: ToolKind, name: &str) -> String {
+    let default = name.trim().is_empty() || tool_status(name).is_some();
+    let key = match (kind, name.to_ascii_lowercase().as_str()) {
+        (_, "file") => K::MenuFile,
+        (ToolKind::Execute, "commandexecution" | "execute" | "shell" | "terminal") => {
+            K::CommandKind
+        }
+        (ToolKind::Read, "read") => K::OpenFile,
+        (ToolKind::Edit, "edit" | "filechange" | "delete" | "move") => K::MenuEdit,
+        (ToolKind::Web, "fetch") => K::OpenExternalLink,
+        (ToolKind::Search | ToolKind::Web, "search" | "websearch") => K::Search,
+        (ToolKind::Agent, "collabagenttoolcall" | "collabtoolcall") => K::Agent,
+        (ToolKind::Image, "imageview" | "imagegeneration") => K::CodeActionImage,
+        _ if default => match kind {
+            ToolKind::Execute => K::CommandKind,
+            ToolKind::Read => K::OpenFile,
+            ToolKind::Edit => K::MenuEdit,
+            ToolKind::Search | ToolKind::Web => K::Search,
+            ToolKind::Agent => K::Agent,
+            ToolKind::Image => K::CodeActionImage,
+            ToolKind::Mcp => return "MCP".into(),
+            ToolKind::Other => K::CommandColumn,
+        },
+        _ => return name.to_owned(),
+    };
+    tr.text(key).to_owned()
+}
+
+fn drive_path(text: &str) -> bool {
+    matches!(text.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn normalized_drive_path(path: &str) -> &str {
+    path.strip_prefix('/')
+        .filter(|text| drive_path(text))
+        .unwrap_or(path)
+}
+
+fn display_tool_path(path: &str, root: Option<&Path>) -> String {
+    let path = normalized_drive_path(path);
+    root.and_then(|root| Path::new(path).strip_prefix(root).ok())
+        .filter(|relative| !relative.as_os_str().is_empty())
+        .map_or_else(
+            || path.to_owned(),
+            |relative| relative.to_string_lossy().into_owned(),
+        )
+}
+
+fn tool_heading(
+    tr: &I18nBundle,
+    name: String,
+    summary: &str,
+    kind: ToolKind,
+    root: Option<&Path>,
+) -> (String, String) {
+    let file_title = name.strip_prefix("File ");
+    let path_like = |text: &str| drive_path(normalized_drive_path(text));
+    let file = matches!(kind, ToolKind::Read | ToolKind::Edit | ToolKind::Image)
+        || file_title.is_some()
+        || path_like(&name)
+        || path_like(summary);
+    if !file || kind == ToolKind::Execute {
+        let summary = if name == summary {
+            String::new()
+        } else {
+            summary.to_owned()
+        };
+        return (name, summary);
+    }
+    let path = display_tool_path(file_title.unwrap_or(&name), root);
+    let mut summary = display_tool_path(summary, root);
+    if path == summary {
+        summary.clear();
+    }
+    let name = if file_title.is_some() {
+        format!("{} {path}", tr.text(K::MenuFile))
+    } else {
+        path
+    };
+    (name, summary)
+}
+
+// Older snapshots can carry an already-redacted ACP input object.
+pub(super) fn normalize_command_input(input: String) -> String {
     let trimmed = input.trim_start();
-    if !trimmed.starts_with('{') || !detail.is_empty() && trimmed.starts_with(detail) {
+    if !trimmed.starts_with('{') {
         return input;
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&input)
-        && let Some(command) = value["command"].as_str()
-    {
-        return command.to_owned();
-    }
-    input
+    (input.len() <= DISPLAY_BYTES)
+        .then(|| serde_json::from_str::<serde_json::Value>(&input).ok())
+        .flatten()
+        .and_then(|value| {
+            ["CommandLine", "commandLine", "command", "cmd", "argv"]
+                .into_iter()
+                .filter_map(|key| value[key].as_str())
+                .find(|command| !command.trim_start().starts_with('{'))
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
 fn canonical_tool_target(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    let path = path
+        .to_str()
+        .map(|path| Path::new(normalized_drive_path(path)))
+        .unwrap_or(path);
     let path = typeditor_core::vfs::canonical_root(&root.join(path))?;
     if !path.starts_with(root) {
         return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -603,16 +726,130 @@ mod tests {
     fn execute_command_preserves_raw_text_and_unwraps_acp_input() {
         let command = " cargo test\n  cargo fmt --check ";
         let wrapped = serde_json::json!({"command": command, "cwd": "src"}).to_string();
-        assert_eq!(normalize_command_input(wrapped, "cargo test"), command);
-        assert_eq!(
-            normalize_command_input(command.into(), "cargo test"),
-            command
-        );
+        assert_eq!(normalize_command_input(wrapped), command);
+        assert_eq!(normalize_command_input(command.into()), command);
 
-        let literal = r#"{"command":"example"}"#;
-        assert_eq!(normalize_command_input(literal.into(), literal), literal);
-        let truncated = r#"{"command":"partial"#;
-        assert_eq!(normalize_command_input(truncated.into(), ""), truncated);
+        for invalid in [r#"{"unrecognized":"example"}"#, r#"{"command":"partial"#] {
+            assert!(normalize_command_input(invalid.into()).is_empty());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn tool_file_heading_localizes_and_shows_one_normalized_path() {
+        let summary = "/D:/paper/doc.typ";
+        for (locale, label, states) in [
+            (Locale::ZhCn, "文件", ["已完成", "运行中", "失败"]),
+            (Locale::EnUs, "File", ["Completed", "Running", "Failed"]),
+        ] {
+            let tr = I18nBundle::builtin(locale);
+            for (status, label) in ["completed", "running", "failed"].into_iter().zip(states) {
+                assert_eq!(tr.text(tool_status(status).unwrap()), label);
+            }
+            assert_eq!(
+                tool_heading(
+                    &tr,
+                    format!("File {summary}"),
+                    summary,
+                    ToolKind::Other,
+                    None
+                ),
+                (format!("{label} D:/paper/doc.typ"), String::new())
+            );
+            assert_eq!(
+                tool_heading(
+                    &tr,
+                    summary.into(),
+                    "D:/paper/doc.typ",
+                    ToolKind::Other,
+                    None
+                ),
+                ("D:/paper/doc.typ".into(), String::new())
+            );
+        }
+        let root = std::env::temp_dir().join("workspace");
+        let path = root.join("chapters").join("doc.typ");
+        assert_eq!(
+            display_tool_path(&path.to_string_lossy(), Some(&root)),
+            Path::new("chapters").join("doc.typ").to_string_lossy()
+        );
+    }
+
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    #[::core::prelude::v1::test]
+    fn tool_disclosures_clear_hover_and_keep_terminal_controls() {
+        use crate::shell::tests::{WORKFLOW, project_window};
+
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Hi");
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant.open = true;
+                s.settings.assistant_width = Some(520.);
+                let mut message = Message::default();
+                message.observe(
+                    SessionEvent::ToolActivity {
+                        call_id: Some("tool".into()),
+                        name: "commandExecution".into(),
+                        detail: "List files".into(),
+                        status: Some("inProgress".into()),
+                        input: Some(r#"{"CommandLine":"ls -a"}"#.into()),
+                        output: Some("first\nfirst\nsecond".into()),
+                        done: false,
+                        exit_code: None,
+                        kind: ToolKind::Execute,
+                        cwd: None,
+                        locations: Vec::new(),
+                        diff: None,
+                    },
+                    Instant::now(),
+                );
+                s.assistant.chat.messages.push(message);
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        let work = v.debug_bounds("worked-0-0").unwrap().center();
+        v.simulate_click(work, Default::default());
+        v.run_until_parked();
+        let header = v.debug_bounds("tool-header-0-0").unwrap().center();
+        assert!(v.debug_bounds("tool-command-0-0").is_none());
+        v.simulate_click(header, Default::default());
+        v.run_until_parked();
+        assert!(v.debug_bounds("tool-command-0-0").is_some());
+        assert!(v.debug_bounds("tool-output-body-0-0").is_some());
+        for selector in ["tool-header-0-0", "tool-output-toggle-0-0"] {
+            let bounds = v.debug_bounds(selector).unwrap();
+            let has_wash = |v: &mut gpui::VisualTestContext| {
+                v.update(|w, cx| {
+                    let rect = w.pixel_snap_bounds(bounds).scale(w.scale_factor());
+                    let paint = rgb(shell.read(cx).ui().bg_editor).into();
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| q.bounds == rect && q.background == paint)
+                })
+            };
+            v.simulate_mouse_move(bounds.center(), None, Default::default());
+            v.run_until_parked();
+            assert!(has_wash(&mut v), "{selector} hover");
+            v.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, Default::default());
+            v.run_until_parked();
+            assert!(!has_wash(&mut v), "{selector} leave");
+        }
+        let output = v.debug_bounds("tool-output-toggle-0-0").unwrap().center();
+        v.simulate_click(output, Default::default());
+        v.run_until_parked();
+        assert!(v.debug_bounds("tool-output-body-0-0").is_none());
+        let copy = v.debug_bounds("tool-copy-input-0-0").unwrap().center();
+        v.simulate_click(copy, Default::default());
+        v.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("ls -a")
+            );
+        });
+        app.quit();
     }
 
     #[::core::prelude::v1::test]
@@ -631,10 +868,43 @@ mod tests {
             canonical_tool_target(&root, Path::new("inside.typ"))?,
             inside
         );
-        for escape in [Path::new("..").join("outside.typ"), outside] {
+        let relative_escape = Path::new("..").join("outside.typ");
+        for escape in [&relative_escape, &outside] {
             assert_eq!(
-                canonical_tool_target(&root, &escape).unwrap_err().kind(),
+                canonical_tool_target(&root, escape).unwrap_err().kind(),
                 ErrorKind::PermissionDenied,
+            );
+        }
+        for unchanged in [
+            "inside.typ",
+            "D:inside.typ",
+            "/D:inside.typ",
+            "/workspace/inside.typ",
+            "//D:/workspace/inside.typ",
+            "//server/share/inside.typ",
+            r"\\server\share\inside.typ",
+            "file:///D:/workspace/inside.typ",
+        ] {
+            assert_eq!(normalized_drive_path(unchanged), unchanged);
+        }
+        #[cfg(windows)]
+        {
+            let drive = |path: &Path| format!("/{}", path.to_string_lossy().replace('\\', "/"));
+            assert_eq!(
+                canonical_tool_target(&root, Path::new(&drive(&inside)))?,
+                inside
+            );
+            assert_eq!(
+                canonical_tool_target(&root, Path::new(&drive(&outside)))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                canonical_tool_target(&root, Path::new(&drive(&root)))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
             );
         }
         assert_eq!(

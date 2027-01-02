@@ -3,11 +3,415 @@
 use super::*;
 use gpui_component::text::{InlineElement, InlineRenderContext};
 use lru::LruCache;
+use std::borrow::Cow;
 use std::{collections::HashSet, num::NonZeroUsize};
 use std::{ops::Range, sync::Mutex};
 use typeditor_editor::view::{
     MathDialect, MathSnippetCompiler, MathSnippetKey, RenderedMathSnippet,
 };
+
+pub(super) const STREAMING_LINK: &str = "#streaming-pending";
+
+fn trailing_inline_start(source: &str) -> Option<usize> {
+    let mut start = None;
+    let mut offset = 0;
+    let mut fence: Option<(u8, usize, usize, usize)> = None;
+    for line in source.split_inclusive('\n') {
+        let line_body = line.trim_end_matches(['\r', '\n']);
+        let mut content = line_body;
+        let mut quotes = 0;
+        while let Some(quoted) = content.trim_start_matches(' ').strip_prefix('>') {
+            quotes += 1;
+            content = quoted.strip_prefix(' ').unwrap_or(quoted);
+        }
+        let trimmed = content.trim_start_matches(' ');
+        let indent = content.len() - trimmed.len();
+        if let Some((byte, width, depth, list_indent)) = fence {
+            if quotes < depth || (indent < list_indent && !trimmed.is_empty()) {
+                fence = None;
+            } else {
+                let run = trimmed.bytes().take_while(|b| *b == byte).count();
+                if indent <= list_indent + 3 && run >= width && trimmed[run..].trim().is_empty() {
+                    fence = None;
+                }
+                offset += line.len();
+                continue;
+            }
+        }
+        let list = match trimmed.as_bytes() {
+            [b'-' | b'+' | b'*', b' ', ..] => 2,
+            bytes => {
+                let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+                if (1..=9).contains(&digits)
+                    && matches!(bytes.get(digits..), Some([b'.' | b')', b' ', ..]))
+                {
+                    digits + 2
+                } else {
+                    0
+                }
+            }
+        };
+        let body = trimmed[list..].trim_start_matches(' ');
+        let list_indent = if list == 0 {
+            0
+        } else {
+            content.len() - body.len()
+        };
+        let indented = indent >= 4 || trimmed.starts_with('\t');
+        let opener = body
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|b| matches!(b, b'`' | b'~'));
+        let fence_run = opener.and_then(|byte| {
+            let run = body.bytes().take_while(|b| *b == byte).count();
+            (run >= 3 && (byte != b'`' || !body[run..].contains('`'))).then_some((byte, run))
+        });
+        if let Some((byte, run)) = fence_run
+            && (!indented || start.is_some())
+        {
+            fence = Some((byte, run, quotes, list_indent));
+            start = None;
+        } else if trimmed.trim().is_empty() {
+            start = None;
+        } else if !indented {
+            if list != 0 {
+                start = Some(offset + line_body.len() - body.len());
+            } else {
+                start.get_or_insert(offset);
+            }
+        }
+        offset += line.len();
+    }
+    start
+}
+
+pub(super) fn stabilize_streaming_markdown(src: &str) -> Cow<'_, str> {
+    let end = src.trim_end().len();
+    let Some(start) = trailing_inline_start(&src[..end]) else {
+        return Cow::Borrowed(src);
+    };
+    let bytes = src.as_bytes();
+    let mut last_tick_run = HashMap::new();
+    let mut runs = start;
+    while let Some(offset) = bytes[runs..end].iter().position(|&b| b == b'`') {
+        let run = runs + offset;
+        runs = run + bytes[run..end].iter().take_while(|&&b| b == b'`').count();
+        last_tick_run.insert(runs - run, run);
+    }
+    let mut brackets = Vec::new();
+    let mut marks = Vec::new();
+    let mut unclosed_tick = None;
+    let mut bang = None;
+    let mut math: Option<(usize, &str)> = None;
+    let mut i = start;
+    while i < end {
+        if let Some((_, close)) = math {
+            if bytes[i..end].starts_with(close.as_bytes()) {
+                math = None;
+                i += close.len();
+                continue;
+            }
+            if matches!(bytes[i], b'\r' | b'\n') && matches!(close, "$" | "\\)") {
+                math = None;
+            } else {
+                i += if bytes[i] == b'\\' && i + 1 < end {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+        }
+        let start = i;
+        let byte = bytes[i];
+        i += 1;
+        match byte {
+            b'\\' if i < end => {
+                if let Some(close) = match bytes[i] {
+                    b'(' => Some("\\)"),
+                    b'[' => Some("\\]"),
+                    _ => None,
+                } {
+                    math = Some((start, close));
+                }
+                i += 1;
+            }
+            b'$' => {
+                let close = if bytes.get(i) == Some(&b'$') {
+                    i += 1;
+                    "$$"
+                } else {
+                    "$"
+                };
+                let currency = close == "$"
+                    && bytes.get(i).is_some_and(u8::is_ascii_digit)
+                    && !bytes[i..end].contains(&b'$');
+                if !currency {
+                    math = Some((start, close));
+                }
+            }
+            b'!' => bang = Some(start),
+            b'<' if ["https://", "http://", "file://", "mailto:"]
+                .iter()
+                .any(|scheme| bytes[i..end].starts_with(scheme.as_bytes())) =>
+            {
+                let len = bytes[i..end]
+                    .iter()
+                    .take_while(|&&b| !matches!(b, b'<' | b'>') && !b.is_ascii_whitespace())
+                    .count();
+                if bytes.get(i + len) == Some(&b'>') {
+                    i += len + 1;
+                }
+            }
+            b'[' => brackets.push((start, marks.len(), bang.is_some_and(|pos| pos + 1 == start))),
+            b']' => {
+                if let Some((label, mark_depth, image)) = brackets.pop()
+                    && bytes.get(i) == Some(&b'(')
+                    && label + 1 < start
+                {
+                    match link_destination_end(bytes, i + 1, end) {
+                        Ok(close) => {
+                            marks.truncate(mark_depth);
+                            unclosed_tick = None;
+                            i = close;
+                        }
+                        Err(_) if unclosed_tick.is_some_and(|(pos, _, _)| pos < label) => break,
+                        Err(suffix) if !image => {
+                            return Cow::Owned(format!(
+                                "{}({STREAMING_LINK}){}",
+                                &src[..i],
+                                &src[suffix..]
+                            ));
+                        }
+                        Err(_) => return Cow::Borrowed(src),
+                    }
+                }
+            }
+            b'*' | b'~' | b'`' => {
+                while i < end && bytes[i] == byte {
+                    i += 1;
+                }
+                let mark = &src[start..i];
+                if byte == b'`' {
+                    if last_tick_run.get(&mark.len()).is_some_and(|&pos| pos >= i) {
+                        // A matching run is guaranteed. Advance past the code
+                        // once, including any unmatched runs within it.
+                        while i < end {
+                            if bytes[i] != b'`' {
+                                i += 1;
+                                continue;
+                            }
+                            let run = i;
+                            while i < end && bytes[i] == b'`' {
+                                i += 1;
+                            }
+                            if i - run == mark.len() {
+                                break;
+                            }
+                        }
+                    } else if i < end {
+                        unclosed_tick.get_or_insert((start, mark, marks.len()));
+                    }
+                } else if matches!(mark, "**" | "~~") {
+                    let before = src[..start].chars().next_back();
+                    let after = src[i..end].chars().next();
+                    let space_before = before.is_none_or(char::is_whitespace);
+                    let space_after = after.is_none_or(char::is_whitespace);
+                    let punct_before = before.is_some_and(|c| c.is_ascii_punctuation());
+                    let punct_after = after.is_some_and(|c| c.is_ascii_punctuation());
+                    let can_close = !space_before && (!punct_before || space_after || punct_after);
+                    let can_open = !space_after && (!punct_after || space_before || punct_before);
+                    let mark_depth = brackets.last().map_or(0, |&(_, depth, _)| depth);
+                    if can_close && marks.len() > mark_depth && marks.last() == Some(&mark) {
+                        marks.pop();
+                    } else if can_open {
+                        marks.push(mark);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, mark, mark_depth)) = unclosed_tick {
+        let pad = if bytes[end - 1] == b'`' { " " } else { "" };
+        let mut display = format!("{}{pad}{mark}", &src[..end]);
+        marks.truncate(mark_depth);
+        display.extend(marks.into_iter().rev());
+        display.push_str(&src[end..]);
+        return Cow::Owned(display);
+    }
+    if let Some((start, close)) = math
+        && close.starts_with('$')
+    {
+        let mut display = src[..start].to_owned();
+        display.push_str(&src[start + close.len()..end]);
+        display.extend(marks.into_iter().rev());
+        display.push_str(&src[end..]);
+        return Cow::Owned(display);
+    }
+    if let Some(&(label, _, false)) = brackets.last()
+        && !src[label + 1..end].trim().is_empty()
+    {
+        return Cow::Owned(format!("{}]({STREAMING_LINK}){}", &src[..end], &src[end..]));
+    }
+    if marks.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    let mut display = src[..end].to_owned();
+    display.extend(marks.into_iter().rev());
+    display.push_str(&src[end..]);
+    Cow::Owned(display)
+}
+
+fn link_destination_end(bytes: &[u8], start: usize, end: usize) -> Result<usize, usize> {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut i = start;
+    let mut first_newline = None;
+    let mut has_destination = false;
+    while i < end {
+        let byte = bytes[i];
+        if byte == b'\\' {
+            has_destination = true;
+            i += 2;
+            continue;
+        }
+        if matches!(byte, b'\r' | b'\n') {
+            let first = *first_newline.get_or_insert(i);
+            if depth > 0 || quote == Some(b'>') {
+                return Err(first);
+            }
+            if quote.is_none() {
+                while i < end && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if has_destination && !matches!(bytes.get(i), Some(b')' | b'(' | b'\'' | b'"')) {
+                    return Err(first);
+                }
+                continue;
+            }
+        }
+        has_destination |= !byte.is_ascii_whitespace();
+        if let Some(close) = quote {
+            if close == byte {
+                quote = None;
+            }
+        } else {
+            match byte {
+                b'<' if i == start || bytes[i - 1].is_ascii_whitespace() => quote = Some(b'>'),
+                b'\'' | b'"' if depth == 0 && i > start && bytes[i - 1].is_ascii_whitespace() => {
+                    quote = Some(byte);
+                }
+                b'(' => depth += 1,
+                b')' if depth == 0 => return Ok(i + 1),
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    Err(first_newline.unwrap_or(bytes.len()))
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_stabilizes_only_incomplete_inline_content() {
+    for (raw, display) in [
+        ("See [章节", "See [章节](#streaming-pending)"),
+        (
+            "See [章节](file:///D:/项目.typ#L",
+            "See [章节](#streaming-pending)",
+        ),
+        ("[章节](file:///D:/a(b).typ", "[章节](#streaming-pending)"),
+        (
+            "[章节](<file:///D:/foo bar.typ",
+            "[章节](#streaming-pending)",
+        ),
+        (
+            r#"[章节](file:///D:/foo.typ "partial) title"#,
+            "[章节](#streaming-pending)",
+        ),
+        ("A **bold  ", "A **bold**  "),
+        ("A ~~strike", "A ~~strike~~"),
+        ("A `[code](file://", "A `[code](file://`"),
+        ("A ``literal `code", "A ``literal `code``"),
+        ("$x + 1$ then $变量", "$x + 1$ then 变量"),
+        (
+            "Price $50. [label](file:///D:/doc.typ",
+            "Price $50. [label](#streaming-pending)",
+        ),
+        (
+            "[x](file:///C:/dir\nThis is a new sentence",
+            "[x](#streaming-pending)\nThis is a new sentence",
+        ),
+    ] {
+        assert_eq!(stabilize_streaming_markdown(raw), display, "{raw:?}");
+    }
+    for raw in [
+        "[章节](file:///D:/a(b).typ#L2)",
+        "[章节](\n  file:///D:/main.typ#L2\n  \"Title\")",
+        "Before [label]",
+        r"[章节](file:///D:/a\).typ#L2)",
+        "[literal `tick and **stars](https://example.org)",
+        "<https://example.org/[literal>",
+        "**bold** and ~~strike~~",
+        r"Escaped \[label \*\*bold \$变量",
+        "A `[label](file:///D:/open $x **bold`",
+        "```text\n[label](file:///D:/open $x",
+        "~~~text\n[label](file:///D:/open $x",
+        "> ~~~text\n> [label](file:///D:/open $x",
+        "- ```text\n  [label](file:///D:/open $x",
+        "    [label](file:///D:/open $x",
+        "~~~text\n[label](file:///D:/open $x\n~~~",
+        "[label](file:///D:/open\n\nNew paragraph.",
+        "![image](file:///D:/open",
+        "$x + 1$ and $y + 2$",
+    ] {
+        assert!(
+            matches!(stabilize_streaming_markdown(raw), Cow::Borrowed(original) if raw == original),
+            "{raw:?}"
+        );
+    }
+    let mut deep = format!(
+        "[label](file:///D:/{}x{}",
+        "(".repeat(8192),
+        ")".repeat(8192)
+    );
+    assert_eq!(
+        stabilize_streaming_markdown(&deep),
+        "[label](#streaming-pending)"
+    );
+    deep.push(')');
+    assert!(matches!(
+        stabilize_streaming_markdown(&deep),
+        Cow::Borrowed(_)
+    ));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn streaming_markdown_stores_exact_raw_text_for_copy_and_finalization() {
+    let mut message = Message::<Vec<cards::Request>>::default();
+    let now = Instant::now();
+    let source = "Before $x$ [章节](file:///D:/未完成";
+    message.observe(SessionEvent::TextDelta(source.into()), now);
+    let TurnSegment::Prose(block) = &message.segments[0] else {
+        panic!("expected a prose block");
+    };
+    let display = block.markdown_display();
+    assert_eq!(display, "Before $x$ [章节](#streaming-pending)");
+    assert_eq!(block.markdown_display().as_ptr(), display.as_ptr());
+    assert_eq!(block.tail, source);
+    assert_eq!(message.text.display(), source);
+    message.settle(now);
+    let TurnSegment::Prose(block) = &message.segments[0] else {
+        panic!("expected a prose block");
+    };
+    assert_eq!(block.markdown_display(), source);
+    assert_eq!(message.text.display(), source);
+}
+
 const LIMIT: usize = 192;
 // Plans are requested by the virtual list, so visiting a turn promotes
 // its markup and all of its fences together.
@@ -43,13 +447,15 @@ impl Default for MathCache {
 struct Plan {
     fences: highlight::Fences,
     highlighter: Option<highlight::Highlighter>,
-    source_len: usize,
+    source: SharedString,
     markup: SharedString,
+    stable_prefix: Option<(usize, usize)>,
     formulas: Arc<Vec<(Arc<MathSnippetKey>, String)>>,
 }
 struct TurnPlan {
     style: (u32, u32),
     source_len: usize,
+    streaming_prose: bool,
     highlight_bytes: usize,
     segments: HashMap<usize, Arc<Plan>>,
 }
@@ -67,7 +473,13 @@ fn code_ranges(
     }
     if matches!(
         node,
-        Node::Code(_) | Node::InlineCode(_) | Node::Link(_) | Node::Image(_)
+        Node::Code(_)
+            | Node::InlineCode(_)
+            | Node::Link(_)
+            | Node::LinkReference(_)
+            | Node::Image(_)
+            | Node::ImageReference(_)
+            | Node::Definition(_)
     ) {
         if let Some(pos) = node.position() {
             out.push(pos.start.offset..pos.end.offset)
@@ -87,7 +499,7 @@ fn scan(
     let mut fences = highlight::Fences::default();
     use std::fmt::Write;
     let mut ranges = Vec::new();
-    if let Ok(tree) = markdown::to_mdast(&source, &markdown::ParseOptions::default()) {
+    if let Ok(tree) = markdown::to_mdast(&source, &markdown::ParseOptions::gfm()) {
         code_ranges(&tree, &mut ranges, &mut fences, &previous, theme)
     }
     let mut spans = ranges.into_iter().peekable();
@@ -163,14 +575,24 @@ fn scan(
         formulas.push((Arc::new(key), source[i..start].to_string()));
         i = start;
     }
+    // A complete paragraph after the last replacement lets us retain its
+    // formulas even when the active paragraph's synthetic suffix changes.
+    let stable_prefix = if formulas.is_empty() {
+        None
+    } else {
+        source[start..]
+            .find("\n\n")
+            .map(|offset| (start + offset + 2, markup.len() + offset + 2))
+    };
     if !formulas.is_empty() {
         markup.push_str(&source[start..]);
     }
     Plan {
         highlighter: fences.callback(),
         fences,
-        source_len: source.len(),
+        source,
         markup: markup.into(),
+        stable_prefix,
         formulas: Arc::new(formulas),
     }
 }
@@ -178,6 +600,7 @@ impl TurnPlan {
     fn scan(
         sources: Vec<(usize, SharedString)>,
         source_len: usize,
+        streaming_prose: bool,
         style: (u32, u32),
         theme: Theme,
         previous: Option<Arc<Self>>,
@@ -193,7 +616,7 @@ impl TurnPlan {
                 let remaining = MAX_TURN_HIGHLIGHT_BYTES - highlight_bytes;
                 let plan = if let Some(old) = prior
                     && previous.as_ref().is_some_and(|plan| plan.style == style)
-                    && old.source_len == source.len()
+                    && old.source == source
                     && old.fences.bytes <= remaining
                 {
                     old.clone()
@@ -213,6 +636,7 @@ impl TurnPlan {
         Self {
             style,
             source_len,
+            streaming_prose,
             highlight_bytes,
             segments,
         }
@@ -265,13 +689,24 @@ impl MathCache {
         let Some(plan) = self.plan(i, segment) else {
             return (source, ext);
         };
-        if plan.formulas.is_empty() || source.len() < plan.source_len {
+        if plan.formulas.is_empty() {
             return (source, ext);
         }
-        let markup = if source.len() == plan.source_len {
+        // Validate the actual display prefix before applying positions from
+        // the worker. A repaired suffix can disappear or shrink at any delta.
+        let markup = if plan.source == source {
             plan.markup.clone()
+        } else if let Some(suffix) = source.strip_prefix(plan.source.as_str())
+            // Completing a link can hide a previously visible formula in its label.
+            && !(plan.source.ends_with(']') && suffix.starts_with(['(', '[']))
+        {
+            format!("{}{suffix}", plan.markup).into()
+        } else if let Some((raw_end, markup_end)) = plan.stable_prefix
+            && let Some(suffix) = source.strip_prefix(&plan.source[..raw_end])
+        {
+            format!("{}{suffix}", &plan.markup[..markup_end]).into()
         } else {
-            format!("{}{}", plan.markup, &source[plan.source_len..]).into()
+            return (source, ext);
         };
         let plugin = |block| MathRun {
             block,
@@ -292,11 +727,15 @@ impl Workbench {
         };
         let c = &mut chat.math;
         let source_len = m.text.tail.len() + m.text.frozen.len();
+        let streaming_prose =
+            matches!(m.segments.last(), Some(TurnSegment::Prose(block)) if !block.tail.is_empty());
         let previous = c.plans.get(&i).cloned();
         if m.text.is_empty()
-            || previous
-                .as_ref()
-                .is_some_and(|p| p.style == style && p.source_len == source_len)
+            || previous.as_ref().is_some_and(|p| {
+                p.style == style
+                    && p.source_len == source_len
+                    && p.streaming_prose == streaming_prose
+            })
             || !c.scanning.insert(i)
         {
             return;
@@ -306,7 +745,7 @@ impl Workbench {
             .iter()
             .enumerate()
             .filter_map(|(index, segment)| match segment {
-                TurnSegment::Prose(block) => Some((index, block.display())),
+                TurnSegment::Prose(block) => Some((index, block.markdown_display())),
                 _ => None,
             })
             .collect();
@@ -315,7 +754,7 @@ impl Workbench {
         work(
             w,
             cx,
-            move || TurnPlan::scan(sources, source_len, style, theme, previous),
+            move || TurnPlan::scan(sources, source_len, streaming_prose, style, theme, previous),
             move |s, plan, w, cx| {
                 if s.live.generation == generation {
                     let c = &mut s.assistant.chat.math;
@@ -568,6 +1007,104 @@ fn math_message(body: String) -> Message {
     message.settle(now);
     message.completed = Some((Duration::ZERO, "10:00".into()));
     message
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn streaming_markdown_keeps_the_link_row_and_rejects_stale_math_markup() {
+    use super::super::tests::{WORKFLOW, project_window};
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("First\nSecond");
+    let url = url::Url::from_file_path(dir.0.join("main.typ")).unwrap();
+    let body = format!("$x + 1$\n\n[Open source]({url}");
+    let now = Instant::now();
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(340.);
+            s.settings.reduce = true;
+            let mut message = Message::default();
+            message.observe(SessionEvent::TextDelta(body.clone()), now);
+            s.assistant.chat.messages.push(message);
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    let pending_bounds = v.debug_bounds("assistant-prose-0").unwrap();
+    let formula_bounds = v.debug_bounds("vector-formula-0").unwrap();
+    let link = point(
+        pending_bounds.left() + px(12.),
+        pending_bounds.bottom() - px(10.),
+    );
+    v.simulate_click(link, Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .read(cx)
+                .selected_text()
+                .is_none_or(|(text, _)| text.is_empty())
+        );
+    });
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let chat = &mut s.assistant.chat;
+            let plan = chat.math.plan(0, 0).unwrap();
+            assert_eq!(plan.source, "$x + 1$\n\n[Open source](#streaming-pending)");
+            assert_eq!(plan.formulas[0].1, "$x + 1$");
+            let same_length =
+                "界".repeat(plan.source.len() / 3) + &"x".repeat(plan.source.len() % 3);
+            let split_utf8 = format!("{}界", "x".repeat(plan.source.len() - 1));
+            assert!(!split_utf8.is_char_boundary(plan.source.len()));
+            for source in [same_length, split_utf8] {
+                let exact = SharedString::from(source);
+                let (markup, _) = chat.math.extensions(
+                    0,
+                    0,
+                    exact.clone(),
+                    cx.weak_entity(),
+                    MarkdownExtensions::default(),
+                );
+                assert_eq!(markup, exact);
+            }
+            for source in [body.clone(), format!("{body}#L2)")] {
+                let (markup, _) = chat.math.extensions(
+                    0,
+                    0,
+                    source.clone().into(),
+                    cx.weak_entity(),
+                    MarkdownExtensions::default(),
+                );
+                assert_eq!(markup, source.replacen("$x + 1$", "[@](snippet:0)", 1));
+                assert!(!markup.contains(STREAMING_LINK));
+            }
+            chat.messages[0].observe(SessionEvent::TextDelta("#L2)".into()), now);
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    assert_eq!(v.debug_bounds("assistant-prose-0"), Some(pending_bounds));
+    assert_eq!(v.debug_bounds("vector-formula-0"), Some(formula_bounds));
+    v.simulate_click(link, Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(
+            s.editor().unwrap().read(cx).selected_text().unwrap().0,
+            "Second"
+        );
+        let chat = &s.assistant.chat;
+        let source = format!("{body}#L2)");
+        assert_eq!(chat.messages[0].text.display(), source);
+        let plan = chat.math.plan(0, 0).unwrap();
+        assert_eq!(plan.source, source);
+        assert!(!plan.markup.contains(STREAMING_LINK));
+    });
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
@@ -883,7 +1420,7 @@ fn plan_lru_accounts_replacement_and_evicts_by_fence_bytes() {
     for i in 0..32 {
         let source = format!("~~~rust\n// {i}\n{code}~~~");
         let len = source.len();
-        let plan = TurnPlan::scan(vec![(0, source.into())], len, style, theme, None);
+        let plan = TurnPlan::scan(vec![(0, source.into())], len, false, style, theme, None);
         assert!(plan.highlight_bytes > 0 && plan.segments[&0].markup.is_empty());
         cache.remember(i, plan);
         if i == 0 {
@@ -898,7 +1435,7 @@ fn plan_lru_accounts_replacement_and_evicts_by_fence_bytes() {
     let cost = cache.plans.peek(&31).unwrap().highlight_bytes;
     cache.remember(
         31,
-        TurnPlan::scan(vec![(0, "plain".into())], 5, style, theme, None),
+        TurnPlan::scan(vec![(0, "plain".into())], 5, false, style, theme, None),
     );
     assert_eq!(cache.highlight_bytes, previous - cost);
     assert!(cache.highlighter(31, 0).is_none());

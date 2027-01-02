@@ -1,6 +1,7 @@
 //! Request identity belongs to a connection, not a row in a transcript.
 use super::*;
 use typeditor_ai::{ApprovalKind, ApprovalRequest, QuestionRequest};
+use typeditor_theme::contracts::{MotionPhase, MotionTokens};
 
 enum Content<I = Entity<InputState>> {
     Approval(ApprovalRequest),
@@ -74,6 +75,16 @@ impl Request {
     pub fn approval(list: &mut Vec<Self>, generation: u64, r: ApprovalRequest) {
         Self::insert(list, generation, r.request_id.clone(), Content::Approval(r))
     }
+    pub(super) fn resolve_approval(list: &mut [Self], generation: u64, id: &str) {
+        if let Some(request) = list.iter_mut().find(|request| {
+            request.generation == generation
+                && request.id == id
+                && request.open()
+                && matches!(request.content, Content::Approval(_))
+        }) {
+            request.expire();
+        }
+    }
     pub fn question(
         list: &mut Vec<Self>,
         generation: u64,
@@ -124,6 +135,81 @@ impl Conversation {
     }
 }
 impl Workbench {
+    pub(super) fn compaction_row(
+        &self,
+        turn: usize,
+        index: usize,
+        state: &timeline::Compaction,
+        w: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        use timeline::Compaction;
+        let ui = self.ui();
+        let base = row()
+            .w_full()
+            .min_w_0()
+            .h(px(22.))
+            .gap(px(6.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgb(ui.text_secondary));
+        match state {
+            Compaction::Running(started) => {
+                let reduced = self.settings.reduce
+                    || cx.reduce_motion()
+                    || !w.is_visible()
+                    || !self.assistant.chat.streaming();
+                let spec = MotionTokens::standard().resolve(
+                    MotionKind::Modal,
+                    MotionPhase::Enter,
+                    reduced,
+                );
+                let opacity = if spec.is_instant() {
+                    1.
+                } else {
+                    let elapsed = cx
+                        .background_executor()
+                        .now()
+                        .saturating_duration_since(*started);
+                    let t = elapsed.as_secs_f32() * 1000. / f32::from(spec.duration_ms);
+                    if t < 1. {
+                        w.request_animation_frame();
+                    }
+                    spec.curve.sample(t)
+                };
+                base.id("compaction-running")
+                    .debug_selector(move || format!("compaction-running-{turn}-{index}"))
+                    .opacity(opacity)
+                    .child(chrome::icon("clock", 14., ui.text_secondary).flex_shrink_0())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.t(K::AiCompactionRunning)),
+                    )
+                    .into_any_element()
+            }
+            Compaction::Completed(summary) => {
+                let line = || div().h(px(1.)).flex_1().bg(rgb(ui.border_subtle));
+                base.id("compaction-completed")
+                    .debug_selector(move || format!("compaction-completed-{turn}-{index}"))
+                    .child(line())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.t(K::AiCompactionCompleted)),
+                    )
+                    .child(line())
+                    .when_some(summary.clone(), |d, summary| {
+                        d.tooltip(move |w, cx| Tooltip::new(summary.clone()).build(w, cx))
+                    })
+                    .into_any_element()
+            }
+            Compaction::Interrupted => div().into_any_element(),
+        }
+    }
+
     fn answer_request(
         &mut self,
         identity: (u64, usize, &str),
@@ -607,6 +693,55 @@ fn provider_options_wrap_inside_a_320_pixel_assistant_pane() {
     let description = bounds("request-0-1-0-description");
     assert!(description.size.height > px(28.), "{description:?}");
     assert!(question.left() < description.left() && description.right() < question.right());
+
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let generation = s.live.generation;
+            let before = s.assistant_signal();
+            let resolved = |id: &str| SessionEvent::ApprovalResolved {
+                request_id: id.into(),
+            };
+            let command = s.live.test_commands.as_ref().unwrap().try_recv().unwrap();
+            assert!(matches!(command, SessionCommand::SendPrompt { .. }));
+            for id in ["foreign", "question"] {
+                s.consume(resolved(id), w, cx);
+            }
+            assert!(
+                s.assistant.chat.messages[0]
+                    .requests
+                    .iter()
+                    .all(Request::open)
+            );
+
+            let requests = &mut s.assistant.chat.messages[0].requests;
+            let Content::Approval(approval) = &requests[0].content else {
+                panic!("expected the active approval");
+            };
+            let mut approval = approval.clone();
+            Request::approval(requests, generation.wrapping_sub(1), approval.clone());
+            s.consume(resolved("permission"), w, cx);
+            s.consume(resolved("permission"), w, cx);
+            let requests = &s.assistant.chat.messages[0].requests;
+            assert_eq!(requests[0].settled.as_deref(), Some(""));
+            assert!(requests[1].open());
+            assert!(requests[2].open());
+            s.answer_request((generation, 0, "permission"), Some(0), w, cx);
+            assert!(s.live.test_commands.as_ref().unwrap().is_empty());
+            s.notify_chat_change(before, cx);
+
+            approval.request_id = "during-stop".into();
+            s.consume(SessionEvent::ApprovalRequested(approval), w, cx);
+            s.stop_turn(cx);
+            assert!(s.assistant.chat.cancelling());
+            s.consume(resolved("during-stop"), w, cx);
+            let requests = &s.assistant.chat.messages[0].requests;
+            assert_eq!(requests[3].settled.as_deref(), Some(""));
+            assert!(requests[1].open());
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("request-0-0-settled").is_some());
+    assert!(v.debug_bounds("request-0-1-0").is_some());
     app.quit();
 }
 

@@ -13,6 +13,7 @@ pub(super) enum TurnSegment {
         expanded: bool,
     },
     ToolCall(Box<ToolStep>),
+    Compaction(Compaction),
     Prose(Block),
     Plan(Vec<PlanStep>),
     Request(usize),
@@ -21,6 +22,12 @@ pub(super) enum TurnSegment {
         quotes: Vec<QuoteAnchor>,
         images: Vec<images::Photo>,
     },
+}
+
+pub(super) enum Compaction {
+    Running(Instant),
+    Completed(Option<SharedString>),
+    Interrupted,
 }
 
 pub(super) struct ToolStep {
@@ -44,14 +51,21 @@ pub(super) struct ToolStep {
 
 impl ToolStep {
     fn from_snapshot(call: HistoryToolCall, done: bool, now: Instant) -> Self {
+        let input = call.input.map(|input| {
+            if call.kind == ToolKind::Execute {
+                tools::normalize_command_input(input)
+            } else {
+                input
+            }
+        });
         Self {
             call_id: call.call_id,
             name: call.name.into(),
             detail: call.detail.into(),
             done,
             status: call.status.map(Into::into),
-            input: call.input.map(Into::into),
-            output: call.output.map(Into::into),
+            input: nonempty(input).map(Into::into),
+            output: nonempty(call.output).map(Into::into),
             exit_code: call.exit_code,
             kind: call.kind,
             cwd: call.cwd.map(Into::into),
@@ -74,29 +88,22 @@ impl ToolStep {
 
     pub(super) fn failed(&self) -> bool {
         self.exit_code.is_some_and(|code| code != 0)
-            || self.status.as_deref().is_some_and(|status| {
-                [
-                    "failed",
-                    "error",
-                    "cancelled",
-                    "canceled",
-                    "denied",
-                    "declined",
-                    "interrupted",
-                ]
-                .iter()
-                .any(|value| status.eq_ignore_ascii_case(value))
-            })
+            || self.status.as_deref().and_then(tools::tool_status) == Some(K::AiToolFailed)
     }
 
     pub(super) fn summary(&self) -> SharedString {
-        if self.detail.is_empty() {
-            self.status.clone().unwrap_or_default()
-        } else if let Some((line, _)) = self.detail.split_once(['\r', '\n']) {
-            line.to_owned().into()
-        } else {
-            self.detail.clone()
+        let line = self
+            .detail
+            .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+            .next()
+            .unwrap_or_default();
+        if tools::tool_status(line).is_some() {
+            return SharedString::default();
         }
+        if self.kind == ToolKind::Execute && line.trim_start().starts_with('{') {
+            return SharedString::default();
+        }
+        line.to_owned().into()
     }
 }
 
@@ -171,6 +178,56 @@ impl<R> Message<R> {
                 }
             }
             Ev::ThinkingCompleted => self.end_reasoning(now),
+            Ev::Compaction {
+                in_progress,
+                summary,
+            } => {
+                // The item and thread notifications can describe the same
+                // compaction. Keep the first row in place even if other
+                // content arrives before either completion.
+                let last = self.segments.len().saturating_sub(1);
+                let previous =
+                    self.segments
+                        .iter_mut()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(index, segment)| match segment {
+                            TurnSegment::Compaction(state) => Some((index, state)),
+                            _ => None,
+                        });
+                let summary = summary
+                    .filter(|text| !text.trim().is_empty())
+                    .map(Into::into);
+                match (previous, in_progress) {
+                    (None, true) => {
+                        self.push_segment(TurnSegment::Compaction(Compaction::Running(now)), now)
+                    }
+                    (None, false) => self
+                        .push_segment(TurnSegment::Compaction(Compaction::Completed(summary)), now),
+                    (Some((index, Compaction::Completed(_) | Compaction::Interrupted)), true)
+                        if index < last =>
+                    {
+                        self.push_segment(TurnSegment::Compaction(Compaction::Running(now)), now);
+                    }
+                    (Some((_, state @ Compaction::Running(_))), false) => {
+                        *state = Compaction::Completed(summary);
+                    }
+                    (Some((_, Compaction::Completed(current))), false) if current.is_none() => {
+                        *current = summary;
+                    }
+                    _ => {}
+                }
+            }
+            Ev::CompactionInterrupted => {
+                if let Some(TurnSegment::Compaction(state @ Compaction::Running(_))) = self
+                    .segments
+                    .iter_mut()
+                    .rev()
+                    .find(|segment| matches!(segment, TurnSegment::Compaction(_)))
+                {
+                    *state = Compaction::Interrupted;
+                }
+            }
             Ev::TextDelta(chunk) if !chunk.is_empty() => {
                 self.text.tail.push_str(&chunk);
                 if let Some(TurnSegment::Prose(text)) = self.segments.last_mut() {
@@ -221,13 +278,6 @@ impl<R> Message<R> {
                 locations,
                 diff,
             } => {
-                let input = input.map(|input| {
-                    if kind == ToolKind::Execute {
-                        tools::normalize_command_input(input, &detail)
-                    } else {
-                        input
-                    }
-                });
                 let mut step = ToolStep::from_snapshot(
                     HistoryToolCall {
                         call_id,
@@ -306,6 +356,9 @@ impl<R> Message<R> {
                 TurnSegment::ToolCall(step) => {
                     step.completed_at.get_or_insert(now);
                 }
+                TurnSegment::Compaction(state @ Compaction::Running(_)) => {
+                    *state = Compaction::Interrupted;
+                }
                 TurnSegment::Prose(text) => {
                     if first_prose.is_none() {
                         first_prose = Some(text);
@@ -318,8 +371,7 @@ impl<R> Message<R> {
             }
         }
         if let Some(text) = first_prose.filter(|_| !multiple_prose) {
-            text.tail = String::new();
-            text.frozen = self.text.frozen.clone();
+            text.adopt_frozen(self.text.frozen.clone());
         }
     }
 
@@ -382,7 +434,9 @@ pub(super) fn rows(segments: &[TurnSegment], settled: bool) -> impl Iterator<Ite
         while let Some(segment) = segments.get(index) {
             let first = index;
             index += 1;
-            if matches!(segment, TurnSegment::Plan(plan) if plan.is_empty()) {
+            if matches!(segment, TurnSegment::Plan(plan) if plan.is_empty())
+                || matches!(segment, TurnSegment::Compaction(Compaction::Interrupted))
+            {
                 continue;
             }
             if (settled || last_prose.is_some_and(|prose| first < prose))
@@ -459,6 +513,84 @@ mod tests {
     use super::*;
     use SessionEvent as Ev;
     use typeditor_ai::PlanStepStatus;
+
+    #[::core::prelude::v1::test]
+    fn duplicate_compaction_completion_keeps_the_original_utf8_timeline_seam() {
+        let now = Instant::now();
+        let mut message = Message::<()>::default();
+        for event in [
+            Ev::ThinkingDelta("检查".into()),
+            Ev::Compaction {
+                in_progress: false,
+                summary: None,
+            },
+            Ev::Compaction {
+                in_progress: true,
+                summary: None,
+            },
+            Ev::TextDelta("回复 🌱".into()),
+            Ev::Compaction {
+                in_progress: false,
+                summary: Some("保留关键约束 📝".into()),
+            },
+            Ev::Compaction {
+                in_progress: false,
+                summary: Some(" ".into()),
+            },
+        ] {
+            message.observe(event, now);
+        }
+        message.settle(now);
+        assert!(matches!(
+            message.segments.as_slice(),
+            [
+                TurnSegment::Reasoning { completed_at: Some(_), .. },
+                TurnSegment::Compaction(Compaction::Completed(Some(summary))),
+                TurnSegment::Prose(text)
+            ] if summary.as_ref() == "保留关键约束 📝" && text.display().as_ref() == "回复 🌱"
+        ));
+        assert!(matches!(
+            rows(&message.segments, true).collect::<Vec<_>>().as_slice(),
+            [Row::Work { range, .. }, Row::Segment(1), Row::Segment(2)] if *range == (0..1)
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn subsequent_compaction_is_independent_and_unconfirmed_end_hides_it() {
+        let now = Instant::now();
+        let mut message = Message::<()>::default();
+        for event in [
+            Ev::Compaction {
+                in_progress: true,
+                summary: None,
+            },
+            Ev::Compaction {
+                in_progress: false,
+                summary: None,
+            },
+            Ev::TextDelta("回复".into()),
+            Ev::Compaction {
+                in_progress: true,
+                summary: None,
+            },
+        ] {
+            message.observe(event, now);
+        }
+        assert!(matches!(
+            message.segments.last(),
+            Some(TurnSegment::Compaction(Compaction::Running(_)))
+        ));
+        assert_eq!(rows(&message.segments, false).count(), 3);
+        message.settle(now);
+        assert!(matches!(
+            message.segments.last(),
+            Some(TurnSegment::Compaction(Compaction::Interrupted))
+        ));
+        assert_eq!(
+            rows(&message.segments, true).collect::<Vec<_>>(),
+            [Row::Segment(0), Row::Segment(1)]
+        );
+    }
 
     fn read(id: Option<&str>, done: bool) -> Ev {
         Ev::ToolActivity {
@@ -613,7 +745,11 @@ mod tests {
         assert!(step.done && step.expanded && !step.output_open);
         assert_eq!(step.started_at, at(0));
         assert_eq!(step.completed_at, Some(at(3)));
-        assert_eq!(step.summary().as_ref(), "completed");
+        assert!(step.summary().is_empty());
+        assert_eq!(
+            step.status.as_deref().and_then(tools::tool_status),
+            Some(K::AiToolCompleted)
+        );
         assert_eq!(step.input.as_deref(), Some("main.typ"));
         assert_eq!(step.output.as_deref(), Some("hello"));
         assert_eq!(work_detail(&en, &message.segments), "2 tool calls");

@@ -487,6 +487,9 @@ fn resource_colors(theme: Theme) -> [u32; 4] {
     ]
 }
 
+const RESOURCE_RADIUS: u32 = 3;
+const RESOURCE_TRACK_HEIGHT: u32 = 2 * RESOURCE_RADIUS;
+
 fn segments(data: [u64; 4], capacity: u64, width: u32, app_groups: usize) -> [u32; 4] {
     let weights = data.map(u128::from);
     let total = weights.iter().sum::<u128>().max(capacity.into());
@@ -502,22 +505,33 @@ fn segments(data: [u64; 4], capacity: u64, width: u32, app_groups: usize) -> [u3
         size
     });
 
-    // Preserve proportional widths unless an active app group needs pixels
-    // for visibility. Use free pixels before reducing the longest segment.
-    let active = data[..app_groups].iter().filter(|&&n| n > 0).count() as u32;
-    if active == 0 {
-        return sizes;
-    }
-    let minimum = 2.min(width / active);
-    let floors: [u32; 4] = std::array::from_fn(|i| {
-        if i < app_groups && data[i] > 0 {
-            minimum
-        } else {
-            0
+    let active = data.iter().filter(|&&n| n > 0).count() as u32;
+    let mut floors = if width >= active * RESOURCE_RADIUS {
+        data.map(|n| if n > 0 { RESOURCE_RADIUS } else { 0 })
+    } else {
+        let apps = data[..app_groups].iter().filter(|&&n| n > 0).count() as u32;
+        let minimum = RESOURCE_RADIUS.min(width / apps.max(1));
+        std::array::from_fn(|i| {
+            if i < app_groups && data[i] > 0 {
+                minimum
+            } else {
+                0
+            }
+        })
+    };
+    // GPUI clamps even one-sided radii to half the segment width.
+    if width >= (active + active.min(2)) * RESOURCE_RADIUS {
+        if let Some(first) = data.iter().position(|&n| n > 0) {
+            floors[first] = RESOURCE_TRACK_HEIGHT;
         }
-    });
+        if let Some(last) = data.iter().rposition(|&n| n > 0) {
+            floors[last] = RESOURCE_TRACK_HEIGHT;
+        }
+    }
+
+    // Use free track space before reducing the longest segment above its floor.
     let mut free = width - edge;
-    for i in 0..app_groups {
+    for i in 0..sizes.len() {
         while sizes[i] < floors[i] {
             if free > 0 {
                 free -= 1;
@@ -964,6 +978,14 @@ impl Workbench {
         };
         let missing = self.tr.text(K::Unmeasured);
         let track = |id: &'static str, label: K, value: String, widths: [u32; 4]| {
+            let active: Vec<(usize, u32)> = widths
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, size)| size > 0)
+                .collect();
+            let count = active.len();
+            let height = px(RESOURCE_TRACK_HEIGHT as f32);
+            let radius = px(RESOURCE_RADIUS as f32);
             col()
                 .child(
                     row()
@@ -982,26 +1004,26 @@ impl Workbench {
                 .child(
                     row()
                         .debug_selector(move || id.into())
-                        .h(px(6.))
+                        .h(height)
                         .overflow_hidden()
-                        .rounded(px(3.))
+                        .rounded(radius)
                         .bg(rgb(self.ui().border_subtle))
-                        .children(widths.into_iter().enumerate().filter(|&(_, w)| w > 0).map(
-                            |(i, size)| {
-                                div()
-                                    .debug_selector(move || {
-                                        if id == "resource-bar" {
-                                            format!("resource-segment-{i}")
-                                        } else {
-                                            format!("{id}-segment-{i}")
-                                        }
-                                    })
-                                    .h(px(6.))
-                                    .w(px(size as f32))
-                                    .flex_shrink_0()
-                                    .bg(rgb(colors[i]))
-                            },
-                        )),
+                        .children(active.into_iter().enumerate().map(|(position, (i, size))| {
+                            div()
+                                .debug_selector(move || {
+                                    if id == "resource-bar" {
+                                        format!("resource-segment-{i}")
+                                    } else {
+                                        format!("{id}-segment-{i}")
+                                    }
+                                })
+                                .h(height)
+                                .w(px(size as f32))
+                                .flex_shrink_0()
+                                .bg(rgb(colors[i]))
+                                .when(position == 0, |segment| segment.rounded_l(radius))
+                                .when(position + 1 == count, |segment| segment.rounded_r(radius))
+                        })),
                 )
         };
         let width = width as u32;
@@ -1281,8 +1303,8 @@ mod tests {
             tests::{Temp, contrast, welcome_window},
         };
         use gpui::{
-            Bounds, Context, Entity, Render, Rgba, VisualTestContext, Window, prelude::*, px, rgb,
-            size,
+            Bounds, Context, Corners, Entity, Quad, Render, Rgba, VisualTestContext, Window,
+            prelude::*, px, rgb, size,
         };
         use typeditor_theme::contracts::ThemeProvider;
 
@@ -1301,13 +1323,16 @@ mod tests {
             }
         }
 
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for (mode, sparse) in [ThemeMode::Dark, ThemeMode::Light]
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
             let temp = Temp::new();
             let mut settings = Settings::load_from(temp.0.join("settings.json"));
             settings.light = mode == ThemeMode::Light;
             let viewport = size(px(400.), px(240.));
             let (mut app, _welcome, shell) = welcome_window(settings, viewport);
-            let sample = ResourceSample {
+            let mut sample = ResourceSample {
                 processes: [
                     ProcessKind::App,
                     ProcessKind::Tinymist,
@@ -1329,63 +1354,127 @@ mod tests {
                     dedicated: Some((20, 60, 100)),
                 },
             };
+            if sparse {
+                sample.processes[0].rss = 0;
+                sample.processes[0].cpu = Some(0.01);
+                sample.processes[1].rss = 1;
+                sample.processes[1].cpu = None;
+                sample.processes[2].rss = 1_000;
+                sample.memory = Some((1_002, 10_000));
+                sample.cpu = Some(10.02);
+                sample.gpu.usage = Some(0.1);
+                sample.gpu.dedicated = Some((1, 2, 1_000));
+            }
             let window = app.open_window(viewport, |_, _| Monitor { shell, sample });
             let mut visual = VisualTestContext::from_window(*window, &app);
             visual.run_until_parked();
 
-            let quads = visual.update(|window, _| window.painted_quads());
+            let (quads, scale) =
+                visual.update(|window, _| (window.painted_quads(), window.scale_factor()));
             let mut paint = |selector| {
                 let bounds = visual.debug_bounds(selector).expect(selector);
                 let bounds = visual.update(|window, _| {
-                    let scale = window.scale_factor();
                     Bounds::from_corners(
                         window.pixel_snap_point(bounds.origin).scale(scale),
                         window.pixel_snap_point(bounds.bottom_right()).scale(scale),
                     )
                 });
+                let radius_sum = |quad: &Quad| {
+                    let r = quad.corner_radii;
+                    (r.top_left + r.top_right + r.bottom_right + r.bottom_left).as_f32()
+                };
+                // GPUI may split a rounded fill into a square center and rounded strips.
                 quads
                     .iter()
-                    .find_map(|q| {
+                    .filter_map(|q| {
                         (q.bounds == bounds)
                             .then(|| q.background.as_solid())
                             .flatten()
                             .filter(|color| color.a > 0.)
+                            .map(|color| (q, color))
                     })
+                    .max_by(|(a, _), (b, _)| radius_sum(a).total_cmp(&radius_sum(b)))
                     .expect(selector)
             };
             let theme = Theme::new(mode);
-            let popup = paint("resource-test-popup");
+            let colors = resource_colors(theme);
+            let (_, popup) = paint("resource-test-popup");
             assert_eq!(popup, rgb(theme.popup_bg()).into());
             for (bar, selectors) in [
                 (
                     "resource-bar",
-                    &[
-                        "resource-segment-0",
-                        "resource-segment-1",
-                        "resource-segment-2",
-                        "resource-segment-3",
-                    ][..],
+                    if sparse {
+                        &[
+                            (1, "resource-segment-1"),
+                            (2, "resource-segment-2"),
+                            (3, "resource-segment-3"),
+                        ][..]
+                    } else {
+                        &[
+                            (0, "resource-segment-0"),
+                            (1, "resource-segment-1"),
+                            (2, "resource-segment-2"),
+                            (3, "resource-segment-3"),
+                        ][..]
+                    },
                 ),
                 (
                     "cpu-bar",
-                    &[
-                        "cpu-bar-segment-0",
-                        "cpu-bar-segment-1",
-                        "cpu-bar-segment-2",
-                        "cpu-bar-segment-3",
-                    ][..],
+                    if sparse {
+                        &[
+                            (0, "cpu-bar-segment-0"),
+                            (2, "cpu-bar-segment-2"),
+                            (3, "cpu-bar-segment-3"),
+                        ][..]
+                    } else {
+                        &[
+                            (0, "cpu-bar-segment-0"),
+                            (1, "cpu-bar-segment-1"),
+                            (2, "cpu-bar-segment-2"),
+                            (3, "cpu-bar-segment-3"),
+                        ][..]
+                    },
                 ),
-                ("gpu-bar", &["gpu-bar-segment-0"][..]),
+                ("gpu-bar", &[(0, "gpu-bar-segment-0")][..]),
                 (
                     "vram-bar",
-                    &["vram-bar-segment-0", "vram-bar-segment-3"][..],
+                    &[(0, "vram-bar-segment-0"), (3, "vram-bar-segment-3")][..],
                 ),
             ] {
-                let track = paint(bar);
+                let (track_quad, track) = paint(bar);
                 assert_eq!(track, rgb(theme.ui().border_subtle).into());
+                let radius = px(3.).scale(scale);
+                let square = px(0.).scale(scale);
+                assert_eq!(
+                    track_quad.bounds.size.height,
+                    px(6.).scale(scale),
+                    "{mode:?} {bar}"
+                );
+                assert_eq!(
+                    track_quad.corner_radii,
+                    Corners::all(radius),
+                    "{mode:?} {bar}"
+                );
                 let pack = |rgba: Rgba| u32::from(rgba) >> 8;
-                for &selector in selectors {
-                    let ink = paint(selector);
+                for (position, &(index, selector)) in selectors.iter().enumerate() {
+                    let (quad, ink) = paint(selector);
+                    assert_eq!(ink, rgb(colors[index]).into(), "{mode:?} {selector}");
+                    let left = if position == 0 { radius } else { square };
+                    let right = if position + 1 == selectors.len() {
+                        radius
+                    } else {
+                        square
+                    };
+                    assert_eq!(
+                        quad.corner_radii,
+                        Corners {
+                            top_left: left,
+                            bottom_left: left,
+                            top_right: right,
+                            bottom_right: right
+                        },
+                        "{mode:?} {selector}, sparse={sparse}"
+                    );
                     let visible = pack(Rgba::from(track).blend(ink.into()));
                     let popup_ratio = contrast(visible, pack(popup.into()));
                     let track_ratio = contrast(visible, pack(track.into()));
@@ -1527,9 +1616,28 @@ fn process_shares_group_ai_once_and_keep_host_scale() {
         ] {
             let widths = segments(data, 150, width, 3);
             assert!(widths.iter().map(|&n| u64::from(n)).sum::<u64>() <= u64::from(width));
-            assert!(widths[..3].iter().all(|&n| n >= 2.min(width / 3)));
+            assert!(widths[..3].iter().all(|&n| n >= 3.min(width / 3)));
         }
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn segment_floors_respect_visibility_and_endcap_thresholds() {
+    let sparse = [0, 1_000, 0, 1];
+    assert_eq!(segments(sparse, 1_001, 5, 3), [0, 5, 0, 0]);
+    assert_eq!(segments(sparse, 1_001, 6, 3), [0, 3, 0, 3]);
+    assert_eq!(segments(sparse, 1_001, 11, 3), [0, 8, 0, 3]);
+    assert_eq!(segments(sparse, 1_001, 12, 3), [0, 6, 0, 6]);
+
+    let overflow = [1, 1, 1, u64::MAX];
+    assert_eq!(segments(overflow, u64::MAX, 11, 3), [3, 3, 3, 2]);
+    assert_eq!(segments(overflow, u64::MAX, 12, 3), [3, 3, 3, 3]);
+    assert_eq!(segments(overflow, u64::MAX, 18, 3), [6, 3, 3, 6]);
+
+    let tiny_gpu = [1, 0, 0, 0];
+    assert_eq!(segments(tiny_gpu, 1_000, 5, 0), [3, 0, 0, 0]);
+    assert_eq!(segments(tiny_gpu, 1_000, 6, 0), [6, 0, 0, 0]);
 }
 
 #[cfg(test)]

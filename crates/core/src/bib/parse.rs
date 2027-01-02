@@ -94,11 +94,12 @@ impl BibEntry {
 
     /// Returns the first nonempty display value of journal, booktitle, and publisher.
     pub fn venue(&self) -> &str {
-        ["journal", "booktitle", "publisher"]
-            .into_iter()
-            .map(|name| self.cleaned_display(name))
-            .find(|value| !value.is_empty())
-            .unwrap_or_default()
+        self.venue_field().map_or("", |(_, value)| value)
+    }
+
+    /// Returns the original field's canonical name for the displayed venue.
+    pub fn venue_field_name(&self) -> Option<&'static str> {
+        self.venue_field().map(|(name, _)| name)
     }
 
     /// Returns the display DOI, or an empty string when absent.
@@ -119,6 +120,15 @@ impl BibEntry {
     /// Returns distinct, trimmed keywords in their original order.
     pub fn tags(&self) -> Vec<String> {
         split_tags([self.display("keywords")])
+    }
+
+    fn venue_field(&self) -> Option<(&'static str, &str)> {
+        ["journal", "booktitle", "publisher"]
+            .into_iter()
+            .find_map(|name| {
+                let value = self.cleaned_display(name);
+                (!value.is_empty()).then_some((name, value))
+            })
     }
 
     fn cleaned_display(&self, name: &str) -> &str {

@@ -53,6 +53,86 @@ fn unchanged_edit_and_combined_edit_preserve_source_spelling_and_untouched_value
 }
 
 #[test]
+fn venue_uses_the_first_nonempty_field_then_falls_back_to_an_existing_field() {
+    for (source, field, card_value, draft_value) in [
+        (
+            "@book{key,booktitle={Book},journal={{Journal}},publisher={Press}}",
+            "journal",
+            "Journal",
+            "{Journal}",
+        ),
+        (
+            "@article{key,journal={{ }},booktitle={{Proceedings}},publisher={Press}}",
+            "booktitle",
+            "Proceedings",
+            "{Proceedings}",
+        ),
+        (
+            "@book{key,journal={},booktitle={},publisher={{Press}}}",
+            "publisher",
+            "Press",
+            "{Press}",
+        ),
+        (
+            "@book{key,journal={},booktitle={},publisher={}}",
+            "booktitle",
+            "",
+            "",
+        ),
+        ("@book{key,journal={},publisher={}}", "journal", "", ""),
+        ("@book{key,publisher={}}", "publisher", "", ""),
+    ] {
+        let doc = parse_bibtex(source);
+        let entry = &doc.entries[0];
+        let venue = stored_venue(entry);
+        assert_eq!(venue, Some(field), "{source}");
+        assert_eq!(entry.venue(), card_value, "{source}");
+        let baseline = Draft::from_entry(Some(entry), venue);
+        assert_eq!(baseline.fields[3].as_ref(), draft_value, "{source}");
+        assert_eq!(
+            baseline.patch(&baseline, source, &doc, Some(0), venue),
+            Ok(Change::Unchanged),
+            "{source}",
+        );
+    }
+}
+
+#[test]
+fn publisher_venue_edits_write_back_to_the_original_field() {
+    let source = "@book{key, Publisher = {{Original {Press}}}, year={2025}}\r\n";
+    let doc = parse_bibtex(source);
+    let entry = &doc.entries[0];
+    let venue = stored_venue(entry);
+    assert_eq!(venue, Some("publisher"));
+    let baseline = Draft::from_entry(Some(entry), venue);
+    assert_eq!(baseline.fields[3].as_ref(), "{Original {Press}}");
+    assert_eq!(
+        baseline.patch(&baseline, source, &doc, Some(0), venue),
+        Ok(Change::Unchanged),
+    );
+
+    for (slot, value, before, after) in [
+        (2, "2026", "{2025}", "{2026}"),
+        (
+            3,
+            "{Revised {Press}}",
+            "{{Original {Press}}}",
+            "{{Revised {Press}}}",
+        ),
+    ] {
+        let mut draft = baseline.clone();
+        draft.fields[slot] = value.into();
+        let Change::Patch(patch) = draft
+            .patch(&baseline, source, &doc, Some(0), venue)
+            .expect("venue or year edit")
+        else {
+            panic!("expected an edit patch");
+        };
+        assert_eq!(apply(source, patch), source.replace(before, after));
+    }
+}
+
+#[test]
 fn tags_only_save_delegates_to_the_tag_path_even_when_clearing() {
     let doc = parse_bibtex(SOURCE);
     let entry = &doc.entries[0];
@@ -178,7 +258,7 @@ fn workbench_property_sheet_accepts_valid_input_and_cancels_presets() {
 
     let _lane = WORKFLOW.lock();
     let (temp, app, mut visual, shell) = project_window("Hello");
-    let source = "@article{first, title={First}}\n";
+    let source = "@article{first, title={{Mixed {Case}}}, author={Ada {Lovelace}}, journal={{JMLR}}, year={2025}}\n";
     let path = temp.0.join("refs.bib");
     std::fs::write(&path, source).unwrap();
     let (editor, manager) = visual.update(|w, cx| {
@@ -205,6 +285,30 @@ fn workbench_property_sheet_accepts_valid_input_and_cancels_presets() {
     };
     click(&mut visual, "bib-pin");
     visual.update(|_, cx| assert!(manager.read(cx).pinned.contains("first")));
+    click(&mut visual, "bib-edit");
+    visual.update(|_, cx| {
+        let view = manager.read(cx);
+        assert_eq!(view.doc.entries[0].title(), "Mixed Case");
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(form.fields[0].read(cx).value().as_ref(), "{Mixed {Case}}");
+        assert_eq!(form.fields[1].read(cx).value().as_ref(), "Ada {Lovelace}");
+        assert_eq!(form.fields[3].read(cx).value().as_ref(), "{JMLR}");
+    });
+    click(&mut visual, "bib-form-year");
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    visual.simulate_keystrokes(select_all);
+    visual.simulate_input("2026");
+    visual.run_until_parked();
+    click(&mut visual, "bib-form-save");
+    let source = source.replace("year={2025}", "year={2026}");
+    visual.update(|_, cx| {
+        assert!(manager.read(cx).form.is_none());
+        assert_eq!(snapshot_text(&editor.read(cx).snapshot()), source);
+    });
     click(&mut visual, "bib-add");
     visual.update(|w, cx| {
         let form = manager.read(cx).form.as_ref().unwrap();
@@ -212,6 +316,7 @@ fn workbench_property_sheet_accepts_valid_input_and_cancels_presets() {
     });
     let fields = visual.debug_bounds("bib-form-fields").unwrap();
     let footer = visual.debug_bounds("bib-form-footer").unwrap();
+    let field_x = visual.debug_bounds("bib-form-key").unwrap().left();
     assert!(fields.bottom() <= footer.top());
     for selector in [
         "bib-form-type-frame",
@@ -221,6 +326,7 @@ fn workbench_property_sheet_accepts_valid_input_and_cancels_presets() {
     ] {
         let bounds = visual.debug_bounds(selector).expect(selector);
         assert_eq!(bounds.size.height, px(26.));
+        assert_eq!(bounds.left(), field_x);
         assert!(fields.top() <= bounds.top() && bounds.bottom() <= fields.bottom());
     }
     for selector in ["bib-form-save", "bib-form-cancel"] {
@@ -250,11 +356,7 @@ fn workbench_property_sheet_accepts_valid_input_and_cancels_presets() {
         assert_eq!(snapshot_text(&editor.read(cx).snapshot()), source);
     });
     click(&mut visual, "bib-form-key");
-    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
-        "cmd-a"
-    } else {
-        "ctrl-a"
-    });
+    visual.simulate_keystrokes(select_all);
     visual.simulate_input("second");
     visual.run_until_parked();
     assert!(visual.debug_bounds("bib-form-key-issue").is_none());
@@ -271,7 +373,7 @@ fn workbench_property_sheet_accepts_valid_input_and_cancels_presets() {
         assert_eq!(view.doc.entries[1].title(), "Second title");
         let snapshot = editor.read(cx).snapshot();
         let text = snapshot_text(&snapshot);
-        assert!(text.starts_with(source));
+        assert!(text.starts_with(&source));
         assert!(text.contains("@article{second,\n  title = {Second title}"));
     });
     let metadata =

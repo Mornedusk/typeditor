@@ -38,6 +38,9 @@ const FIELDS: [(K, &str); 7] = [
 const TAG_INDEX: usize = FIELDS.len() - 1;
 const ROW_HEIGHT: f32 = 26.;
 const LABEL_WIDTH: f32 = 86.;
+const FIELD_GAP: f32 = 8.;
+const FIELD_PAD_X: f32 = 7.;
+const FIELD_LINE: f32 = 18.;
 
 type EntryTypes = SearchableVec<SharedString>;
 type Stamp = (u64, FileRev);
@@ -179,10 +182,12 @@ fn venue_for_type(entry_type: &str) -> &'static str {
 }
 
 fn stored_venue(entry: &BibEntry) -> Option<&'static str> {
-    let preferred = venue_for_type(&entry.entry_type);
-    [preferred, "journal", "booktitle"]
-        .into_iter()
-        .find(|name| entry.field(name).is_some())
+    entry.venue_field_name().or_else(|| {
+        let preferred = venue_for_type(&entry.entry_type);
+        [preferred, "journal", "booktitle", "publisher"]
+            .into_iter()
+            .find(|name| entry.field(name).is_some())
+    })
 }
 
 fn field_name<'a>(name: &'a str, venue: Option<&'a str>, entry_type: &str) -> &'a str {
@@ -468,9 +473,9 @@ impl BibManagerView {
             .small()
             .w_full()
             .h(px(ROW_HEIGHT - 2.))
-            .pl(px(7.))
+            .pl(px(FIELD_PAD_X))
             .pr(px(6.))
-            .text_size(px(12.))
+            .text_size(px(METRICS.ui_font_size))
             .scroll_bounce(!self.reduce);
         let frame = field_frame(
             form.entry_type.entity_id(),
@@ -501,7 +506,7 @@ impl BibManagerView {
                 fields.child(
                     div()
                         .debug_selector(|| "bib-form-key-issue".into())
-                        .ml(px(LABEL_WIDTH + 8.))
+                        .ml(px(LABEL_WIDTH + FIELD_GAP))
                         .flex_shrink_0()
                         .text_color(rgb(ui.diagnostic_error))
                         .child(self.t(issue)),
@@ -555,15 +560,15 @@ impl BibManagerView {
             .appearance(false)
             .bordered(false)
             .w_full()
-            .text_size(px(12.))
-            .line_height(px(18.));
+            .text_size(px(METRICS.ui_font_size))
+            .line_height(px(FIELD_LINE));
         let abstract_frame = field_frame(
             form.abstract_text.entity_id(),
             form.abstract_text.focus_handle(cx),
             mode,
             div()
                 .bg(rgb(palette.input_bg))
-                .px(px(7.))
+                .px(px(FIELD_PAD_X))
                 .py(px(3.))
                 .child(abstract_input),
         );
@@ -612,8 +617,8 @@ impl BibManagerView {
             .min_h_0()
             .bg(rgb(ui.bg_sidebar))
             .text_color(rgb(ui.text_primary))
-            .text_size(px(12.))
-            .line_height(px(18.))
+            .text_size(px(METRICS.ui_font_size))
+            .line_height(px(FIELD_LINE))
             .child(
                 div()
                     .flex()
@@ -660,6 +665,7 @@ impl BibManagerView {
         let selector = match label {
             K::BibKey => Some("bib-form-key"),
             K::BibTitle => Some("bib-form-title"),
+            K::BibYear => Some("bib-form-year"),
             _ => None,
         };
         let label = self.t(label);
@@ -671,9 +677,10 @@ impl BibManagerView {
             .small()
             .h(px(ROW_HEIGHT - 2.))
             .w_full()
-            .px(px(7.))
-            .text_size(px(12.))
-            .line_height(px(18.));
+            .px(px(FIELD_PAD_X))
+            .py_0()
+            .text_size(px(METRICS.ui_font_size))
+            .line_height(px(FIELD_LINE));
         property_row(
             label,
             field_frame(
@@ -724,12 +731,12 @@ fn property_row(label: String, control: impl IntoElement) -> Div {
         .flex()
         .items_start()
         .flex_shrink_0()
-        .gap(px(8.))
+        .gap(px(FIELD_GAP))
         .child(
             div()
                 .flex_shrink_0()
                 .w(px(LABEL_WIDTH))
-                .pt(px(4.))
+                .pt(px((ROW_HEIGHT - FIELD_LINE) / 2.))
                 .child(label),
         )
         .child(div().flex_1().min_w_0().child(control))

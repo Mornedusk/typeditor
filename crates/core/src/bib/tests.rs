@@ -1111,6 +1111,31 @@ fn matches_unicode_query_tokens_across_indexed_fields() {
 }
 
 #[test]
+fn venue_display_and_field_name_use_the_same_nonempty_field() {
+    let doc = parse_bibtex(concat!(
+        "@misc{publisher, journal={{ }}, booktitle={{{ }}}, publisher={{Press}}}\n",
+        "@misc{journal, booktitle={Proceedings}, JOURNAL={{Journal}}, publisher={Press}}\n",
+        "@misc{booktitle, journal={{}}, booktitle={Proceedings}, publisher={Press}}\n",
+        "@misc{all-empty, journal={{}}, booktitle={{{ }}}, publisher=\"\"}\n",
+        "@misc{absent, title={Title}}\n",
+    ));
+    assert!(doc.diagnostics.is_empty());
+    assert_eq!(
+        doc.entries
+            .iter()
+            .map(|entry| (entry.venue(), entry.venue_field_name()))
+            .collect::<Vec<_>>(),
+        [
+            ("Press", Some("publisher")),
+            ("Journal", Some("journal")),
+            ("Proceedings", Some("booktitle")),
+            ("", None),
+            ("", None),
+        ]
+    );
+}
+
+#[test]
 fn searches_clean_metadata_and_preserves_markup_in_patches_and_export() {
     const SOURCE: &str = concat!(
         "@article{damping,\n",

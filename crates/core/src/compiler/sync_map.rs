@@ -8,6 +8,7 @@ use typst::{
     introspection::{CounterDisplayElem, Location, PagedPosition, Tag},
     layout::{Abs, Frame, FrameItem, Point, Rect, Transform},
     model::{CiteElem, FootnoteElem, RefElem},
+    pdf::{ArtifactElem, ArtifactKind},
 };
 use typst_syntax::{Span, SyntaxKind, SyntaxNode};
 
@@ -234,6 +235,7 @@ struct PageBuilder<'a> {
     query: Query<'a>,
     anchors: Vec<SyncAnchor>,
     tags: Vec<ActiveTag>,
+    page_artifacts: Vec<Location>,
 }
 
 struct ActiveTag {
@@ -249,6 +251,7 @@ impl<'a> PageBuilder<'a> {
             query,
             anchors: Vec::new(),
             tags: Vec::new(),
+            page_artifacts: Vec::new(),
         };
         builder.visit(frame, Transform::identity());
         builder.anchors
@@ -258,6 +261,22 @@ impl<'a> PageBuilder<'a> {
         for &(mut pos, ref item) in frame.items() {
             match item {
                 FrameItem::Tag(tag @ Tag::Start(elem, ..)) => {
+                    // Page decorations can enclose project-spanned glyphs even
+                    // when the wrapper itself has no source span.
+                    if matches!(self.query, Query::Forward(_))
+                        && let Some(artifact) = elem.to_packed::<ArtifactElem>()
+                        && matches!(
+                            artifact.kind.as_option(),
+                            Some(
+                                ArtifactKind::Header
+                                    | ArtifactKind::Footer
+                                    | ArtifactKind::Background
+                            )
+                        )
+                    {
+                        self.page_artifacts.push(tag.location());
+                        continue;
+                    }
                     if let Some(file) = elem.span().id()
                         && matches!(file.root(), typst_syntax::VirtualRoot::Project)
                     {
@@ -272,6 +291,10 @@ impl<'a> PageBuilder<'a> {
                     }
                 }
                 FrameItem::Tag(Tag::End(location, ..)) => {
+                    if let Some(i) = self.page_artifacts.iter().rposition(|loc| loc == location) {
+                        self.page_artifacts.remove(i);
+                        continue;
+                    }
                     // Unspanned tags and tags crossing page boundaries need
                     // not have a corresponding start on this page.
                     if let Some(i) = self.tags.iter().rposition(|t| t.location == *location) {
@@ -284,6 +307,7 @@ impl<'a> PageBuilder<'a> {
                     ts.pre_concat(Transform::translate(pos.x, pos.y))
                         .pre_concat(group.transform),
                 ),
+                _ if !self.page_artifacts.is_empty() => {}
                 FrameItem::Text(text) => {
                     for run in text.glyphs.chunk_by(|a, b| a.span.0 == b.span.0) {
                         let start = pos;

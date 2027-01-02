@@ -83,6 +83,16 @@ impl Snap {
             ..self
         }
     }
+
+    fn glyph_x(self, x: f64) -> f32 {
+        let device = (self.page.tx.to_pt() + self.page.sx.get() * x) * self.density;
+        ((device * 4.).round() * 0.25 - f64::from(self.crop[0])) as f32
+    }
+
+    fn glyph_y(self, y: f64) -> i32 {
+        let device = (self.page.ty.to_pt() + self.page.sy.get() * y) * self.density;
+        ((device + 0.5).floor() - f64::from(self.crop[1])) as i32
+    }
 }
 
 fn extent(
@@ -216,40 +226,116 @@ pub(super) fn render(
     // The page can be reused over an arbitrary background if its paper is
     // transparent. Restrict LCD to a known opaque solid paper in every tile.
     let lcd_text = lcd_text && matches!(&fill, Some(Paint::Solid(color)) if rgba(color)[3] == 255);
-    let mut renderer = Renderer {
-        cancel,
-        assets,
-        density,
-        paper,
-        lcd_text,
-        pixels: Pixmap::new(rect.width, rect.height)?,
-    };
     let size = page.frame.size();
+    let phase = Snap::new(density, [rect.x, rect.y]);
     let state = State {
-        phase: Some(Snap::new(density, [rect.x, rect.y])),
+        phase: Some(phase),
         ..State::root(Transform::from_scale(density, density), size)
     };
-    match fill {
-        Some(Paint::Solid(c)) => {
-            let [r, g, b, a] = rgba(&c);
-            let pixel = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
-            for block in renderer
-                .pixels
-                .pixels_mut()
-                .chunks_mut(BAND_PIXELS as usize)
-            {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
+    let initialize = || {
+        let mut renderer = Renderer {
+            cancel,
+            assets,
+            density,
+            paper,
+            lcd_text,
+            pixels: Pixmap::new(rect.width, rect.height)?,
+        };
+        match fill {
+            Some(Paint::Solid(c)) => {
+                let [r, g, b, a] = rgba(&c);
+                let pixel = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
+                for block in renderer
+                    .pixels
+                    .pixels_mut()
+                    .chunks_mut(BAND_PIXELS as usize)
+                {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    block.fill(pixel);
                 }
-                block.fill(pixel);
             }
+            Some(paint) => renderer.shape(state, &Geometry::Rect(size).filled(paint))?,
+            None => {}
         }
-        Some(paint) => renderer.shape(state, &Geometry::Rect(size).filled(paint))?,
-        None => {}
-    }
+        Some(renderer)
+    };
+    // Overlap cold glyph work with buffer allocation and paper fill on the
+    // current raster lane. Drawing and compositing stay strictly in order.
+    let mut renderer = if lcd_text && let Some(mut batch) = glyph_cache::begin_prefetch() {
+        rayon::join(
+            || {
+                let mut remaining = glyph_cache::PREFETCH_VISITS;
+                collect_glyphs(
+                    &page.frame,
+                    state.ts,
+                    phase,
+                    cancel,
+                    &mut remaining,
+                    &mut batch,
+                );
+                batch.rasterize(cancel);
+            },
+            initialize,
+        )
+        .1?
+    } else {
+        initialize()?
+    };
     renderer.render_frame(&page.frame, state)?;
     renderer.active()?;
     Some(renderer.pixels)
+}
+
+fn collect_glyphs<'a>(
+    frame: &'a Frame,
+    ts: Transform,
+    phase: Snap,
+    cancel: &AtomicBool,
+    remaining: &mut usize,
+    batch: &mut glyph_cache::Prefetch<'a>,
+) {
+    for (pos, item) in frame.items() {
+        if *remaining == 0 || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        *remaining -= 1;
+        let ts = ts.pre_translate(pt(pos.x), pt(pos.y));
+        let phase = phase.then(LayoutTransform::translate(pos.x, pos.y));
+        match item {
+            FrameItem::Group(group) if group.clip.is_none() => {
+                collect_glyphs(
+                    &group.frame,
+                    ts.pre_concat(transform(group.transform)),
+                    phase.then(group.transform),
+                    cancel,
+                    remaining,
+                    batch,
+                );
+            }
+            FrameItem::Text(text)
+                if let Paint::Solid(color) = &text.fill
+                    && let Some(ppem) = Renderer::glyph_ppem(ts, text) =>
+            {
+                let run = glyph_cache::run(&text.font, ppem, rgba(color)[3] == 255);
+                let mut x = 0.;
+                for glyph in &text.glyphs {
+                    if *remaining == 0 || cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    *remaining -= 1;
+                    let id = GlyphId(glyph.id);
+                    if should_outline(&text.font, id) {
+                        let gx = x + glyph.x_offset.at(text.size).to_pt();
+                        batch.add(&run, id, phase.glyph_x(gx));
+                    }
+                    x += glyph.x_advance.at(text.size).to_pt();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Renderer<'_> {
@@ -697,13 +783,18 @@ impl Renderer<'_> {
         Some(sum > 0.65 * count as f32)
     }
 
+    fn glyph_ppem(ts: Transform, text: &TextItem) -> Option<f32> {
+        let ppem = pt(text.size) * ts.sx;
+        (text.stroke.is_none() && !ts.has_skew() && ts.sx == ts.sy && ppem > 0. && ppem <= 96.)
+            .then_some(ppem)
+    }
+
     fn render_text(&mut self, state: State, text: &TextItem) -> Option<()> {
         let em = pt(text.size);
         if em <= 0. {
             return Some(());
         }
         let scale = em / text.font.units_per_em() as f32;
-        let ppem = em * state.ts.sx;
         // Invert only the active paints. Cloning a long glyph run or the
         // whole frame here would make cancellation depend on document size.
         let (mut dark_fill, mut dark_stroke);
@@ -719,14 +810,8 @@ impl Renderer<'_> {
             } else {
                 (&text.fill, text.stroke.as_ref())
             };
-        let fast = match fill {
-            Paint::Solid(color)
-                if stroke.is_none()
-                    && !state.ts.has_skew()
-                    && state.ts.sx == state.ts.sy
-                    && ppem > 0.
-                    && ppem <= 96. =>
-            {
+        let fast = match (fill, Self::glyph_ppem(state.ts, text)) {
+            (Paint::Solid(color), Some(ppem)) => {
                 let color = rgba(color);
                 let lcd = self.lcd_text && color[3] == 255;
                 Some((
@@ -736,14 +821,6 @@ impl Renderer<'_> {
             }
             _ => None,
         };
-        let phase = state.phase.map(|p| {
-            (
-                [p.page.tx.to_pt(), p.page.ty.to_pt()],
-                [p.page.sx.get(), p.page.sy.get()],
-                p.density,
-                p.crop.map(f64::from),
-            )
-        });
         let (mut x, mut y) = (0., 0.);
         for (i, g) in text.glyphs.iter().enumerate() {
             if i % 32 == 0 {
@@ -767,16 +844,9 @@ impl Renderer<'_> {
                     )?;
                 }
             } else if let Some((origin, bitmap, ink)) = fast.as_ref().and_then(|(run, ink)| {
-                let (x, y) = phase.map_or_else(
+                let (x, y) = state.phase.map_or_else(
                     || (ts.tx, (f64::from(ts.ty) + 0.5).floor() as i32),
-                    |([px, py], [sx, sy], density, [cx, cy])| {
-                        let page_x = (px + sx * gx) * density;
-                        let page_y = (py + sy * gy) * density;
-                        (
-                            ((page_x * 4.).round() * 0.25 - cx) as f32,
-                            ((page_y + 0.5).floor() - cy) as i32,
-                        )
-                    },
+                    |phase| (phase.glyph_x(gx), phase.glyph_y(gy)),
                 );
                 run.bitmap(id, x).map(|(x, bitmap)| ([x, y], bitmap, ink))
             }) {

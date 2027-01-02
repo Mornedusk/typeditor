@@ -348,6 +348,7 @@ impl Navigation {
         if view == self.view && scale == self.scale {
             return false;
         }
+        let at_top = self.view.scroll_y <= 0.5;
         self.motion = None;
         self.velocity = 0.;
         self.scale = scale;
@@ -357,13 +358,18 @@ impl Navigation {
                 .layout
                 .fit_zoom(view, self.current().unwrap_or(1), whole);
         }
-        self.view = if let Some(anchor) = self.center_anchor() {
+        self.view = if at_top && self.zoom_mode != ZoomMode::Fixed {
+            view
+        } else if let Some(anchor) = self.center_anchor() {
             self.layout.restore(view, anchor, None, None)
         } else {
             view.scroll_x = (self.layout.extent(view).0 - width).max(0.) / 2.;
             self.layout.clamp(view)
         };
         self.reconcile_geometry();
+        if at_top {
+            self.view.scroll_y = 0.;
+        }
         self.invalidate();
         true
     }

@@ -1949,6 +1949,94 @@ fn new_canvas_fits_width_before_or_after_measurement_until_explicit_zoom() {
     a.resize(440., 600., 1.);
     assert_eq!(a.view.zoom, 1.);
 }
+
+#[test]
+fn fit_width_resize_keeps_document_top_at_each_dpi() {
+    for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+        for ((width, height), (next_width, next_height)) in [
+            ((600., 700.), (650., 700.)),
+            ((485., 700.), (710., 700.)),
+            ((1340., 856.), (1600., 960.)),
+        ] {
+            for offset in [0., 0.5] {
+                let mut nav = nav(12);
+                assert!(nav.resize(width, height, dpi));
+                nav.scroll(0., offset, 0);
+                let before = nav.view;
+                let epoch = nav.epoch;
+                assert_eq!(before.scroll_y, offset);
+                assert!(!nav.resize(width, height, dpi));
+                assert_eq!(nav.view, before);
+                assert_eq!(nav.epoch, epoch);
+
+                assert!(nav.resize(next_width, next_height, dpi));
+                assert_eq!(nav.scale, dpi);
+                assert!(nav.view.scale() > before.scale());
+                assert_ne!(nav.epoch, epoch);
+                assert_eq!(
+                    nav.view.scroll_y, 0.,
+                    "DPI {dpi}, {width}x{height} → {next_width}x{next_height}, offset {offset}"
+                );
+                assert_eq!(nav.current(), Some(1));
+            }
+        }
+    }
+}
+
+#[test]
+fn fit_width_resize_pins_top_until_the_next_scrub_drag() {
+    let mut nav = nav(12);
+    assert!(nav.resize(485., 700., 1.));
+    let thumb = nav.thumb().unwrap();
+    let grab_y = f64::from(thumb.height * 0.9);
+    nav.begin_scrub(grab_y, 0);
+    assert!(nav.scrubbing());
+    assert_eq!(nav.view.scroll_y, 0.);
+
+    assert!(nav.resize(710., 700., 1.));
+    assert!(f64::from(nav.thumb().unwrap().height) < grab_y);
+    assert!(nav.scrubbing());
+    assert_eq!(nav.view.scroll_y, 0.);
+
+    nav.drag(grab_y + 20., 16);
+    assert!(nav.scrubbing());
+    assert!(nav.view.scroll_y > 0.5);
+}
+
+#[test]
+fn fit_width_resize_restores_center_anchor_above_top_boundary() {
+    for page in [1, 6] {
+        let mut nav = nav(12);
+        assert!(nav.resize(485., 700., 1.));
+        let offset = if page == 1 {
+            0.5_f64.next_up()
+        } else {
+            nav.layout.rect(page as usize - 1, nav.view).unwrap().y
+        };
+        nav.scroll(0., offset, 0);
+        let before = nav.view;
+        assert_eq!(before.scroll_y, offset);
+        let anchor = nav.center_anchor().unwrap();
+        let pos = nav
+            .layout
+            .hit_test(before, before.width / 2., before.height / 2.)
+            .unwrap();
+        assert_eq!(anchor.page_1based, page);
+        assert_eq!(pos.page_1based, page);
+
+        assert!(nav.resize(710., 700., 2.));
+        let after = nav.view;
+        assert!(after.scale() > before.scale());
+        assert_eq!(nav.scale, 2.);
+        assert!(after.scroll_y > 0.5);
+        let restored = nav.center_anchor().unwrap();
+        assert_eq!(restored.page_1based, anchor.page_1based);
+        let (x, y) = nav.layout.point(after, pos).unwrap();
+        assert!((x - after.width / 2.).abs() < 1e-7);
+        assert!((y - after.height / 2.).abs() < 1e-7);
+    }
+}
+
 #[test]
 fn spread_breakpoint_uses_canvas_and_preserves_right_page_focus() {
     let mut nav = nav(3000);

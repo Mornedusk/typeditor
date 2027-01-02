@@ -672,6 +672,107 @@ fn sync_map_coalesces_glyphs_across_three_thousand_pages() {
 }
 
 #[test]
+fn sync_map_preamble_skips_page_numbering_on_single_and_multiple_pages() {
+    let first = "#set page(paper: \"a4\", numbering: \"1 / 1\")\n\n= First heading\n\nBody paragraph.\n\n$ E times B $";
+    let multiple = format!("{first}\n#pagebreak()\n= Later heading\n\nLater paragraph.");
+    for (text, pages) in [(first, 1), (multiple.as_str(), 2)] {
+        let (_, c, rx) = Provider::setup(text, "");
+        let p = publish(&c, &rx, build(1));
+        assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+        let lease = c.displayed_lease(p.id).unwrap();
+        assert_eq!(lease.ide.snapshot.doc.pages().len(), pages);
+        let source = lease.ide.world.source(file(MAIN)).unwrap();
+        // The editor's line 1, column 1 is the first source byte.
+        let byte = source.lines().line_column_to_byte(0, 0).unwrap();
+        assert_eq!(byte, 0);
+        let preamble = c.jump_from_cursor(query(MAIN, byte)).unwrap();
+        assert_eq!(preamble.len(), 1, "{preamble:?}");
+        assert!(lease.map.get().is_some());
+
+        let mut targets = vec![
+            ("First heading", 0, 1),
+            ("Body paragraph", 2, 1),
+            ("E times", 0, 1),
+        ];
+        if pages > 1 {
+            targets.extend([("Later heading", 0, 2), ("Later paragraph", 2, 2)]);
+        }
+        for (token, offset, page) in targets {
+            let byte = text.find(token).unwrap() + offset;
+            let hits = c.jump_from_cursor(query(MAIN, byte)).unwrap();
+            assert_eq!(hits.len(), 1, "{token}: {hits:?}");
+            let pos = hits[0];
+            assert_eq!(pos.page_1based, page, "{token}");
+            if token == "First heading" {
+                assert_eq!(preamble[0].page_1based, page);
+                assert!(
+                    (preamble[0].x_pt - pos.x_pt).abs() < 0.001,
+                    "{preamble:?} vs {pos:?}"
+                );
+                assert!(
+                    (preamble[0].y_pt - pos.y_pt).abs() < 0.001,
+                    "{preamble:?} vs {pos:?}"
+                );
+            }
+            let q = click(PagePosition {
+                x_pt: pos.x_pt + 0.1,
+                y_pt: pos.y_pt - 1.,
+                ..pos
+            });
+            assert!(
+                matches!(c.jump_from_click(q).unwrap(),
+                JumpTarget::File { file_id, byte_offset, .. }
+                    if file_id == file(MAIN) && byte_offset == byte),
+                "{token}: {pos:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_map_skips_authored_page_decorations_and_preserves_reverse_clicks() {
+    let text = r#"#set page(
+  paper: "a4",
+  header: [#move(dx: 10pt)[#pdf.artifact(kind: "header")[Nested] Header text]],
+  background: [Background text],
+  footer: [Footer text],
+)
+
+= First heading
+
+Body paragraph."#;
+    let (_, c, rx) = Provider::setup(text, "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let preamble = c.jump_from_cursor(query(MAIN, 0)).unwrap();
+    let lease = c.displayed_lease(p.id).unwrap();
+    let map = lease.map.get().unwrap();
+    for token in ["Nested", "Header text", "Background text", "Footer text"] {
+        let byte = text.find(token).unwrap() + 2;
+        assert_eq!(map.forward(file(MAIN), byte), preamble, "{token}");
+        let hits = c.jump_from_cursor(query(MAIN, byte)).unwrap();
+        assert_eq!(hits.len(), 1, "{token}: {hits:?}");
+        let pos = PagePosition {
+            x_pt: hits[0].x_pt + 0.1,
+            y_pt: hits[0].y_pt + 2.,
+            ..hits[0]
+        };
+        assert_eq!(
+            sync_map::reverse(&*lease.ide.world, &lease.ide.snapshot.doc, pos),
+            Some((file(MAIN), byte)),
+            "{token}"
+        );
+    }
+    assert_eq!(preamble.len(), 1);
+    let heading = c
+        .jump_from_cursor(query(MAIN, text.find("First heading").unwrap()))
+        .unwrap()[0];
+    assert_eq!(preamble[0].page_1based, heading.page_1based);
+    assert!((preamble[0].x_pt - heading.x_pt).abs() < 0.001);
+    assert!((preamble[0].y_pt - heading.y_pt).abs() < 0.001);
+}
+
+#[test]
 fn only_a_forward_miss_initializes_the_successful_build_sync_index() {
     let text = "#set heading(numbering: \"1.\")\n= Intro <tag>\n#pagebreak()\n#ref(<tag>)\n#pagebreak()\nFinal page";
     let (_, c, rx) = Provider::setup(text, "");

@@ -1,5 +1,7 @@
 use lru::LruCache;
 use parking_lot::Mutex;
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use skrifa::{
     FontRef, GlyphId as OutlineId, MetadataProvider,
     instance::{NormalizedCoord, Size},
@@ -13,7 +15,10 @@ use std::{
     cell::OnceCell,
     hash::{BuildHasher, Hash, RandomState},
     num::NonZeroUsize,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Point, Transform};
 use ttf_parser::GlyphId;
@@ -36,6 +41,12 @@ const STYLE_MAPS: NonZeroUsize = NonZeroUsize::new(STYLE_BUDGET / STYLE_MAP_CHAR
 const HINTER_METRICS_CHARGE: usize = u8::MAX as usize * 640;
 const LCD_CHANNELS: i32 = 3;
 const FIR_RADIUS: i32 = 2;
+// Two dispatch chunks cover the 88 distinct outlines in the reading
+// benchmark. Bound even a page made entirely of unique glyphs.
+const PREFETCH_OUTLINES: usize = 2 * super::frame::CHUNK;
+// Limit traversal as well as storage, even on pages of repeated glyphs
+// or non-drawing tags. Each outline can contribute four phases per mode.
+pub(super) const PREFETCH_VISITS: usize = PREFETCH_OUTLINES * 4 * 2;
 
 static CACHE: LazyLock<GlyphCache> = LazyLock::new(GlyphCache::new);
 
@@ -101,6 +112,7 @@ impl<K: Hash + Eq, V> ByteCache<K, V> {
 }
 
 struct GlyphCache {
+    cold: AtomicBool,
     shards: [Mutex<ByteCache<Key, Arc<Bitmap>>>; SHARDS],
     styles: Mutex<LruCache<u64, GlyphStyles>>,
     hinters: Mutex<ByteCache<(u64, u16), Arc<HintingInstance>>>,
@@ -111,6 +123,7 @@ struct GlyphCache {
 impl GlyphCache {
     fn new() -> Self {
         Self {
+            cold: AtomicBool::new(true),
             shards: std::array::from_fn(|_| Mutex::new(ByteCache::new())),
             styles: Mutex::new(LruCache::new(STYLE_MAPS)),
             hinters: Mutex::new(ByteCache::new()),
@@ -182,12 +195,85 @@ pub(super) fn run(font: &FontInstance, ppem: f32, lcd: bool) -> Run<'_> {
     CACHE.run(font, ppem, lcd)
 }
 
+pub(super) struct Prefetch<'a> {
+    cache: &'a GlyphCache,
+    jobs: FxHashMap<OutlineKey, (&'a FontInstance, u8)>,
+}
+
+// A thumbnail can initialize the grayscale cache first. Only one main
+// raster lane should prepare the first batch of LCD masks.
+pub(super) fn begin_prefetch<'a>() -> Option<Prefetch<'a>> {
+    CACHE.begin_prefetch()
+}
+
+impl GlyphCache {
+    fn begin_prefetch(&self) -> Option<Prefetch<'_>> {
+        (self.cold.load(Ordering::Relaxed)
+            && rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1
+            && self.cold.swap(false, Ordering::Relaxed))
+        .then(|| Prefetch {
+            cache: self,
+            jobs: FxHashMap::default(),
+        })
+    }
+}
+
+impl<'a> Prefetch<'a> {
+    pub(super) fn add(&mut self, run: &Run<'a>, glyph: GlyphId, x: f32) {
+        if let Some((_, phase)) = quarter_origin(x) {
+            let key = run.key(glyph, phase);
+            if self.jobs.len() >= PREFETCH_OUTLINES && !self.jobs.contains_key(&key.outline) {
+                return;
+            }
+            let (_, phases) = self.jobs.entry(key.outline).or_insert((run.font, 0));
+            *phases |= 1 << (phase + if key.lcd { 4 } else { 0 });
+        }
+    }
+
+    pub(super) fn rasterize(self, cancel: &AtomicBool) {
+        let cache = self.cache;
+        if self.jobs.is_empty() || cancel.load(Ordering::Relaxed) {
+            cache.cold.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.jobs
+            .into_par_iter()
+            .for_each(|(key, (font, mut phases))| {
+                let glyph = GlyphId(key.glyph);
+                let mut run = Run {
+                    cache,
+                    font,
+                    id: key.font,
+                    ppem: key.ppem,
+                    hint: key.hint,
+                    lcd: false,
+                    outlines: OnceCell::new(),
+                };
+                while phases != 0 && !cancel.load(Ordering::Relaxed) {
+                    let bit = phases.trailing_zeros() as u8;
+                    phases &= phases - 1;
+                    run.lcd = bit >= 4;
+                    // A larger mask would never be admitted to the bitmap LRU.
+                    // Leave it for the ordinary draw, which also handles fallback.
+                    drop(run.bitmap_bounded(glyph, f32::from(bit % 4) * 0.25, Some(cancel)));
+                }
+            });
+        if cancel.load(Ordering::Relaxed) {
+            cache.cold.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Run<'_> {
     /// The returned integer is the X origin. Bitmap offsets are relative to
     /// this origin and the caller's independently rounded Y origin.
     pub(super) fn bitmap(&self, glyph: GlyphId, x: f32) -> Option<(i32, Arc<Bitmap>)> {
-        let (origin, phase) = quarter_origin(x)?;
-        let key = Key {
+        self.bitmap_bounded(glyph, x, None)
+    }
+
+    fn key(&self, glyph: GlyphId, phase: u8) -> Key {
+        Key {
             outline: OutlineKey {
                 font: self.id,
                 glyph: glyph.0,
@@ -196,15 +282,32 @@ impl Run<'_> {
             },
             x: phase,
             lcd: self.lcd,
-        };
+        }
+    }
+
+    fn bitmap_bounded(
+        &self,
+        glyph: GlyphId,
+        x: f32,
+        prefetch: Option<&AtomicBool>,
+    ) -> Option<(i32, Arc<Bitmap>)> {
+        let (origin, phase) = quarter_origin(x)?;
+        let key = self.key(glyph, phase);
         let shard = &self.cache.shards[self.cache.hash.hash_one(key) as usize % SHARDS];
         if let Some(found) = shard.lock().get(&key) {
             return Some((origin, found.clone()));
         }
-
         let path = self.path(key.outline, glyph)?;
         let bitmap = if let Some(path) = path {
-            rasterize((*path).clone(), phase, self.lcd)?
+            let max_bytes = if let Some(cancel) = prefetch {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                SHARD_LIMIT
+            } else {
+                BUDGET
+            };
+            rasterize(&path, key.x, key.lcd, max_bytes)?
         } else {
             Bitmap {
                 left: 0,
@@ -212,7 +315,7 @@ impl Run<'_> {
                 width: 0,
                 height: 0,
                 coverage: Vec::new(),
-                lcd: self.lcd,
+                lcd: key.lcd,
             }
         };
         let bitmap = Arc::new(bitmap);
@@ -455,7 +558,7 @@ impl OutlinePen for Commands {
     }
 }
 
-fn rasterize(path: Path, phase: u8, lcd: bool) -> Option<Bitmap> {
+fn rasterize(path: &Path, phase: u8, lcd: bool, max_bytes: usize) -> Option<Bitmap> {
     let samples = if lcd { LCD_CHANNELS } else { 1 };
     let halo = if lcd { FIR_RADIUS } else { 0 };
     let shift = f32::from(phase) * 0.25;
@@ -471,7 +574,7 @@ fn rasterize(path: Path, phase: u8, lcd: bool) -> Option<Bitmap> {
     let stride = width.checked_mul(samples as u32)?;
     // The mask itself also serves as FIR scratch. Larger masks can use the
     // caller's vector path rather than allocating an unbounded glyph buffer.
-    if u64::from(stride) * u64::from(height) > BUDGET as u64 {
+    if u64::from(stride) * u64::from(height) > max_bytes as u64 {
         return None;
     }
     let transform = Transform::from_row(
@@ -482,7 +585,7 @@ fn rasterize(path: Path, phase: u8, lcd: bool) -> Option<Bitmap> {
         (shift - left as f32) * samples as f32,
         -(top as f32),
     );
-    let path = path.transform(transform)?;
+    let path = path.clone().transform(transform)?;
     let mut mask = Mask::new(stride, height)?;
     mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
     let mut coverage = mask.take();
@@ -525,6 +628,75 @@ mod tests {
             .find(|font| font.post_script_name().as_deref() == Some("DejaVuSansMono"))
             .unwrap()
             .instantiate(Default::default(), Abs::pt(12.), &Default::default())
+    }
+
+    #[test]
+    fn prefetch_coalesces_phases_within_a_bounded_outline_sample() {
+        let cache = GlyphCache::new();
+        let serial = GlyphCache::new();
+        let font = dejavu();
+        let glyph = font.ttf().glyph_index('W').unwrap();
+        let gray = cache.run(&font, 13., false);
+        let rgb = cache.run(&font, 13., true);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        assert!(cache.begin_prefetch().is_none());
+        let mut batch = pool.install(|| cache.begin_prefetch()).unwrap();
+        assert!(pool.install(|| cache.begin_prefetch()).is_none());
+        for run in [&gray, &rgb] {
+            for phase in 0u8..4 {
+                let x = f32::from(phase) * 0.25;
+                batch.add(run, glyph, x);
+                batch.add(run, glyph, x - 1.);
+            }
+        }
+        let key = gray.key(glyph, 0).outline;
+        assert_eq!(batch.jobs.len(), 1);
+        assert_eq!(batch.jobs[&key].1, u8::MAX);
+        for id in 0..=PREFETCH_OUTLINES as u16 {
+            batch.add(&gray, GlyphId(id), 0.25);
+        }
+        assert_eq!(batch.jobs.len(), PREFETCH_OUTLINES);
+        pool.install(|| batch.rasterize(&AtomicBool::new(true)));
+        assert!(cache.paths.lock().entries.is_empty());
+        assert!(cache.hinters.lock().entries.is_empty());
+        assert!(cache.shards.iter().all(|s| s.lock().entries.is_empty()));
+
+        let mut batch = pool.install(|| cache.begin_prefetch()).unwrap();
+        for run in [&gray, &rgb] {
+            for phase in 0u8..4 {
+                batch.add(run, glyph, f32::from(phase) * 0.25);
+            }
+        }
+        let second = font.ttf().glyph_index('i').unwrap();
+        batch.add(&rgb, second, 0.);
+        pool.install(|| batch.rasterize(&AtomicBool::new(false)));
+        assert!(pool.install(|| cache.begin_prefetch()).is_none());
+        assert_eq!(
+            cache
+                .shards
+                .iter()
+                .map(|s| s.lock().entries.len())
+                .sum::<usize>(),
+            9
+        );
+        for run in [&gray, &rgb] {
+            let reference = serial.run(&font, 13., run.lcd);
+            for phase in 0u8..4 {
+                let x = f32::from(phase) * 0.25;
+                let (origin, actual) = run.bitmap(glyph, x).unwrap();
+                let (expected_origin, expected) = reference.bitmap(glyph, x).unwrap();
+                assert_eq!(origin, expected_origin);
+                assert_eq!((actual.left, actual.top), (expected.left, expected.top));
+                assert_eq!(
+                    (actual.width, actual.height),
+                    (expected.width, expected.height)
+                );
+                assert_eq!(actual.coverage, expected.coverage);
+            }
+        }
     }
 
     #[test]
@@ -774,7 +946,7 @@ mod tests {
         path.line_to(0., 0.);
         path.line_to(-1. / 3., 0.);
         path.close();
-        let bitmap = rasterize(path.finish().unwrap(), 0, true).unwrap();
+        let bitmap = rasterize(&path.finish().unwrap(), 0, true, BUDGET).unwrap();
         assert_eq!(
             (bitmap.left, bitmap.top, bitmap.width, bitmap.height),
             (-1, -1, 2, 1)

@@ -1,4 +1,5 @@
 use super::*;
+use BibDiagnosticKind::*;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -71,8 +72,10 @@ fn parses_crlf_library_and_preserves_source_spans() {
     );
     assert_eq!(title.raw_value, "{Mapping {{DNA}} in 北京}");
     assert_eq!(title.display_value, "Mapping {{DNA}} in 北京");
-    assert_eq!(article.title(), title.display_value);
+    assert_eq!(article.title(), "Mapping DNA in 北京");
     assert_eq!(article.author(), "李, 明 and García, Ana");
+    let author = article.field("author").expect("author field");
+    assert_eq!(article.author().as_ptr(), author.display_value.as_ptr());
     assert_eq!(article.year(), "2025");
     assert_eq!(article.venue(), "Genomics Letters");
     assert_eq!(article.doi(), "10.1234/example.2025");
@@ -110,43 +113,85 @@ fn parses_crlf_library_and_preserves_source_spans() {
 
 #[test]
 fn diagnoses_duplicates_and_recovers_after_malformed_entries() {
-    let duplicated = "@misc{dup, title = {First}}\n@book{dup, title = {Second}}\n@misc{last}";
+    let duplicated = "@misc{dup}\r\n@book{dup}\r@misc{Dup}\n@misc{dup}\n@misc{last}";
     let document = parse_bibtex(duplicated);
-    let second_key = duplicated.rfind("dup").expect("second key in fixture");
-    assert!(document.diagnostics.iter().any(|diagnostic| {
-        diagnostic.span.start <= second_key
-            && diagnostic.span.end >= second_key + "dup".len()
-            && !diagnostic.message.trim().is_empty()
-    }));
-    assert!(document.entries.iter().any(|entry| entry.key == "last"));
+    let [first, second, different_case, third, last] = document.entries.as_slice() else {
+        panic!("expected all duplicate occurrences and distinct keys");
+    };
+    assert!(first.duplicate_key && second.duplicate_key && third.duplicate_key);
+    assert!(!different_case.duplicate_key && !last.duplicate_key);
+    assert_eq!(last.key, "last");
+    assert_eq!(
+        document.diagnostics,
+        [
+            BibDiagnostic {
+                kind: DuplicateKey,
+                span: second.key_span.clone(),
+                message: "duplicate citation key `dup`".into(),
+                line: 2,
+                column: 7
+            },
+            BibDiagnostic {
+                kind: DuplicateKey,
+                span: third.key_span.clone(),
+                message: "duplicate citation key `dup`".into(),
+                line: 4,
+                column: 7
+            },
+        ]
+    );
 
     const RECOVERED: &str = "@book(good,title=\"Valid\")";
-    for malformed in [
-        "@misc{bad, title = {never closes",
-        "@misc{bad, title = \"never closes",
-        "@misc{bad, title = {Closed field only}",
-        "@misc{bad, title {Missing equals}}",
-        "@misc{bad, title = {One} year = 2025}",
+    for (malformed, kind, line, column) in [
+        ("@misc{bad, title = {never closes", UnterminatedBrace, 2, 20),
+        (
+            "@misc{bad, title = \"never closes",
+            UnterminatedQuote,
+            2,
+            20,
+        ),
+        (
+            "@misc{bad, title = {Closed field only}",
+            ExpectedCommaOrClose,
+            3,
+            1,
+        ),
+        ("@misc{bad, title {Missing equals}}", ExpectedEquals, 2, 18),
+        (
+            "@misc{bad, title = {One} year = 2025}",
+            ExpectedCommaOrClose,
+            2,
+            26,
+        ),
+        ("@misc{bad title = {One}}", ExpectedCommaOrClose, 2, 11),
+        ("@article", ExpectedOpen, 3, 1),
     ] {
-        let source = format!("{malformed}\n{RECOVERED}\n");
+        let source = format!("@misc{{before}}\r\n{malformed}\r\n{RECOVERED}\r\n");
         let doc = parse_bibtex(&source);
-        assert!(!doc.diagnostics.is_empty(), "{malformed}");
-        for diagnostic in &doc.diagnostics {
-            assert!(source.get(diagnostic.span.clone()).is_some(), "{malformed}");
-            assert!(!diagnostic.message.trim().is_empty(), "{malformed}");
-        }
-        let entry = doc
-            .entries
-            .iter()
-            .find(|entry| entry.key == "good")
-            .unwrap_or_else(|| panic!("failed to recover after {malformed}"));
+        let [diagnostic] = doc.diagnostics.as_slice() else {
+            panic!(
+                "expected one diagnostic for {malformed}: {:?}",
+                doc.diagnostics
+            );
+        };
+        assert_eq!(
+            (diagnostic.kind, diagnostic.line, diagnostic.column),
+            (kind, line, column),
+            "{malformed}"
+        );
+        assert!(source.get(diagnostic.span.clone()).is_some(), "{malformed}");
+        let [before, entry] = doc.entries.as_slice() else {
+            panic!("failed to recover siblings of {malformed}");
+        };
+        assert_eq!(before.key, "before");
+        assert_eq!(entry.key, "good");
         assert_eq!(&source[entry.span.clone()], RECOVERED);
         assert_eq!(entry.title(), "Valid");
     }
 
     let commented_quote =
         parse_bibtex("@misc{bad,title={oops\n% \"\n@book(good,title=\"Valid\")\n@misc{last}");
-    assert!(!commented_quote.diagnostics.is_empty());
+    assert_eq!(commented_quote.diagnostics[0].kind, UnterminatedBrace);
     let [good, last] = commented_quote.entries.as_slice() else {
         panic!("expected both entries after the malformed entry and comment");
     };
@@ -154,14 +199,27 @@ fn diagnoses_duplicates_and_recovers_after_malformed_entries() {
     assert_eq!(good.title(), "Valid");
     assert_eq!(last.key, "last");
 
-    for source in [
-        "@misc{broken,title={Example: @book{fake}} !}\n@misc{last}",
-        "@misc{bad,title=\"Example @book{fake}\", year !}\n@misc{last}",
-        "@misc{bad,title=\"Example @book(fake)\", year !}\n@misc{last}",
-        "@misc{bad,title=\"Example @book(fake,title={A (})\", year !}\n@misc{last}",
+    for (source, kind) in [
+        (
+            "@misc{broken,title={Example: @book{fake}} !}\n@misc{last}",
+            ExpectedCommaOrClose,
+        ),
+        (
+            "@misc{bad,title=\"Example @book{fake}\", year !}\n@misc{last}",
+            ExpectedEquals,
+        ),
+        (
+            "@misc{bad,title=\"Example @book(fake)\", year !}\n@misc{last}",
+            ExpectedEquals,
+        ),
+        (
+            "@misc{bad,title=\"Example @book(fake,title={A (})\", year !}\n@misc{last}",
+            ExpectedEquals,
+        ),
     ] {
         let nested = parse_bibtex(source);
-        assert!(!nested.diagnostics.is_empty(), "{source}");
+        assert_eq!(nested.diagnostics.len(), 1, "{source}");
+        assert_eq!(nested.diagnostics[0].kind, kind, "{source}");
         let [last] = nested.entries.as_slice() else {
             panic!("recovery must skip directives inside a complete value: {source}");
         };
@@ -171,24 +229,177 @@ fn diagnoses_duplicates_and_recovers_after_malformed_entries() {
 
 #[test]
 fn recovers_quoted_citation_after_unterminated_value() {
-    for source in [
-        "@misc{bad,title=\"oops\n@book(good,title=\",Valid\")\n@misc{last}",
-        concat!(
-            "@misc{bad,title=\"oops\n",
-            "% @book{comment-decoy, title = \"Ignored\"}\n",
-            "Contact lab@example.org for details.\n",
-            "@book(good,title=\",Valid\")\n",
-            "@misc{last}",
+    for (source, kind) in [
+        (
+            "@misc{bad,title=\"oops\n@book(good,title=\",Valid\")\n@misc{last}",
+            UnterminatedQuote,
+        ),
+        (
+            concat!(
+                "@misc{bad,title=\"oops\n",
+                "% @book{comment-decoy, title = \"Ignored\"}\n",
+                "Contact lab@example.org for details.\n",
+                "@book(good,title=\",Valid\")\n",
+                "@misc{last}",
+            ),
+            UnterminatedQuote,
         ),
     ] {
         let doc = parse_bibtex(source);
-        assert!(!doc.diagnostics.is_empty(), "{source}");
+        assert_eq!(doc.diagnostics.len(), 1, "{source}");
+        assert_eq!(doc.diagnostics[0].kind, kind, "{source}");
         let [good, last] = doc.entries.as_slice() else {
             panic!("expected both valid entries after the unterminated value: {source}");
         };
         assert_eq!(good.key, "good");
         assert_eq!(good.title(), ",Valid");
         assert_eq!(last.key, "last");
+    }
+}
+
+#[test]
+fn retries_earlier_complete_siblings_when_a_quote_consumes_their_source() {
+    let doc = parse_bibtex(concat!(
+        "@bad{x,title=\"oops\n",
+        "% @book{comment-decoy}\n",
+        "Contact lab@example.org for details.\n",
+        "@book{recovered,title={Valid}}\r\n",
+        "@book(good,title=\"Okay\")\n",
+        "@misc{last}",
+    ));
+    let [error] = doc.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", doc.diagnostics);
+    };
+    assert_eq!(
+        (error.kind, error.line, error.column),
+        (UnterminatedQuote, 1, 14)
+    );
+    let [recovered, good, last] = doc.entries.as_slice() else {
+        panic!("expected all valid siblings: {:?}", doc.entries);
+    };
+    assert_eq!(
+        (recovered.key.as_str(), recovered.title()),
+        ("recovered", "Valid")
+    );
+    assert_eq!((good.key.as_str(), good.title()), ("good", "Okay"));
+    assert_eq!(last.key, "last");
+}
+
+#[test]
+fn retries_the_first_interrupted_quote_when_later_atoms_also_consume_entries() {
+    let doc = parse_bibtex(concat!(
+        "@bad{x,title=\"oops\n",
+        "@book(good,title=\",note=\")\n",
+        "@book(last,title=\"Okay\")\n",
+    ));
+    assert_eq!(doc.diagnostics.len(), 1);
+    assert_eq!(doc.diagnostics[0].kind, UnterminatedQuote);
+    let [good, last] = doc.entries.as_slice() else {
+        panic!("expected both valid siblings: {:?}", doc.entries);
+    };
+    assert_eq!((good.key.as_str(), good.title()), ("good", ",note="));
+    assert_eq!((last.key.as_str(), last.title()), ("last", "Okay"));
+}
+
+#[test]
+fn reports_first_unexpected_scalar_and_skips_comment_only_trivia() {
+    let source =
+        "% @misc{ignored}\r\n  猫 stray text\r\n@misc{猫, title {oops}}\r@book{good}\n\tend";
+    let doc = parse_bibtex(source);
+    let [first, second, third] = doc.diagnostics.as_slice() else {
+        panic!("expected three diagnostics: {:?}", doc.diagnostics);
+    };
+    assert_eq!(
+        (first.kind, first.line, first.column),
+        (UnexpectedText, 2, 3)
+    );
+    assert_eq!(&source[first.span.clone()], "猫");
+    assert_eq!(
+        (second.kind, second.line, second.column),
+        (ExpectedEquals, 3, 16)
+    );
+    assert_eq!(&source[second.span.clone()], "{");
+    assert_eq!(
+        (third.kind, third.line, third.column),
+        (UnexpectedText, 5, 2)
+    );
+    assert_eq!(&source[third.span.clone()], "e");
+    assert_eq!(doc.entries[0].key, "good");
+
+    let garbage = parse_bibtex("garbage\r\n and more garbage");
+    assert!(garbage.entries.is_empty());
+    assert_eq!(garbage.diagnostics.len(), 1);
+    assert_eq!(garbage.diagnostics[0].kind, UnexpectedText);
+
+    let trivia = parse_bibtex("\u{feff}\t \r\n% comment @misc{ignored}\r\n");
+    assert!(trivia.entries.is_empty());
+    assert!(trivia.diagnostics.is_empty());
+    let with_bom = parse_bibtex("\u{feff}@misc{x}");
+    assert!(with_bom.diagnostics.is_empty());
+    assert_eq!(with_bom.entries[0].span.start, 3);
+}
+
+#[test]
+fn diagnoses_truncated_and_invalid_directives_without_cascades() {
+    for (source, kind, offset) in [
+        ("@", ExpectedType, 1),
+        ("@article", ExpectedOpen, 8),
+        ("@misc{", ExpectedKey, 6),
+        ("@misc{bad,", ExpectedFieldName, 10),
+        ("@misc{bad, year=", ExpectedValue, 16),
+        ("@misc{bad, year=2025", ExpectedCommaOrClose, 20),
+        ("@comment{unfinished", UnterminatedComment, 8),
+        ("@string{=x}", ExpectedMacroName, 8),
+        ("@string{x}", ExpectedEquals, 9),
+        ("@preamble{\"x\"", ExpectedClose, 13),
+        ("@misc{a,title={", UnterminatedBrace, 14),
+        ("@misc{a,title=\"", UnterminatedQuote, 14),
+    ] {
+        let doc = parse_bibtex(source);
+        assert!(doc.entries.is_empty(), "{source}");
+        let [error] = doc.diagnostics.as_slice() else {
+            panic!(
+                "expected one diagnostic for {source}: {:?}",
+                doc.diagnostics
+            );
+        };
+        assert_eq!(
+            (error.kind, error.span.start, error.line, error.column),
+            (kind, offset, 1, offset + 1),
+            "{source}"
+        );
+        assert!(source.get(error.span.clone()).is_some());
+        assert!(!error.message.trim().is_empty());
+    }
+}
+
+#[test]
+fn recovers_with_one_diagnostic_per_broken_directive_across_long_runs() {
+    const COUNT: usize = 4_096;
+    let mut source = String::from("@misc{first}\r\n");
+    source.push_str(&"@misc{bad,title={never closes\r\n".repeat(COUNT));
+    source.push_str(&"@misc(bad,title=\"never closes\r\n".repeat(COUNT));
+    source.push_str("@misc{last}");
+    let doc = parse_bibtex(&source);
+    assert_eq!(doc.diagnostics.len(), 2 * COUNT);
+    assert_eq!(
+        doc.entries
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "last"]
+    );
+    for (index, diagnostic) in doc.diagnostics.iter().enumerate() {
+        let (kind, opening) = if index < COUNT {
+            (UnterminatedBrace, "{")
+        } else {
+            (UnterminatedQuote, "\"")
+        };
+        assert_eq!(
+            (diagnostic.kind, diagnostic.line, diagnostic.column),
+            (kind, index + 2, 17)
+        );
+        assert_eq!(&source[diagnostic.span.clone()], opening);
     }
 }
 
@@ -242,7 +453,11 @@ fn creates_an_entry_without_rewriting_existing_bytes() {
         .find(|entry| entry.key == "New-2026")
         .expect("new book");
     assert_eq!(book.entry_type, "book");
-    assert_eq!(book.title(), "A {{DNA}} atlas");
+    assert_eq!(book.title(), "A DNA atlas");
+    assert_eq!(
+        book.field("title").expect("title field").display_value,
+        "A {{DNA}} atlas"
+    );
     assert_eq!(book.author(), "王, 華");
     assert_eq!(book.year(), "2026");
     assert_eq!(book.field("year").expect("year field").raw_value, "{2026}");
@@ -893,6 +1108,75 @@ fn matches_unicode_query_tokens_across_indexed_fields() {
 
     let greek = parse_bibtex("@misc{greek, title={ΟΣ}}");
     assert!(matches_query(&greek.entries[0], "οσ"));
+}
+
+#[test]
+fn searches_clean_metadata_and_preserves_markup_in_patches_and_export() {
+    const SOURCE: &str = concat!(
+        "@article{damping,\n",
+        "  title = {Upper limit to {Landau} damping},\n",
+        "  journal = {The{or}y},\n",
+        "  author = {L.{D.} Landau},\n",
+        "  note = {private?}\n",
+        "}\n",
+    );
+    let doc = parse_bibtex(SOURCE);
+    assert!(doc.diagnostics.is_empty());
+    let entry = &doc.entries[0];
+    assert_eq!(entry.title(), "Upper limit to Landau damping");
+    assert_eq!(entry.venue(), "Theory");
+    assert_eq!(entry.author(), "L.D. Landau");
+    for query in ["Landau theory", "l.d. damping"] {
+        assert!(matches_query(entry, query), "{query}");
+    }
+    for query in ["Landau mechanics", "Theory thermodynamics", "{Landau}"] {
+        assert!(!matches_query(entry, query), "{query}");
+    }
+
+    let title = entry.field("title").expect("title field");
+    assert_eq!(title.raw_value, "{Upper limit to {Landau} damping}");
+    assert_eq!(title.display_value, "Upper limit to {Landau} damping");
+    let edited = apply_and_check_undo(
+        SOURCE,
+        patch_update_entry(
+            SOURCE,
+            &doc,
+            0,
+            &BibEntryUpdate {
+                fields: vec![("note".into(), Some("changed".into()))],
+                ..BibEntryUpdate::default()
+            },
+        )
+        .expect("patch note"),
+    );
+    assert_eq!(edited, SOURCE.replace("{private?}", "{changed}"));
+    assert_eq!(
+        export_slim_bibtex(
+            &edited,
+            &parse_bibtex(&edited),
+            &HashSet::from(["damping".into()]),
+            false
+        ),
+        edited,
+    );
+}
+
+#[test]
+fn keeps_latex_argument_and_script_groups_when_cleaning_display() {
+    let source = r#"@misc{x,
+        title={\emph{Vision} {Landau} {{DNA}} and \frac{A}{B}},
+        author={\'{E}va and \{literal\}},
+        journal={{E} = $x^{2}+a_{ij}$, \textcolor [RGB]{0,0,0}{text}}
+    }"#;
+    let doc = parse_bibtex(source);
+    assert!(doc.diagnostics.is_empty());
+    let entry = &doc.entries[0];
+    assert_eq!(entry.title(), r"\emph{Vision} Landau DNA and \frac{A}{B}");
+    assert_eq!(entry.author(), r"\'{E}va and \{literal\}");
+    assert_eq!(
+        entry.venue(),
+        r"E = $x^{2}+a_{ij}$, \textcolor [RGB]{0,0,0}{text}"
+    );
 }
 
 #[test]

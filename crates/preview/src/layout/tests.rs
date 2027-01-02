@@ -685,37 +685,6 @@ fn shrinking_budget_waits_for_ack_and_rejects_admission() {
 }
 
 #[test]
-fn partitioned_cache_counts_peer_retirements_until_acknowledged() {
-    let host_mib = 192;
-    let host_bytes = host_mib << 20;
-    let mut after = cache::Cache::new(host_mib);
-    let mut before = cache::Cache::new(host_mib);
-    for id in 0..47 {
-        enter(&mut after, charge(id, 1024, false));
-    }
-    after.retire_all();
-    after.partition(&mut before, host_mib);
-
-    let candidate = charge(47, 1024, false);
-    let debt = after.stats.retiring;
-    assert_eq!(debt, after.stats.used());
-    assert!(debt < host_bytes && debt + candidate.total() > host_bytes);
-    assert!(!before.reserve(candidate));
-    assert_eq!(before.stats.used(), 0);
-
-    let retired = after.take_retired().unwrap();
-    assert_eq!(after.stats.retiring, debt);
-    assert!(!before.reserve(candidate));
-    after.ack(retired);
-    assert!(after.shrinking());
-    assert!(before.reserve(candidate));
-    assert_eq!(before.stats.reserved, candidate.total());
-    assert!(after.stats.used() + before.stats.used() <= host_bytes);
-    before.finish(candidate, None);
-    assert_eq!(before.stats.used(), 0);
-}
-
-#[test]
 fn thumbnails_have_a_hard_cap_and_cancellation_returns_credit() {
     let mut cache = cache::Cache::new(256);
     for id in 0..256 {
@@ -786,21 +755,57 @@ fn fast_scroll_admits_visible_strip_before_resuming_neighbors() {
 }
 
 #[test]
-fn cancellation_before_allocation_and_close_during_render() {
+fn cancelled_raster_holds_its_reservation_across_close_and_rebind() {
     let p = page(1024., 1024., Color::WHITE);
     let key = plan(&p, [0; 32], 0, false).unwrap();
     assert!(raster::render(&p, key, PaperColorMode::Standard, &true.into()).is_none());
+
     let mut engine = RenderEngine::new(256).unwrap();
+    engine.set_worker_count(1);
+    engine.set_admission_policy(PreviewAdmissionPolicy {
+        allow_prefetch: false,
+        allow_thumbnails: false,
+    });
     let doc = snapshot(1, vec![p]);
     engine.publish(Some(doc.clone()));
     until(&mut engine, |e| e.indexed());
+    let (gate, arrived, release) = Gate::new();
+    engine.next_raster_gate = Some(gate);
     engine.demand_native(demand(&doc, 1, [1]), &[], 1.);
-    engine.pump();
-    assert!(engine.stats().reserved > 0);
+    until(&mut engine, |_| !arrived.is_empty());
+    let reserved = engine.stats().reserved;
+    assert!(reserved > 0);
+
     engine.publish(None);
-    until(&mut engine, |e| !e.pending());
-    assert_eq!(engine.stats().used(), 0);
+    engine.pump();
+    assert!(engine.pending());
+    assert_eq!(engine.stats().reserved, reserved);
     assert!(engine.take_ready(raster::MAX_BYTES).is_none());
+
+    let rebound = snapshot(2, vec![page(24., 16., Color::WHITE)]);
+    engine.publish(Some(rebound.clone()));
+    until(&mut engine, |e| e.indexed());
+    engine.demand_native(demand(&rebound, 1, [1]), &[], 1.);
+    engine.pump();
+    assert_eq!(engine.stats().queued, 1);
+    assert_eq!(engine.stats().raster_count, 1);
+    assert_eq!(engine.stats().active_workers, 1);
+    assert_eq!(engine.stats().reserved, reserved);
+
+    drop(release);
+    let outputs = settle(&mut engine);
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].build_id, rebound.id);
+    assert_eq!(outputs[0].buffer.width(), 24);
+    assert_eq!(engine.stats().raster_count, 2);
+    assert_eq!(engine.stats().stale_drops, 1);
+    assert_eq!(engine.stats().reserved, 0);
+    assert_eq!(engine.stats().active_workers, 0);
+    assert!(engine.take_ready(raster::MAX_BYTES).is_none());
+
+    engine.publish(None);
+    assert!(settle(&mut engine).is_empty());
+    assert_eq!(engine.stats().used(), 0);
 }
 
 // Exercise the real system glyph path on the desktop target. The synthetic
@@ -2113,242 +2118,6 @@ impl Gate {
     pub(super) fn block(&self) {
         if self.arrived.send(()).is_ok() {
             let _ = self.release.recv();
-        }
-    }
-}
-
-#[test]
-fn partitioned_cache_budgets_share_the_clamped_host_budget() {
-    let mut after = RenderEngine::new(0).unwrap();
-    let mut before = RenderEngine::new(0).unwrap();
-    assert_eq!(after.stats().budget, 192 << 20);
-    assert_eq!(before.stats().budget, 192 << 20);
-
-    let max = MAX_CACHE_MIB as usize;
-    for (host, after_mib, before_mib) in [
-        (0, 96, 96),
-        (192, 96, 96),
-        (193, 97, 96),
-        (256, 128, 128),
-        (383, 192, 191),
-        (512, 256, 256),
-        (usize::MAX, max / 2, max / 2),
-    ] {
-        after.partition_budget(&mut before, host);
-        assert_eq!(after.stats().budget, after_mib << 20, "host {host} MiB");
-        assert_eq!(before.stats().budget, before_mib << 20, "host {host} MiB");
-        assert_eq!(
-            after.stats().budget + before.stats().budget,
-            host.clamp(192, max) << 20
-        );
-        after.set_budget(host);
-        assert_eq!(after.stats().budget, host.clamp(192, max) << 20);
-    }
-}
-
-#[test]
-fn partitioned_worker_counts_share_the_host_limit_and_restore_standalone() {
-    let mut after = RenderEngine::new(192).unwrap();
-    let mut before = RenderEngine::new(192).unwrap();
-    let range = RenderEngine::worker_count_range();
-    let max = *range.end();
-    for host in [0, 1, 2, 3, 4, usize::MAX] {
-        after.partition_workers(&mut before, host);
-        let limit = host.clamp(*range.start(), max);
-        let after_slots = after.stats().total_workers;
-        let before_slots = before.stats().total_workers;
-        assert_eq!(after_slots + before_slots, limit, "host {host}");
-        if limit > 1 {
-            assert_eq!((after_slots, before_slots), (limit.div_ceil(2), limit / 2));
-        }
-        after.set_worker_count(host);
-        assert_eq!(after.stats().total_workers, limit);
-    }
-}
-
-const AFTER_PIXEL: [u8; 4] = [0, 0, 255, 255];
-const BEFORE_PIXEL: [u8; 4] = [255, 0, 0, 255];
-
-fn indexed_partition_fixture(
-    build: u64,
-    page_count: u32,
-    [blue, green, red, alpha]: [u8; 4],
-) -> (RenderEngine, Arc<PreviewSnapshot>) {
-    let doc = snapshot(
-        build,
-        (1..=page_count)
-            .map(|n| {
-                page(
-                    16. + f64::from(n),
-                    12.,
-                    Color::from_u8(red, green, blue, alpha),
-                )
-            })
-            .collect(),
-    );
-    let mut engine = RenderEngine::new(192).unwrap();
-    engine.set_admission_policy(PreviewAdmissionPolicy {
-        allow_prefetch: false,
-        allow_thumbnails: false,
-    });
-    engine.publish(Some(doc.clone()));
-    until(&mut engine, |e| e.indexed());
-    (engine, doc)
-}
-
-fn assert_partition_rasters(
-    mut outputs: Vec<ReadyRaster>,
-    doc: &PreviewSnapshot,
-    count: u32,
-    pixel: [u8; 4],
-) {
-    outputs.sort_by_key(|out| out.page_1based);
-    assert_eq!(outputs.len(), count as usize);
-    for (number, out) in (1..=count).zip(outputs) {
-        assert_eq!(out.build_id, doc.id);
-        assert_eq!(out.page_1based, number);
-        assert_eq!(out.buffer.width(), 16 + number);
-        assert_eq!(out.buffer.height(), 12);
-        assert_eq!(&out.buffer.pixels()[..4], &pixel);
-    }
-}
-
-#[test]
-fn single_partitioned_worker_runs_either_side_first_and_releases_after_cancellation() {
-    for (before_first, cancel_first) in [(false, false), (true, false), (false, true)] {
-        let (mut after, after_doc) = indexed_partition_fixture(1, 1, AFTER_PIXEL);
-        let (mut before, before_doc) = indexed_partition_fixture(2, 1, BEFORE_PIXEL);
-        after.partition_workers(&mut before, 1);
-        let after_side = (&mut after, &after_doc, AFTER_PIXEL);
-        let before_side = (&mut before, &before_doc, BEFORE_PIXEL);
-        let ((first, first_doc, first_pixel), (second, second_doc, second_pixel)) = if before_first
-        {
-            (before_side, after_side)
-        } else {
-            (after_side, before_side)
-        };
-
-        let (gate, started, release_first) = Gate::new();
-        first.next_raster_gate = Some(gate);
-        first.demand_native(demand(first_doc, 1, [1]), &[], 1.);
-        first.pump();
-        started.recv_timeout(Duration::from_secs(15)).unwrap();
-
-        let (gate, started, release_second) = Gate::new();
-        second.next_raster_gate = Some(gate);
-        second.demand_native(demand(second_doc, 1, [1]), &[], 1.);
-        second.pump();
-        assert_eq!(first.stats().active_workers, 1);
-        assert_eq!(first.stats().total_workers, 1);
-        assert_eq!(second.stats().active_workers, 0);
-        assert_eq!(second.stats().total_workers, 0);
-        assert_eq!(second.stats().queued, 1);
-        assert!(second.next_raster_gate.is_some());
-
-        if cancel_first {
-            first.publish(None);
-            first.pump();
-            second.pump();
-            assert_eq!(first.stats().active_workers, 1);
-            assert_eq!(second.stats().queued, 1);
-            assert!(second.next_raster_gate.is_some());
-        }
-
-        drop(release_first);
-        let first_outputs = settle(first);
-        if cancel_first {
-            assert!(first_outputs.is_empty());
-            assert_eq!(first.stats().stale_drops, 1);
-            assert_eq!(first.stats().reserved, 0);
-        } else {
-            assert_partition_rasters(first_outputs, first_doc, 1, first_pixel);
-        }
-        until(second, |_| !started.is_empty());
-        assert_eq!(second.stats().active_workers, 1);
-        assert_eq!(second.stats().total_workers, 1);
-        assert_eq!(first.stats().active_workers, 0);
-        assert_eq!(first.stats().total_workers, 0);
-        drop(release_second);
-        assert_partition_rasters(settle(second), second_doc, 1, second_pixel);
-    }
-}
-
-#[test]
-fn replacing_the_before_engine_keeps_its_cancelled_job_in_the_worker_limit() {
-    let (mut after, _) = indexed_partition_fixture(1, 1, AFTER_PIXEL);
-    let (mut stale, stale_doc) = indexed_partition_fixture(2, 1, BEFORE_PIXEL);
-    let (mut before, before_doc) = indexed_partition_fixture(3, 1, BEFORE_PIXEL);
-    after.partition_workers(&mut stale, 1);
-
-    let (gate, started, release_stale) = Gate::new();
-    stale.next_raster_gate = Some(gate);
-    stale.demand_native(demand(&stale_doc, 1, [1]), &[], 1.);
-    until(&mut stale, |_| !started.is_empty());
-    stale.publish(None);
-    drop(stale);
-    after.partition_workers(&mut before, 1);
-
-    let (gate, started, release_before) = Gate::new();
-    before.next_raster_gate = Some(gate);
-    before.demand_native(demand(&before_doc, 1, [1]), &[], 1.);
-    before.pump();
-    assert_eq!(before.stats().active_workers, 0);
-    assert_eq!(before.stats().queued, 1);
-    assert!(before.next_raster_gate.is_some());
-
-    drop(release_stale);
-    until(&mut before, |_| !started.is_empty());
-    drop(release_before);
-    assert_partition_rasters(settle(&mut before), &before_doc, 1, BEFORE_PIXEL);
-}
-
-#[test]
-fn partitioned_workers_admit_one_more_raster_only_after_a_slot_opens() {
-    for host in [2, 4] {
-        let slots = host / 2;
-        let page_count = u32::try_from(slots + 1).unwrap();
-        let (mut after, after_doc) = indexed_partition_fixture(1, page_count, AFTER_PIXEL);
-        let (mut before, before_doc) = indexed_partition_fixture(2, page_count, BEFORE_PIXEL);
-        after.partition_workers(&mut before, host);
-
-        let mut held_sides = Vec::new();
-        for (engine, doc, pixel) in [
-            (&mut after, &after_doc, AFTER_PIXEL),
-            (&mut before, &before_doc, BEFORE_PIXEL),
-        ] {
-            let mut holds = Vec::new();
-            for number in 1..page_count {
-                let (gate, started, release) = Gate::new();
-                engine.next_raster_gate = Some(gate);
-                engine.demand_native(demand(doc, u64::from(number), 1..=number), &[], 1.);
-                engine.pump();
-                started.recv_timeout(Duration::from_secs(15)).unwrap();
-                holds.push(release);
-            }
-            held_sides.push((engine, doc, pixel, holds));
-        }
-
-        let mut waiting = Vec::new();
-        for (engine, doc, _, _) in &mut held_sides {
-            let (gate, started, release) = Gate::new();
-            engine.next_raster_gate = Some(gate);
-            engine.demand_native(demand(doc, u64::from(page_count), 1..=page_count), &[], 1.);
-            engine.pump();
-            assert_eq!(engine.stats().active_workers, slots);
-            assert_eq!(engine.stats().queued, 1);
-            assert!(engine.next_raster_gate.is_some());
-            waiting.push((started, release));
-        }
-
-        for ((engine, _, _, holds), (started, _)) in held_sides.iter_mut().zip(&waiting) {
-            drop(holds.pop().unwrap());
-            until(engine, |_| !started.is_empty());
-            assert_eq!(engine.stats().active_workers, slots);
-        }
-        for ((engine, doc, pixel, holds), (_, release)) in held_sides.into_iter().zip(waiting) {
-            drop(holds);
-            drop(release);
-            assert_partition_rasters(settle(engine), doc, page_count, pixel);
         }
     }
 }

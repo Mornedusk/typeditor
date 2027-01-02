@@ -52,7 +52,6 @@ impl Gate {
 }
 struct TestWorld {
     released: Option<Sender<(BuildId, String)>>,
-    panic_on_source_map: bool,
     id: BuildId,
     chapter_read: Mutex<bool>,
     files: HashMap<FileId, Source>,
@@ -69,7 +68,6 @@ impl TestWorld {
             .collect();
         Self {
             released: None,
-            panic_on_source_map: false,
             id,
             chapter_read: Mutex::new(false),
             files,
@@ -132,7 +130,6 @@ impl FrozenWorld for TestWorld {
         Some(PathBuf::from("project").join(id.vpath().get_without_slash()))
     }
     fn source_map(&self) -> Arc<SourceMap> {
-        assert!(!self.panic_on_source_map, "source map panic");
         Arc::new(
             self.files
                 .keys()
@@ -1277,55 +1274,18 @@ fn document_only_lease_does_not_pin_the_entire_snapshot() {
 }
 
 #[test]
-fn overlay_maps_diagnostics_without_touching_the_live_publication() {
-    let (provider, c, rx) = Provider::setup("= Live", "");
-    // Keep ambient memory-pressure wakes out of the admission assertions.
-    let resume_maintenance = park(&c.entry.runtime);
-    for () in rx.try_iter() {}
-    let live = publish(&c, &rx, build(1));
-    let search = c.search_index(build(1)).unwrap();
-    let graph = c.dependency_graph(build(1)).unwrap();
-    let (gate, entered, resume_live) = Gate::new();
-    *provider.validation.lock() = Some(gate);
-    c.request(build(2), BuildTrigger::Refresh).unwrap();
-    entered.recv_timeout(WAIT).unwrap();
-    let state = || {
-        let s = c.entry.state.lock();
-        (
-            s.newest,
-            s.wanted,
-            s.running,
-            s.pending.map(|p| p.id),
-            s.next_ticket,
-            s.running_ticket,
-            s.pending_ticket,
-            s.sequence,
-            s.timing.ewma,
-            s.timing.pages,
-            s.priority,
-        )
-    };
-    let before = state();
-    assert_eq!(c.status().running, Some(build(2)));
+fn included_source_diagnostics_keep_their_paths_and_ranges() {
     let warning = "#let value = decimal(1.2)";
-    let chapter = format!("{warning}\n= Overlay\n\nOverlay body");
-    let main = "#include \"chapters/six.typ\"";
-    let output = c
-        .compile_overlay(Arc::new(TestWorld::new(build(2), main, &chapter, None)), 42)
-        .unwrap();
-    let snapshot = output.snapshot.unwrap();
-    assert_eq!((snapshot.id, snapshot.sequence), (build(2), 42));
-    assert!(!snapshot.is_incremental);
-    assert!(snapshot.compiled_at_unix_ms > 0);
-    assert!(output.compile_ms.is_finite() && output.compile_ms >= 0.);
-    assert_eq!(snapshot.compile_ms, output.compile_ms);
-    assert_eq!(snapshot.pages.len(), 1);
-    assert_eq!(snapshot.doc.pages().len(), 1);
-    assert_eq!(snapshot.source_map[&file(CHAPTER)].rev, FileRev(2));
-    assert_eq!(snapshot.outline[0].title, "Overlay");
-    assert!(Arc::ptr_eq(&snapshot.diagnostics, &output.diagnostics));
-    let [message] = output.diagnostics.as_ref() else {
-        panic!("expected one warning: {:?}", output.diagnostics);
+    let chapter = format!("{warning}\n= Chapter");
+    let (provider, compiler, wake) = Provider::setup("#include \"chapters/six.typ\"", &chapter);
+    let good = publish(&compiler, &wake, build(1));
+    assert_eq!(good.outcome, CompileOutcome::Success);
+    let snapshot = good.last_success.as_ref().unwrap();
+    assert_eq!(snapshot.source_map[&file(CHAPTER)].rev, FileRev(1));
+    assert_eq!(snapshot.outline[0].title, "Chapter");
+    assert!(Arc::ptr_eq(&snapshot.diagnostics, &good.diagnostics));
+    let [message] = good.diagnostics.as_ref() else {
+        panic!("expected one warning: {:?}", good.diagnostics);
     };
     let path = PathBuf::from("project").join(CHAPTER);
     assert_eq!(message.file_path.as_ref(), Some(&path));
@@ -1335,11 +1295,10 @@ fn overlay_maps_diagnostics_without_touching_the_live_publication() {
     assert!(message.message.contains("imprecise float literal"));
 
     let chapter = format!("{warning}\n#unknownvariable");
-    let bad = c
-        .compile_overlay(Arc::new(TestWorld::new(build(3), main, &chapter, None)), 43)
-        .unwrap();
-    assert!(bad.snapshot.is_none());
-    assert!(bad.compile_ms.is_finite() && bad.compile_ms >= 0.);
+    provider.text.lock().1.clone_from(&chapter);
+    let bad = publish(&compiler, &wake, build(2));
+    assert_eq!(bad.outcome, CompileOutcome::Failure);
+    assert!(Arc::ptr_eq(snapshot, bad.last_success.as_ref().unwrap()));
     let [error, warning] = bad.diagnostics.as_ref() else {
         panic!("expected an error and a warning: {:?}", bad.diagnostics);
     };
@@ -1352,104 +1311,6 @@ fn overlay_maps_diagnostics_without_touching_the_live_publication() {
     );
     assert_eq!(warning.severity, Severity::Warning);
     assert_eq!(warning.file_path.as_ref(), Some(&path));
-    assert!(Arc::ptr_eq(&live, &c.latest().unwrap()));
-    assert!(Arc::ptr_eq(&search, &c.search_index(build(1)).unwrap()));
-    assert!(Arc::ptr_eq(&graph, &c.dependency_graph(build(1)).unwrap()));
-    let project = c.entry.state.lock().project.clone().unwrap();
-    assert!(project.syntax.lock().dependencies(file(MAIN)).is_empty());
-    assert_eq!(state(), before);
-    assert!(rx.is_empty());
-    assert_eq!(*provider.requests.lock(), [build(1), build(2)]);
-    assert_eq!(
-        *provider.validations.lock(),
-        [
-            (build(1), CompileOutcome::Success),
-            (build(2), CompileOutcome::Success)
-        ]
-    );
-    resume_live.send(()).unwrap();
-    rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(c.latest().unwrap().id, build(2));
-    drop(resume_maintenance);
-}
-
-#[test]
-fn overlay_retires_failed_and_panicking_worlds_on_maintenance() {
-    let (_, c, _) = Provider::setup("", "");
-    let (release, drops) = bounded(2);
-    let mut invalid = TestWorld::new(build(1), "#unknownvariable", "", None);
-    invalid.released = Some(release.clone());
-    let bad = c.compile_overlay(Arc::new(invalid), 1).unwrap();
-    assert!(bad.snapshot.is_none());
-    let diagnostics = Arc::downgrade(&bad.diagnostics);
-    let resume = park(&c.entry.runtime);
-    drop(bad);
-    let pinned = diagnostics.strong_count();
-    drop(resume);
-    flush(&c.entry.runtime);
-    assert_eq!(pinned, 1);
-    assert_eq!(diagnostics.strong_count(), 0);
-
-    let mut panicking = TestWorld::new(build(2), "= Valid", "", None);
-    panicking.released = Some(release);
-    panicking.panic_on_source_map = true;
-    assert!(matches!(
-        c.compile_overlay(Arc::new(panicking), 2),
-        Err(ServiceError::Other(ref message)) if message.as_ref() == "Typst worker panicked"
-    ));
-    for id in [build(1), build(2)] {
-        assert_eq!(
-            drops.recv_timeout(WAIT).unwrap(),
-            (id, "typst-maintenance".into())
-        );
-    }
-}
-
-#[test]
-fn overlay_world_and_independent_document_retire_after_shutdown() {
-    let (_, c, _) = Provider::setup("", "");
-    let (release, drops) = bounded(2);
-    let (gate, entered, resume) = Gate::new();
-    let mut world = TestWorld::new(build(1), "= Overlay", "", Some(gate));
-    world.released = Some(release.clone());
-    let output = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| c.compile_overlay(Arc::new(world), 1));
-        entered.recv_timeout(WAIT).unwrap();
-        c.shutdown();
-        resume.send(()).unwrap();
-        worker.join().unwrap().unwrap()
-    });
-    // The world drains even while the returned document is leased.
-    assert_eq!(
-        drops.recv_timeout(WAIT).unwrap(),
-        (build(1), "typst-maintenance".into())
-    );
-    let snapshot = output.snapshot.unwrap();
-    let doc = snapshot.doc.clone();
-    let document = Arc::downgrade(&doc);
-    let preview = Arc::downgrade(&snapshot);
-    drop(snapshot);
-    let resume = park(&c.entry.runtime);
-    let preview_count = preview.strong_count();
-    drop(doc);
-    let document_count = document.strong_count();
-    drop(resume);
-    flush(&c.entry.runtime);
-    assert_eq!(preview_count, 0);
-    assert_eq!(document_count, 1);
-    assert_eq!(document.strong_count(), 0);
-
-    let mut world = TestWorld::new(build(2), "#unknownvariable", "", None);
-    world.released = Some(release);
-    assert!(matches!(
-        c.compile_overlay(Arc::new(world), 2),
-        Err(ServiceError::Stopped)
-    ));
-    assert_eq!(
-        drops.recv_timeout(WAIT).unwrap(),
-        (build(2), "typst-maintenance".into())
-    );
-    assert!(c.latest().is_none());
 }
 
 #[test]

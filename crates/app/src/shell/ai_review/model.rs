@@ -125,17 +125,12 @@ impl ChangedFile {
         Self::between(Some(Arc::from(baseline)), Some(current), Some(self))
     }
 
-    fn after_keep(&self, ids: &BTreeSet<u64>) -> Option<Self> {
-        if ids.is_empty() || self.hunks.iter().all(|hunk| ids.contains(&hunk.id)) {
+    fn after_keep(&self, kept: u64) -> Option<Self> {
+        if self.hunks.iter().all(|hunk| hunk.id == kept) {
             return None;
         }
         let mut baseline = self.current.to_string();
-        for hunk in self
-            .hunks
-            .iter()
-            .rev()
-            .filter(|hunk| !ids.contains(&hunk.id))
-        {
+        for hunk in self.hunks.iter().rev().filter(|hunk| hunk.id != kept) {
             baseline.replace_range(hunk.current_utf8.clone(), &hunk.baseline_removed);
         }
         Self::between(
@@ -424,57 +419,18 @@ impl Model {
         }) else {
             return false;
         };
-        let ids = hunk.into_iter().collect();
-        self.resolve_keep(path, file.after_keep(&ids), &ids);
-        true
-    }
-
-    #[cfg(feature = "desktop")]
-    pub(super) fn keep_band(&mut self, rows: &BandRows) -> bool {
-        if rows.is_empty()
-            || !rows.iter().all(|(path, (expected, ids))| {
-                self.files
-                    .get(path)
-                    .is_some_and(|file| Arc::ptr_eq(file, expected))
-                    && !ids.is_empty()
-                    && expected
-                        .hunks
-                        .iter()
-                        .filter(|hunk| ids.contains(&hunk.id))
-                        .count()
-                        == ids.len()
-            })
-        {
-            return false;
-        }
-        for (path, (file, ids)) in rows {
-            self.resolve_keep(path, file.after_keep(ids), ids);
-        }
-        true
-    }
-
-    fn resolve_keep(&mut self, path: &Path, change: Option<ChangedFile>, ids: &BTreeSet<u64>) {
+        let change = hunk.and_then(|id| file.after_keep(id));
         self.set(path, change);
         if let Some(row) = self.before_local.get(path)
-            && (ids.is_empty() || row.hunks.iter().any(|hunk| ids.contains(&hunk.id)))
+            && hunk.is_none_or(|id| row.hunks.iter().any(|hunk| hunk.id == id))
         {
-            if let Some(row) = row.after_keep(ids) {
+            if let Some(row) = hunk.and_then(|id| row.after_keep(id)) {
                 self.before_local.insert(path.to_owned(), Arc::new(row));
             } else {
                 self.before_local.remove(path);
             }
         }
-    }
-
-    #[cfg(feature = "desktop")]
-    pub(super) fn keep_prior_band(&mut self, rows: &BandRows) {
-        for (path, (_, ids)) in rows {
-            if let Some(row) = self.files.get(path)
-                && row.hunks.iter().any(|hunk| ids.contains(&hunk.id))
-            {
-                self.resolve_keep(path, row.after_keep(ids), ids);
-            }
-        }
+        true
     }
 
     fn set(&mut self, path: &Path, file: Option<ChangedFile>) {
@@ -527,69 +483,6 @@ mod tests {
             .iter()
             .map(|(path, content)| (PathBuf::from(path), DiskText::Text(Arc::from(*content))))
             .collect()
-    }
-
-    #[cfg(feature = "desktop")]
-    #[::core::prelude::v1::test]
-    fn band_keep_validates_all_paths_before_resolving_multiple_hunks() {
-        let main = PathBuf::from("main.typ");
-        let include = PathBuf::from("include.typ");
-        let mut model = Model::default();
-        model.start(
-            disk(&[
-                ("main.typ", "old A\nspacer\nold B\nspacer\nold C\n"),
-                ("include.typ", "old"),
-            ]),
-            BTreeMap::new(),
-        );
-        model.observe(disk(&[
-            ("main.typ", "new A\nspacer\nnew B\nspacer\nnew C\n"),
-            ("include.typ", "new"),
-        ]));
-        let original = model.row_refs();
-        let file = &original[&main];
-        let [first, middle, last] = file.hunks.as_slice() else {
-            panic!("expected three disjoint hunks");
-        };
-        let mut band = BandRows::from([
-            (
-                main.clone(),
-                (file.clone(), BTreeSet::from([first.id, last.id])),
-            ),
-            (
-                include.clone(),
-                (original[&include].clone(), BTreeSet::from([u64::MAX])),
-            ),
-        ]);
-        assert!(!model.keep_band(&band));
-        assert!(model.rows_since(&original).is_empty());
-
-        let other = &original[&include];
-        band.insert(
-            include.clone(),
-            (
-                Arc::new(other.as_ref().clone()),
-                BTreeSet::from([other.hunks[0].id]),
-            ),
-        );
-        assert!(!model.keep_band(&band));
-        assert!(model.rows_since(&original).is_empty());
-
-        band.insert(
-            include.clone(),
-            (other.clone(), BTreeSet::from([other.hunks[0].id])),
-        );
-        assert!(model.keep_band(&band));
-        assert_eq!(model.rows_since(&original).len(), 2);
-        assert!(!model.files.contains_key(&include));
-        assert_eq!(
-            model.files[&main].hunks.as_slice(),
-            std::slice::from_ref(middle)
-        );
-        assert_eq!(
-            model.files[&main].baseline.as_deref(),
-            Some("new A\nspacer\nold B\nspacer\nnew C\n")
-        );
     }
 
     #[::core::prelude::v1::test]

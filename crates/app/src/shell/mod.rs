@@ -12,7 +12,6 @@ mod chat;
 mod chrome;
 use chrome::IconHint;
 mod dialogs;
-mod diff;
 mod drawer;
 mod find_replace;
 #[path = "lsp/mod.rs"]
@@ -82,9 +81,9 @@ use typeditor_export::contracts::{
 use typeditor_preview::contracts::{PaperColorMode, PreviewCommand, PreviewViewMode};
 #[cfg(feature = "desktop")]
 use typeditor_preview::{
-    canvas::{CanvasEvent, PreviewAdmissionPolicy, PreviewCanvas},
+    canvas::{CanvasEvent, PreviewCanvas},
     contracts::PreviewController,
-    layout::RenderEngine,
+    layout::{PreviewAdmissionPolicy, RenderEngine},
 };
 use typeditor_sidebar::{
     contracts::SidebarTab,
@@ -234,7 +233,6 @@ struct WorkspaceSession {
     sidebar: Entity<Sidebar>,
     drawer: Drawer,
     export: Export,
-    diff: diff::Diff,
     ai_changes: ai_review::AiChangeSet,
     project: Option<Project>,
     folder: Option<explorer::Explorer>,
@@ -367,7 +365,6 @@ impl WorkspaceSession {
             sidebar,
             drawer: Drawer::default(),
             export: Export::default(),
-            diff: Default::default(),
             ai_changes: Default::default(),
             project: None,
             folder: None,

@@ -222,7 +222,7 @@ impl Workbench {
     }
 
     pub(in crate::shell) fn command(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
-        if !self.contextual_command_available(key, cx) {
+        if !self.contextual_command_available(key) {
             return;
         }
         match key {
@@ -364,9 +364,6 @@ impl Workbench {
                 });
             }
             K::ExportLatex => self.start_latex_export(w, cx),
-            K::CompareFile => self.compare_file(w, cx),
-            K::CompareSaved => self.compare_saved(w, cx),
-            K::ExitDiff => self.exit_diff(cx),
             K::Export | K::ExportPdf | K::ExportPng | K::ExportSvg => {
                 let (format, range) = match key {
                     K::ExportPng => (

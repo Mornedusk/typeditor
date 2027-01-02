@@ -172,7 +172,6 @@ impl Workbench {
         cx: &mut Cx,
     ) -> Vec<Stateful<Div>> {
         let root = self.session.project.as_ref().map(Project::root);
-        let preview_available = self.diff_available(K::PreviewRedline, cx);
         self.session
             .ai_changes
             .files
@@ -193,16 +192,11 @@ impl Workbench {
                 let open_path = path.clone();
                 let keep_path = path.clone();
                 let revert_path = path.clone();
-                let deleted = file.deleted;
-                let open = if deleted && !preview_available {
+                let open = if file.deleted {
                     row().id("open").aria_description(self.t(K::Disabled))
                 } else {
                     self.action("open", "", false, cx, move |s, w, cx| {
-                        if deleted {
-                            s.preview_ai_diff(w, cx);
-                        } else {
-                            s.open_ai_file(open_path.to_path_buf(), w, cx);
-                        }
+                        s.open_ai_file(open_path.to_path_buf(), w, cx);
                     })
                     .tab_index(0)
                 };
@@ -344,46 +338,20 @@ impl Workbench {
     }
 
     fn ai_review_actions(&self, path: Option<&Path>, cx: &mut Cx) -> Div {
-        let (preview, keep, revert, keep_label, revert_label) = if path.is_some() {
+        let (keep, revert, keep_label, revert_label) = if path.is_some() {
             (
-                "ai-strip-preview-redline",
                 "ai-strip-keep-all",
                 "ai-strip-revert-all",
                 K::AiKeepAllInFile,
                 K::AiRevertAllInFile,
             )
         } else {
-            (
-                "ai-preview-redline",
-                "ai-keep-all",
-                "ai-revert-all",
-                K::AiKeepAll,
-                K::AiRevertAll,
-            )
+            ("ai-keep-all", "ai-revert-all", K::AiKeepAll, K::AiRevertAll)
         };
         let path = path.map(Arc::<Path>::from);
         let keep_path = path.clone();
-        let preview_label = self.t(K::PreviewRedline);
-        let preview_button = if self.diff_available(K::PreviewRedline, cx) {
-            self.icon_button(preview, "diff", preview_label, false, cx, |s, w, cx| {
-                s.preview_ai_diff(w, cx);
-            })
-        } else {
-            row()
-                .id(preview)
-                .justify_center()
-                .flex_shrink_0()
-                .icon_hint(preview_label)
-                .aria_description(self.t(K::Disabled))
-                .child(chrome::icon("diff", 14., self.ui().text_muted))
-        };
         row()
             .flex_shrink_0()
-            .child(
-                preview_button
-                    .debug_selector(move || preview.into())
-                    .size(px(REVIEW_ROW_HEIGHT)),
-            )
             .child(
                 self.icon_button(
                     keep,

@@ -165,21 +165,14 @@ impl Strip {
 
 impl PreviewCanvas {
     pub fn set_thumbnails(&mut self, open: bool) {
-        let strip = self
-            .overlay
-            .as_mut()
-            .and_then(|overlay| overlay.live_strip.as_mut())
-            .unwrap_or(&mut self.strip);
-        if strip.open != open {
+        if self.strip.open != open {
             // Keep the scroll offset and visible images through exit/reversal.
-            strip.open = open;
-            strip.scrub = None;
+            self.strip.open = open;
+            self.strip.scrub = None;
             if open {
-                strip.focused = None;
+                self.strip.focused = None;
             }
-            if self.visual.is_none() {
-                self.nav.invalidate();
-            }
+            self.nav.invalidate();
         }
     }
 

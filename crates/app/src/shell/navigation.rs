@@ -91,12 +91,6 @@ pub(super) enum SourceJump {
         path: PathBuf,
         turn: usize,
     },
-    #[cfg(feature = "desktop")]
-    AiBand {
-        byte: usize,
-        hunk: u64,
-        current: Arc<str>,
-    },
     Explicit {
         byte: usize,
         position: Option<PagePosition>,
@@ -691,12 +685,7 @@ impl Workbench {
             self.open(path, w, cx);
             return;
         }
-        let ai_review = match jump {
-            Some(SourceJump::AiReview { .. }) => true,
-            #[cfg(feature = "desktop")]
-            Some(SourceJump::AiBand { .. }) => true,
-            _ => false,
-        };
+        let ai_review = matches!(jump, Some(SourceJump::AiReview { .. }));
         let build = if matches!(jump, Some(SourceJump::Language(_))) {
             p.vfs.build_id()
         } else {
@@ -710,23 +699,6 @@ impl Workbench {
             if jump.is_some()
                 && !ai_review
                 && (tab.conflict || p.vfs.revision(tab.id) != Some(tab.view.read(cx).revision()))
-            {
-                self.notify_error(K::FileChanged, name(&path), cx);
-                return;
-            }
-            #[cfg(feature = "desktop")]
-            if let Some(SourceJump::AiBand {
-                byte,
-                hunk,
-                current,
-            }) = &jump
-                && self
-                    .band_jump_file(&tab.path, *byte)
-                    .is_none_or(|(file, id)| {
-                        id != *hunk
-                            || !Arc::ptr_eq(&file.current, current)
-                            || !self.review_tab_matches(tab, file, cx)
-                    })
             {
                 self.notify_error(K::FileChanged, name(&path), cx);
                 return;
@@ -774,11 +746,6 @@ impl Workbench {
             let doc = match result {
                 Ok(project::TabContent::Document(doc)) => *doc,
                 Ok(project::TabContent::Attachment(file)) => {
-                    #[cfg(feature = "desktop")]
-                    if matches!(jump, Some(SourceJump::AiBand { .. })) {
-                        s.notify_error(K::FileChanged, "", cx);
-                        return;
-                    }
                     return s.open_attachment(file, w, cx);
                 }
                 Err(e) => {
@@ -786,28 +753,6 @@ impl Workbench {
                     return;
                 }
             };
-            #[cfg(feature = "desktop")]
-            if let Some(SourceJump::AiBand {
-                byte,
-                hunk,
-                current,
-            }) = &jump
-                && s.band_jump_file(&doc.path, *byte).is_none_or(|(file, id)| {
-                    id != *hunk
-                        || !Arc::ptr_eq(&file.current, current)
-                        || s.session
-                            .tabs
-                            .iter()
-                            .find(|tab| tab.id == doc.id)
-                            .map_or_else(
-                                || doc.disk != file.stamp,
-                                |tab| !s.review_tab_matches(tab, file, cx),
-                            )
-                })
-            {
-                s.notify_error(K::FileChanged, name(&doc.path), cx);
-                return;
-            }
             if (jump.is_some()
                 && !ai_review
                 && (p.vfs.build_id() != build
@@ -853,11 +798,6 @@ impl Workbench {
 
     fn reveal_source(&mut self, target: SourceJump, w: &mut Window, cx: &mut Cx) {
         let (byte, position) = match target {
-            #[cfg(feature = "desktop")]
-            SourceJump::AiBand { byte, .. } => {
-                self.jump(byte, self.now(), w, cx);
-                return;
-            }
             SourceJump::AiReview { path, turn } => {
                 if self.session.ai_changes.turn == turn
                     && let Some(id) = self
@@ -913,25 +853,6 @@ impl Workbench {
                 }
             });
         });
-    }
-
-    #[cfg(feature = "desktop")]
-    fn band_jump_file(&self, path: &Path, byte: usize) -> Option<(&ai_review::ChangedFile, u64)> {
-        if self.ai_review_pending() {
-            return None;
-        }
-        let file = self.session.ai_changes.files.get(path)?;
-        if file.deleted || !file.current.is_char_boundary(byte) {
-            return None;
-        }
-        let index = file
-            .hunks
-            .partition_point(|hunk| hunk.current_utf8.start < byte);
-        let hunk = file
-            .hunks
-            .get(index)
-            .filter(|hunk| hunk.current_utf8.start == byte)?;
-        Some((file, hunk.id))
     }
 
     pub(super) fn jump(&mut self, byte: usize, at: u64, w: &mut Window, cx: &mut Cx) -> bool {
@@ -1179,13 +1100,6 @@ impl Workbench {
                 if s.session.canvas.as_ref() != Some(v) {
                     return;
                 }
-                if matches!(
-                    event,
-                    CanvasEvent::ReviewBandAction { .. } | CanvasEvent::JumpToBandHunk { .. }
-                ) && !(v.read(cx).visual_diff_active() && s.session.diff.ai_active())
-                {
-                    return;
-                }
                 match event {
                     CanvasEvent::Source {
                         intent: AppIntent::JumpToSource(loc),
@@ -1224,29 +1138,6 @@ impl Workbench {
                     CanvasEvent::ExportRequested => {
                         s.start_export(s.settings.pdf(), PageRangeSpec::All, w, cx)
                     }
-                    CanvasEvent::ExportOverlayPdf => {
-                        if s.session.diff.active() {
-                            s.export_diff_pdf(w, cx);
-                        } else if let Some(snapshot) = v.read(cx).displayed_overlay_snapshot() {
-                            s.start_overlay_export(snapshot, w, cx);
-                        }
-                    }
-                    CanvasEvent::ReviewBandAction { hunks, action, .. } => {
-                        s.review_band_action(hunks, *action, w, cx);
-                    }
-                    CanvasEvent::JumpToBandHunk { path, byte_offset } => {
-                        let Some((file, hunk)) = s.band_jump_file(path, *byte_offset) else {
-                            s.notify_error(K::FileChanged, name(path), cx);
-                            return;
-                        };
-                        let target = SourceJump::AiBand {
-                            byte: *byte_offset,
-                            hunk,
-                            current: file.current.clone(),
-                        };
-                        s.navigate_target(path.clone(), Some(target), None, w, cx);
-                    }
-                    CanvasEvent::OverlayExited => s.diff_overlay_exited(cx),
                     CanvasEvent::SyncChanged(follow) => {
                         s.settings.click_only = !follow;
                         s.settings.persist(cx);
@@ -1275,7 +1166,6 @@ impl Workbench {
     pub(super) fn close_canvas(&mut self, w: &mut Window, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
         {
-            self.session.diff.close_canvas(cx);
             if let Some(canvas) = self.session.canvas.take() {
                 canvas.update(cx, |v, cx| v.close(w, cx))
             }

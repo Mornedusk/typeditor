@@ -3,8 +3,6 @@ use super::{
     *,
 };
 use typeditor_ai::{SessionCommand as Cmd, SessionEvent as Ev, *};
-use typeditor_core::diff::{BandHunkLink, PageBand, VisualMarkKind};
-use typeditor_preview::{BandReviewAction, CanvasEvent, DiffLayoutMode, VisualDiffInput};
 
 #[::core::prelude::v1::test]
 fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
@@ -1756,7 +1754,7 @@ fn reload_disk_resolves_real_conflict_without_closing_the_editor() {
     app.quit();
 }
 
-fn preview_text(snapshot: &typeditor_core::contracts::PreviewSnapshot) -> String {
+fn compiled_page_text(snapshot: &typeditor_core::contracts::PreviewSnapshot) -> String {
     use typst::layout::{Frame, FrameItem};
     fn collect(frame: &Frame, text: &mut String) {
         for (_, item) in frame.items() {
@@ -2679,264 +2677,10 @@ fn insert_review_text(v: &mut VisualTestContext, editor: &Editor, text: &str) {
     v.run_until_parked();
 }
 
-fn review_input(v: &mut VisualTestContext, shell: &Entity<Workbench>) -> VisualDiffInput {
-    v.update(|_, cx| {
-        let s = shell.read(cx);
-        assert!(s.session.diff.active());
-        let canvas = s.session.canvas.as_ref().unwrap().read(cx);
-        assert!(canvas.visual_diff_active());
-        let input = s
-            .session
-            .diff
-            .visual_input()
-            .expect("compiled visual comparison");
-        let overlay = canvas.overlay_snapshot().expect("clean After overlay");
-        assert!(Arc::ptr_eq(&input.after, &overlay));
-        assert!(input.plan.change_count > 0);
-        input.clone()
-    })
-}
-
-fn assert_review_text(input: &VisualDiffInput, shared: &[&str], before: &[&str], after: &[&str]) {
-    let old = preview_text(&input.before);
-    let new = preview_text(&input.after);
-    for expected in shared {
-        assert!(
-            old.contains(expected),
-            "Before missing {expected:?}: {old:?}"
-        );
-        assert!(
-            new.contains(expected),
-            "After missing {expected:?}: {new:?}"
-        );
-    }
-    for expected in before {
-        assert!(
-            old.contains(expected),
-            "Before missing {expected:?}: {old:?}"
-        );
-        assert!(
-            !new.contains(expected),
-            "After still contains {expected:?}: {new:?}"
-        );
-    }
-    for expected in after {
-        assert!(
-            new.contains(expected),
-            "After missing {expected:?}: {new:?}"
-        );
-        assert!(
-            !old.contains(expected),
-            "Before already contains {expected:?}: {old:?}"
-        );
-    }
-}
-
-fn assert_same_review(expected: &VisualDiffInput, actual: &VisualDiffInput) {
-    assert!(Arc::ptr_eq(&expected.before, &actual.before));
-    assert!(Arc::ptr_eq(&expected.after, &actual.after));
-    assert!(Arc::ptr_eq(&expected.plan, &actual.plan));
-}
-
-fn plan_links(input: &VisualDiffInput) -> impl Iterator<Item = &BandHunkLink> {
-    input
-        .plan
-        .pages
-        .iter()
-        .flat_map(|page| &page.bands)
-        .flat_map(|band| match band {
-            PageBand::Change { hunks, .. } => hunks.as_slice(),
-            PageBand::Untouched { .. } => &[],
-        })
-}
-
-fn single_hunk_band(input: &VisualDiffInput, path: &Path, id: u64) -> (u64, BandHunkLink) {
-    input
-        .plan
-        .pages
-        .iter()
-        .flat_map(|page| &page.bands)
-        .find_map(|band| {
-            let PageBand::Change { band_id, hunks, .. } = band else {
-                return None;
-            };
-            let [hunk] = hunks.as_slice() else {
-                return None;
-            };
-            (hunk.path == path && hunk.hunk_id == id).then(|| (*band_id, hunk.clone()))
-        })
-        .expect("a separate visual band linked to the exact review hunk")
-}
-
-fn emit_review_event(v: &mut VisualTestContext, shell: &Entity<Workbench>, event: CanvasEvent) {
-    v.update(|_, cx| {
-        let canvas = shell
-            .read(cx)
-            .session
-            .canvas
-            .clone()
-            .expect("preview canvas");
-        canvas.update(cx, |_, cx| cx.emit(event));
-    });
-    v.run_until_parked();
-}
-
 #[::core::prelude::v1::test]
-fn ai_review_regression_automatic_visual_diff_preserves_complex_typst_frames() {
+fn ai_review_regression_inline_revert_preserves_undo_and_unopened_review() {
     use std::fs;
-    use typeditor_core::diff::frame_diff;
-
-    const BEFORE: &str = r#"
-#set page(width: 190pt, height: 340pt, margin: 20pt)
-#let article(title: [], abstract: [], body) = {
-  align(center)[#text(size: 16pt, weight: "bold")[#title]]
-  v(8pt)
-  abstract
-  v(8pt)
-  body
-}
-#show: article.with(title: [Copper Report], abstract: [
-  寒流进入实验区域，研究人员记录放电过程的数据和变化情况，随后对全部样品进行重复测量和比较，
-  并在不同温度条件下验证实验结果。低温样品通过校准。
-])
-Steady body.
-#pagebreak()
-Math anchor
-$ f(x) = cases(x^2 "if" x >= 0, -x "if" x < 0) $
-#pagebreak()
-Image anchor
-#image(bytes("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='32'><rect width='64' height='32' fill='red'/></svg>"), width: 64pt)
-#pagebreak()
-Table anchor
-#table(columns: (45pt, 45pt), [Alpha], [Beta], [R7Q], [Omega])
-"#;
-    let after = BEFORE
-        .replace("Copper", "Silver")
-        .replace("寒流", "暖流")
-        .replace("低温", "高压")
-        .replace("x^2", "x^3")
-        .replace("-x", "-y")
-        .replace("fill='red'", "fill='blue'")
-        .replace("R7Q", "R8Q");
-    let _lane = WORKFLOW.lock();
-    let (dir, app, mut v, shell) = project_window(BEFORE);
-    let main = project::canonical_or_clean(&dir.0)
-        .unwrap()
-        .join("main.typ");
-    let clean_before = v.update(|_, cx| {
-        shell
-            .read(cx)
-            .session
-            .project
-            .as_ref()
-            .unwrap()
-            .current()
-            .unwrap()
-            .last_success
-            .clone()
-            .unwrap()
-    });
-    begin_review(&mut v, &shell);
-    fs::write(&main, &after).unwrap();
-    rescan_review(&mut v, &shell);
-    let visual = review_input(&mut v, &shell);
-    assert_review_text(
-        &visual,
-        &[
-            "Steady body.",
-            "Math anchor",
-            "Image anchor",
-            "Table anchor",
-        ],
-        &["Copper Report", "寒流", "低温", "R7Q"],
-        &["Silver Report", "暖流", "高压", "R8Q"],
-    );
-
-    let clean_after = v.update(|w, cx| {
-        shell.update(cx, |s, cx| s.refresh_project(w, cx));
-        let project = shell.read(cx).session.project.as_ref().unwrap();
-        let publication = super::super::tests::wait(project, project.vfs.build_id());
-        assert_eq!(publication.id, project.vfs.build_id());
-        let snapshot = publication.last_success.as_ref().unwrap();
-        assert_eq!(snapshot.sequence, publication.sequence);
-        snapshot.clone()
-    });
-    for (expected, actual) in [
-        (&clean_before, &visual.before),
-        (&clean_after, &visual.after),
-    ] {
-        assert_eq!(actual.doc.pages().len(), 4);
-        let difference = frame_diff(&expected.doc, &actual.doc, &[], &|_| None, &|_| None);
-        assert_eq!(
-            (
-                difference.change_count,
-                difference.added_marks,
-                difference.deleted_marks
-            ),
-            (0, 0, 0)
-        );
-    }
-    let [article, math, image, table] = visual.plan.side_by_side.as_slice() else {
-        panic!("expected four paired pages");
-    };
-    for marks in [&article.before_marks, &article.after_marks] {
-        assert!(marks.iter().all(|mark| mark.kind == VisualMarkKind::Glyph));
-        let mut boxes = marks.iter().map(|mark| mark.rect_pt).collect::<Vec<_>>();
-        boxes.sort_by(|a, b| a.y.total_cmp(&b.y));
-        let mut line_bottom = f64::NEG_INFINITY;
-        let mut lines = 0;
-        for rect in boxes {
-            lines += usize::from(rect.y > line_bottom);
-            line_bottom = line_bottom.max(rect.y + rect.height);
-        }
-        assert!(
-            lines >= 3,
-            "title and two abstract lines should be marked: {marks:?}"
-        );
-    }
-    for marks in [&math.before_marks, &math.after_marks] {
-        assert_eq!(marks.len(), 2);
-        assert!(marks.iter().all(|mark| mark.kind == VisualMarkKind::Glyph));
-        let mut rows = [marks[0].rect_pt, marks[1].rect_pt];
-        rows.sort_by(|a, b| a.y.total_cmp(&b.y));
-        assert!(rows[0].y + rows[0].height < rows[1].y);
-    }
-    for marks in [&image.before_marks, &image.after_marks] {
-        assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].kind, VisualMarkKind::Image);
-    }
-    for marks in [&table.before_marks, &table.after_marks] {
-        assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].kind, VisualMarkKind::Glyph);
-    }
-    v.update(|_, cx| {
-        let s = shell.read(cx);
-        let file = &s.session.ai_changes.files[&main];
-        assert_eq!(file.baseline.as_deref(), Some(BEFORE));
-        assert_eq!(file.current.as_ref(), after);
-        let links = plan_links(&visual).collect::<Vec<_>>();
-        assert!(!links.is_empty());
-        for hunk in &file.hunks {
-            assert!(
-                links.iter().any(|link| link.path == main
-                    && link.hunk_id == hunk.id
-                    && link.line_hint_utf8 == hunk.current_utf8.start),
-                "missing link for {hunk:?}"
-            );
-        }
-        assert!(links.iter().all(|link| {
-            link.path == main
-                && file.hunks.iter().any(|hunk| {
-                    hunk.id == link.hunk_id && hunk.current_utf8.start == link.line_hint_utf8
-                })
-        }));
-    });
-    app.quit();
-}
-
-#[::core::prelude::v1::test]
-fn ai_review_regression_band_actions_sync_with_open_and_unopened_hunks() {
-    use std::fs;
+    use typeditor_editor::view::ReviewHunkAction;
 
     const BEFORE: &str = r#"OldCopper
 
@@ -3001,7 +2745,7 @@ NewAmber";
     fs::write(&chapter, CHAPTER_BEFORE).unwrap();
     rescan_review(&mut v, &shell);
     begin_review(&mut v, &shell);
-    wait_for_chat_peer(&mut v, &shell, "band review baseline captured", |s| {
+    wait_for_chat_peer(&mut v, &shell, "review baseline captured", |s| {
         !s.ai_review_pending()
     });
     fs::write(&main, AFTER).unwrap();
@@ -3033,27 +2777,14 @@ NewAmber";
         )
     });
     v.update(|_, cx| editor.update(cx, |e, cx| e.set_format_on_save(false, cx)));
-    let initial = review_input(&mut v, &shell);
-    let (copper_band, copper_link) = single_hunk_band(&initial, &main, copper.id);
-    assert_eq!(copper_link.line_hint_utf8, copper.current_utf8.start);
-    let action = |v: &mut VisualTestContext, band_id, hunks, action| {
-        emit_review_event(
-            v,
-            &shell,
-            CanvasEvent::ReviewBandAction {
-                band_id,
-                hunks,
-                action,
-            },
-        );
-    };
-    action(
-        &mut v,
-        copper_band,
-        vec![copper_link.clone(), copper_link.clone()],
-        BandReviewAction::Keep,
-    );
-    let kept = review_input(&mut v, &shell);
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(e.review_hunk_action(ReviewHunkAction::Keep(copper.id), w, cx));
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "inline keep settled", |s| {
+        !s.ai_review_pending()
+    });
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert_eq!(
@@ -3066,55 +2797,34 @@ NewAmber";
         );
         assert_eq!(editor.read(cx).snapshot(), AFTER);
     });
-    assert!(!plan_links(&kept).any(|link| link.path == main && link.hunk_id == copper.id));
-    assert_review_text(
-        &kept,
-        &["NewCopper"],
-        &["OldSilver", "OldJade", "OldAmber"],
-        &["NewSilver", "NewJade", "NewAmber"],
-    );
-    assert!(!preview_text(&kept.before).contains("OldCopper"));
-    assert!(!preview_text(&kept.after).contains("OldCopper"));
-
-    let (silver_band, silver_link) = single_hunk_band(&kept, &main, silver.id);
-    for (band, links) in [
-        (copper_band, vec![copper_link.clone()]),
-        (silver_band, vec![silver_link.clone(), copper_link]),
-    ] {
-        action(&mut v, band, links, BandReviewAction::Revert);
-        assert_same_review(&kept, &review_input(&mut v, &shell));
-        v.update(|_, cx| {
-            let s = shell.read(cx);
-            assert_eq!(s.overlay.notice, Some(K::FileChanged));
-            assert_eq!(editor.read(cx).snapshot(), AFTER);
-            assert_eq!(
-                editor.read(cx).applied_diff_hunks(),
-                std::slice::from_ref(&silver)
-            )
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(!e.review_hunk_action(ReviewHunkAction::Revert(copper.id), w, cx));
         });
-    }
-
-    assert_eq!(silver_link.line_hint_utf8, silver.current_utf8.start);
-    action(
-        &mut v,
-        silver_band,
-        vec![silver_link],
-        BandReviewAction::Revert,
-    );
-    wait_for_chat_peer(&mut v, &shell, "clean band revert saved to disk", |s| {
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(
+            s.session.ai_changes.files[&main].hunks.as_slice(),
+            std::slice::from_ref(&silver)
+        );
+        assert_eq!(editor.read(cx).snapshot(), AFTER);
+        assert_eq!(
+            editor.read(cx).applied_diff_hunks(),
+            std::slice::from_ref(&silver)
+        );
+    });
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(e.review_hunk_action(ReviewHunkAction::Revert(silver.id), w, cx));
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "clean inline revert saved to disk", |s| {
         !s.ai_review_pending()
             && fs::read_to_string(&main)
                 .as_deref()
                 .is_ok_and(|text| text == PARTIAL)
     });
-    let reverted = review_input(&mut v, &shell);
-    assert_review_text(
-        &reverted,
-        &["NewCopper", "OldSilver"],
-        &["OldJade", "OldAmber"],
-        &["NewJade", "NewAmber"],
-    );
-    assert!(!plan_links(&reverted).any(|link| link.path == main));
     v.update(|w, cx| {
         let s = shell.read(cx);
         assert!(!s.session.ai_changes.files.contains_key(&main));
@@ -3141,53 +2851,21 @@ NewAmber";
         assert!(!s.session.ai_changes.files.contains_key(&main));
     });
     assert_eq!(fs::read_to_string(&main).unwrap(), PARTIAL);
-    assert_same_review(&reverted, &review_input(&mut v, &shell));
-
-    let (jade_band, jade_link) = single_hunk_band(&reverted, &chapter, jade.id);
-    action(&mut v, jade_band, vec![jade_link], BandReviewAction::Revert);
-    wait_for_chat_peer(&mut v, &shell, "unopened chapter partially reverted", |s| {
-        !s.ai_review_pending()
-            && s.session
-                .ai_changes
-                .files
-                .get(&chapter)
-                .is_some_and(|file| file.hunks.len() == 1)
-    });
-    let partial = review_input(&mut v, &shell);
-    assert_eq!(fs::read_to_string(&chapter).unwrap(), CHAPTER_PARTIAL);
-    assert_review_text(&partial, &["OldJade"], &["OldAmber"], &["NewAmber"]);
-    assert!(!plan_links(&partial).any(|link| link.path == chapter && link.hunk_id == jade.id));
-    let (amber_band, amber_link) = single_hunk_band(&partial, &chapter, amber.id);
     let expected_excerpt = v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(s.session.tabs.iter().all(|tab| tab.path != chapter));
         let file = &s.session.ai_changes.files[&chapter];
-        let [remaining] = file.hunks.as_slice() else {
-            panic!("expected remaining Amber hunk");
-        };
-        assert_eq!(remaining.id, amber.id);
-        assert_eq!(amber_link.line_hint_utf8, remaining.current_utf8.start);
-        assert_eq!(&file.current[remaining.current_utf8.clone()], "NewAmber");
+        assert!(file.hunks.iter().eq([&jade, &amber]));
+        assert_eq!(file.current.as_ref(), CHAPTER_AFTER);
         let path = s
             .assistant
             .origin
             .as_deref()
             .and_then(|root| chapter.strip_prefix(root).ok())
             .unwrap_or(&chapter);
-        format!(
-            "{} · #{} {:?}\n- OldAmber\n+ NewAmber",
-            path.display(),
-            remaining.id,
-            remaining.current_utf8
-        )
+        format!("{}\n+2 −2", path.display())
     });
-
-    action(
-        &mut v,
-        amber_band,
-        vec![amber_link.clone(), amber_link.clone()],
-        BandReviewAction::Comment,
-    );
+    click_chat(&mut v, "ai-comment-0");
     assert!(v.debug_bounds("comment-entry").is_some());
     v.update(|_, cx| {
         let s = shell.read(cx);
@@ -3199,36 +2877,59 @@ NewAmber";
     v.update(|_, cx| {
         let comments = &shell.read(cx).assistant.review.comments;
         let [comment] = comments.as_slice() else {
-            panic!("expected one band comment");
+            panic!("expected one file comment");
         };
         assert_eq!(comment.anchor.role, QuoteRole::Diff);
         assert_eq!(comment.anchor.comment.as_deref(), Some("ok"));
         assert_eq!(comment.anchor.excerpt, expected_excerpt);
     });
-    emit_review_event(
-        &mut v,
-        &shell,
-        CanvasEvent::JumpToBandHunk {
-            path: amber_link.path,
-            byte_offset: amber_link.line_hint_utf8,
-        },
-    );
-    wait_for_chat_peer(&mut v, &shell, "jump from band opened chapter", |s| {
+    click_chat(&mut v, "ai-file-0");
+    wait_for_chat_peer(&mut v, &shell, "review panel opened chapter", |s| {
         s.active().is_some_and(|tab| tab.path == chapter)
+            && s.session.ai_changes.pending_jump.is_none()
     });
     v.update(|w, cx| {
         let tab = shell.read(cx).active().unwrap();
         let editor = tab.view.read(cx);
-        assert_eq!(editor.snapshot(), CHAPTER_PARTIAL);
-        assert_eq!(editor.selection().head_utf8, amber_link.line_hint_utf8);
+        assert_eq!(editor.snapshot(), CHAPTER_AFTER);
+        assert!(editor.applied_diff_hunks().iter().eq([&jade, &amber]));
+        assert_eq!(editor.selection().head_utf8, jade.current_utf8.start);
         assert!(tab.view.focus_handle(cx).is_focused(w));
+    });
+    v.update(|w, cx| {
+        let chapter_editor = shell.read(cx).editor().expect("chapter editor");
+        chapter_editor.update(cx, |e, cx| {
+            e.set_format_on_save(false, cx);
+            assert!(e.review_hunk_action(ReviewHunkAction::Revert(jade.id), w, cx));
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "chapter partially reverted", |s| {
+        !s.ai_review_pending()
+            && s.session.ai_changes.files[&chapter].hunks.len() == 1
+            && fs::read_to_string(&chapter)
+                .as_deref()
+                .is_ok_and(|text| text == CHAPTER_PARTIAL)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let row = &s.session.ai_changes.files[&chapter];
+        let [remaining] = row.hunks.as_slice() else {
+            panic!("expected remaining Amber hunk");
+        };
+        assert_eq!(remaining.id, amber.id);
+        assert_eq!(&row.current[remaining.current_utf8.clone()], "NewAmber");
+        let tab = s.active().expect("chapter tab");
+        assert!(!tab.dirty(cx) && !tab.conflict);
+        assert_eq!(tab.view.read(cx).snapshot(), CHAPTER_PARTIAL);
+        assert_eq!(tab.view.read(cx).applied_diff_hunks(), row.hunks.as_slice());
     });
     app.quit();
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_band_revert_deletes_a_created_file() {
+fn ai_review_regression_inline_revert_deletes_a_created_file() {
     use std::fs;
+    use typeditor_editor::view::ReviewHunkAction;
 
     let _lane = WORKFLOW.lock();
     let (dir, app, mut v, shell) = project_window("Main");
@@ -3241,8 +2942,6 @@ fn ai_review_regression_band_revert_deletes_a_created_file() {
     });
     fs::write(&created, "= Created by agent").unwrap();
     rescan_review(&mut v, &shell);
-    let visual = review_input(&mut v, &shell);
-    assert_review_text(&visual, &[], &[], &["Created by agent"]);
     let id = v.update(|_, cx| {
         let s = shell.read(cx);
         let file = &s.session.ai_changes.files[&created];
@@ -3252,33 +2951,22 @@ fn ai_review_regression_band_revert_deletes_a_created_file() {
         };
         hunk.id
     });
-    let (band_id, link) = single_hunk_band(&visual, &created, id);
-    emit_review_event(
-        &mut v,
-        &shell,
-        CanvasEvent::JumpToBandHunk {
-            path: link.path.clone(),
-            byte_offset: link.line_hint_utf8,
-        },
-    );
-    wait_for_chat_peer(&mut v, &shell, "created file opened from band", |s| {
+    click_chat(&mut v, "ai-file-0");
+    wait_for_chat_peer(&mut v, &shell, "created file opened from review", |s| {
         s.active().is_some_and(|tab| tab.path == created)
     });
-    v.update(|_, cx| {
+    let editor = v.update(|_, cx| {
         let tab = shell.read(cx).active().unwrap();
         assert_eq!(tab.view.read(cx).snapshot(), "= Created by agent");
         assert_eq!(tab.view.read(cx).applied_diff_hunks()[0].id, id);
         assert!(!tab.dirty(cx) && !tab.conflict);
+        tab.view.clone()
     });
-    emit_review_event(
-        &mut v,
-        &shell,
-        CanvasEvent::ReviewBandAction {
-            band_id,
-            hunks: vec![link],
-            action: BandReviewAction::Revert,
-        },
-    );
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(e.review_hunk_action(ReviewHunkAction::Revert(id), w, cx));
+        });
+    });
     wait_for_chat_peer(&mut v, &shell, "clean creation reverted", |s| {
         !s.ai_review_pending() && s.session.ai_changes.files.is_empty()
     });
@@ -3286,21 +2974,12 @@ fn ai_review_regression_band_revert_deletes_a_created_file() {
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(s.session.tabs.iter().all(|tab| tab.path != created));
-        assert!(!s.session.diff.active());
-        assert!(
-            !s.session
-                .canvas
-                .as_ref()
-                .unwrap()
-                .read(cx)
-                .is_overlay_active()
-        );
     });
     app.quit();
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
+fn ai_review_regression_pending_inline_hunk_survives_later_edits_and_checkpoint() {
     use std::fs;
     use typeditor_editor::view::ReviewHunkAction;
 
@@ -3325,7 +3004,6 @@ fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
     rescan_review(&mut v, &shell);
     let editor = v.update(|_, cx| {
         let s = shell.read(cx);
-        assert!(canvas.read(cx).is_overlay_active());
         let editor = s.editor().expect("main editor");
         editor.update(cx, |e, cx| {
             assert_eq!(e.snapshot(), CHANGED);
@@ -3334,8 +3012,6 @@ fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
         });
         editor
     });
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(&marked, &[], &["OldPending"], &["NewPending"]);
 
     let hunk_count = |s: &Workbench| {
         s.session
@@ -3343,15 +3019,6 @@ fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
             .files
             .get(&main)
             .map_or(0, |file| file.hunks.len())
-    };
-    let assert_live_mode = |v: &mut VisualTestContext, pending: usize| {
-        assert!(v.debug_bounds("preview-overlay-banner").is_none());
-        v.update(|_, cx| {
-            let s = shell.read(cx);
-            assert!(!s.session.diff.active());
-            assert!(!canvas.read(cx).is_overlay_active());
-            assert_eq!(hunk_count(s), pending);
-        });
     };
     let decide = |v: &mut VisualTestContext, action: fn(u64) -> ReviewHunkAction, pending| {
         v.update(|w, cx| {
@@ -3365,102 +3032,44 @@ fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
         });
     };
 
-    click_chat(&mut v, "preview-overlay-exit");
-    assert_live_mode(&mut v, 3);
     decide(&mut v, ReviewHunkAction::Keep, 2);
-    assert_live_mode(&mut v, 2);
     decide(&mut v, ReviewHunkAction::Revert, 1);
-    assert_live_mode(&mut v, 1);
     assert_eq!(
         fs::read_to_string(&main).expect("read partial revert"),
         PARTIAL
     );
     rescan_review(&mut v, &shell);
-    assert_live_mode(&mut v, 1);
+    v.update(|_, cx| assert_eq!(hunk_count(shell.read(cx)), 1));
 
     let fresh = PARTIAL.replace("NewPending", "FreshPending");
     fs::write(&main, &fresh).expect("write new AI content to the pending file");
     rescan_review(&mut v, &shell);
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(&marked, &[], &["OldPending"], &["FreshPending"]);
-    assert!(!preview_text(&marked.before).contains("NewPending"));
-    assert!(!preview_text(&marked.after).contains("NewPending"));
-    let pending = v.update(|_, cx| {
+    v.update(|_, cx| {
         let s = shell.read(cx);
-        let [pending] = s.session.ai_changes.files[&main].hunks.as_slice() else {
-            panic!("expected one pending review hunk");
-        };
-        pending.clone()
+        let row = &s.session.ai_changes.files[&main];
+        assert_eq!(
+            row.baseline.as_deref(),
+            Some("NewKeep\n\nFirst divider\n\nOldRevert\n\nSecond divider\n\nOldPending")
+        );
+        assert_eq!(row.current.as_ref(), fresh.as_str());
+        assert_eq!(row.hunks.len(), 1);
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
     });
-    let (band_id, link) = single_hunk_band(&marked, &main, pending.id);
-    assert_eq!(link.line_hint_utf8, pending.current_utf8.start);
-    let expected_hunks = std::slice::from_ref(&pending);
-
-    let assert_stale_band_events_ignored = |v: &mut VisualTestContext| {
-        let (selection, notice) = v.update(|_, cx| {
-            assert!(!shell.read(cx).ai_review_pending());
-            (editor.read(cx).selection(), shell.read(cx).overlay.notice)
-        });
-        assert_ne!(selection.head_utf8, link.line_hint_utf8);
-        for event in [
-            CanvasEvent::ReviewBandAction {
-                band_id,
-                hunks: vec![link.clone()],
-                action: BandReviewAction::Keep,
-            },
-            CanvasEvent::ReviewBandAction {
-                band_id,
-                hunks: vec![link.clone()],
-                action: BandReviewAction::Revert,
-            },
-            CanvasEvent::JumpToBandHunk {
-                path: link.path.clone(),
-                byte_offset: link.line_hint_utf8,
-            },
-        ] {
-            emit_review_event(v, &shell, event);
-            v.update(|_, cx| {
-                let s = shell.read(cx);
-                let e = editor.read(cx);
-                assert!(!s.ai_review_pending());
-                assert_eq!(
-                    s.session.ai_changes.files[&main].hunks.as_slice(),
-                    expected_hunks
-                );
-                assert_eq!(e.applied_diff_hunks(), expected_hunks);
-                assert_eq!(e.snapshot(), fresh.as_str());
-                assert_eq!(e.selection(), selection);
-                assert_eq!(s.overlay.notice, notice);
-            });
-        }
-    };
-
-    click_chat(&mut v, "preview-overlay-exit");
-    assert_live_mode(&mut v, 1);
-    v.update(|w, cx| editor.update(cx, |e, cx| e.select_range(0..0, w, cx)));
-    v.run_until_parked();
-    assert_stale_band_events_ignored(&mut v);
-
-    let baseline = dir.0.join("src").join("chapter.typ");
-    v.update(|w, cx| shell.update(cx, |s, cx| s.start_diff(baseline, w, cx)));
-    v.run_until_parked();
-    let manual = review_input(&mut v, &shell);
-    assert!(plan_links(&manual).next().is_none());
-    assert_stale_band_events_ignored(&mut v);
-    assert_same_review(&manual, &review_input(&mut v, &shell));
-    click_chat(&mut v, "preview-overlay-exit");
-    assert_live_mode(&mut v, 1);
 
     v.update(|w, cx| shell.update(cx, |s, cx| s.ai_checkpoint(1, w, cx)));
     wait_for_chat_peer(&mut v, &shell, "next checkpoint settled", |s| {
         !s.ai_review_pending()
     });
-    assert_live_mode(&mut v, 1);
+    v.update(|_, cx| assert_eq!(hunk_count(shell.read(cx)), 1));
     let next_turn = PARTIAL.replace("NewPending", "NextTurnPending");
     fs::write(&main, &next_turn).expect("write AI content in the next turn");
     rescan_review(&mut v, &shell);
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(&marked, &[], &["OldPending"], &["NextTurnPending"]);
+    v.update(|_, cx| {
+        let row = &shell.read(cx).session.ai_changes.files[&main];
+        assert_eq!(row.current.as_ref(), next_turn.as_str());
+        assert_eq!(row.hunks.len(), 1);
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
+    });
 
     decide(&mut v, ReviewHunkAction::Keep, 0);
     let live = v.update(|w, cx| {
@@ -3480,7 +3089,6 @@ fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
             .id
     });
     v.run_until_parked();
-    assert_live_mode(&mut v, 0);
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(s.session.ai_changes.files.is_empty());
@@ -3491,42 +3099,7 @@ fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_ai_edits_preserve_compare_file_baseline() {
-    use std::fs;
-
-    let _lane = WORKFLOW.lock();
-    let (dir, app, mut v, shell) = project_window("BeforeAgent");
-    let root = project::canonical_or_clean(&dir.0).expect("resolve comparison fixture root");
-    let main = root.join("main.typ");
-    let baseline = root.join("src").join("chapter.typ");
-    fs::write(&baseline, "ManualBaseline").expect("write Compare File baseline");
-    begin_review(&mut v, &shell);
-    v.update(|w, cx| shell.update(cx, |s, cx| s.start_diff(baseline, w, cx)));
-    v.run_until_parked();
-    let initial = review_input(&mut v, &shell);
-    assert_review_text(&initial, &[], &["ManualBaseline"], &["BeforeAgent"]);
-
-    fs::write(&main, "AfterAgent").expect("write AI edit during Compare File");
-    rescan_review(&mut v, &shell);
-    v.update(|_, cx| {
-        let s = shell.read(cx);
-        assert_eq!(s.session.ai_changes.files[&main].hunks.len(), 1);
-        let canvas = s.session.canvas.as_ref().expect("preview canvas");
-        assert!(canvas.read(cx).is_overlay_active());
-    });
-    v.executor().advance_clock(Duration::from_millis(300));
-    v.run_until_parked();
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(&marked, &[], &["ManualBaseline"], &["AfterAgent"]);
-    assert!(!preview_text(&marked.before).contains("BeforeAgent"));
-    assert!(!preview_text(&marked.after).contains("BeforeAgent"));
-    assert!(plan_links(&initial).next().is_none());
-    assert!(plan_links(&marked).next().is_none());
-    app.quit();
-}
-
-#[::core::prelude::v1::test]
-fn ai_review_regression_hidden_preview_requires_explicit_redline() {
+fn ai_review_regression_inline_hunks_remain_available_with_preview_hidden() {
     let _lane = WORKFLOW.lock();
     let (dir, app, mut v, shell) = project_window("HiddenBefore");
     let main = project::canonical_or_clean(&dir.0)
@@ -3540,20 +3113,18 @@ fn ai_review_regression_hidden_preview_requires_explicit_redline() {
         let s = shell.read(cx);
         assert_eq!(s.session.ai_changes.files[&main].hunks.len(), 1);
         assert!(!s.preview_shown());
-        assert!(!s.session.diff.active());
-        let canvas = s.session.canvas.as_ref().expect("preview canvas");
-        assert!(!canvas.read(cx).is_overlay_active());
+        let editor = s.editor().expect("main editor");
+        assert_eq!(editor.read(cx).snapshot(), "HiddenAfter");
+        assert_eq!(
+            editor.read(cx).applied_diff_hunks(),
+            s.session.ai_changes.files[&main].hunks.as_slice()
+        );
     });
-
-    click_chat(&mut v, "ai-preview-redline");
-    v.update(|_, cx| assert!(shell.read(cx).preview_shown()));
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(&marked, &[], &["HiddenBefore"], &["HiddenAfter"]);
     app.quit();
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_reloading_hidden_hunk_keeps_redline_dismissed() {
+fn ai_review_regression_reloading_disk_restores_hidden_inline_hunk() {
     use std::fs;
 
     const BEFORE: &str = "MainBefore\n\n#include \"src/chapter.typ\"";
@@ -3567,33 +3138,19 @@ fn ai_review_regression_reloading_hidden_hunk_keeps_redline_dismissed() {
     fs::write(&main, AFTER).expect("write AI main edit");
     fs::write(&chapter, "= ChapterAfter").expect("write AI chapter edit");
     rescan_review(&mut v, &shell);
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(
-        &marked,
-        &[],
-        &["MainBefore", "Nested"],
-        &["MainAfter", "ChapterAfter"],
-    );
-    let (id, editor, hunk) = v.update(|w, cx| {
-        shell.update(cx, |s, cx| {
-            let tab = s.active().expect("main tab");
-            let hunks = tab.view.read(cx).applied_diff_hunks();
-            assert_eq!(hunks.len(), 1);
-            let result = (tab.id, tab.view.clone(), hunks[0].id);
-            s.command(K::ExitDiff, w, cx);
-            result
-        })
+    let (id, editor, hunk) = v.update(|_, cx| {
+        let tab = shell.read(cx).active().expect("main tab");
+        let hunks = tab.view.read(cx).applied_diff_hunks();
+        assert_eq!(hunks.len(), 1);
+        (tab.id, tab.view.clone(), hunks[0].id)
     });
-    let assert_dismissed = |v: &mut VisualTestContext| {
+    let assert_chapter_pending = |v: &mut VisualTestContext| {
         v.update(|_, cx| {
             let s = shell.read(cx);
-            let canvas = s.session.canvas.as_ref().expect("preview canvas");
-            assert!(!s.session.diff.active());
-            assert!(!canvas.read(cx).is_overlay_active());
             assert_eq!(s.session.ai_changes.files[&chapter].hunks.len(), 1);
         });
     };
-    assert_dismissed(&mut v);
+    assert_chapter_pending(&mut v);
     v.update(|w, cx| {
         editor.update(cx, |e, cx| {
             assert_eq!(e.snapshot(), AFTER);
@@ -3603,12 +3160,12 @@ fn ai_review_regression_reloading_hidden_hunk_keeps_redline_dismissed() {
     wait_for_chat_peer(&mut v, &shell, "local edit hides the main hunk", |s| {
         !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(&main)
     });
-    assert_dismissed(&mut v);
+    assert_chapter_pending(&mut v);
     v.update(|w, cx| shell.update(cx, |s, cx| s.reload_disk(id, w, cx)));
     wait_for_chat_peer(&mut v, &shell, "disk reload restores the main hunk", |s| {
         !s.ai_review_pending() && s.session.ai_changes.files.contains_key(&main)
     });
-    assert_dismissed(&mut v);
+    assert_chapter_pending(&mut v);
     v.update(|_, cx| {
         let s = shell.read(cx);
         let row = &s.session.ai_changes.files[&main];
@@ -3617,14 +3174,11 @@ fn ai_review_regression_reloading_hidden_hunk_keeps_redline_dismissed() {
         assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
         assert_eq!(editor.read(cx).snapshot(), AFTER);
     });
-    click_chat(&mut v, "ai-preview-redline");
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(&marked, &[], &["MainBefore"], &["MainAfter"]);
     app.quit();
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_ai_overwrite_after_editor_save_reopens_redline() {
+fn ai_review_regression_ai_overwrite_after_editor_save_preserves_baseline() {
     assert_ai_overwrite_after_editor_save(false);
 }
 
@@ -3655,9 +3209,6 @@ fn assert_ai_overwrite_after_editor_save(concurrent_save: bool) {
     begin_review(&mut v, &shell);
     fs::write(&main, "FirstAgentEdit").expect("write initial AI edit");
     rescan_review(&mut v, &shell);
-    let initial = review_input(&mut v, &shell);
-    assert_review_text(&initial, &[], &["BeforeAgent"], &["FirstAgentEdit"]);
-    click_chat(&mut v, "preview-overlay-exit");
 
     let editor = v.update(|_, cx| shell.read(cx).editor().expect("main editor"));
     insert_review_text(&mut v, &editor, "EditorPrelude\n\n");
@@ -3666,7 +3217,6 @@ fn assert_ai_overwrite_after_editor_save(concurrent_save: bool) {
     });
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            assert!(!s.session.diff.active());
             let id = s.active().expect("main tab").id;
             let snapshot = editor.read(cx).snapshot();
             assert_eq!(snapshot, SAVED);
@@ -3704,20 +3254,11 @@ fn assert_ai_overwrite_after_editor_save(concurrent_save: bool) {
         assert_eq!(row.hunks.len(), 1);
         assert!(row.current[row.hunks[0].current_utf8.clone()].contains("LaterAgentEdit"));
     });
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(
-        &marked,
-        &["EditorPrelude"],
-        &["BeforeAgent"],
-        &["LaterAgentEdit"],
-    );
-    assert!(!preview_text(&marked.before).contains("FirstAgentEdit"));
-    assert!(!preview_text(&marked.after).contains("FirstAgentEdit"));
     app.quit();
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_ai_write_matching_local_text_reopens_on_new_baseline() {
+fn ai_review_regression_ai_write_matching_local_text_uses_disk_baseline() {
     const BEFORE: &str = "Divider\n\nBeforeAgent";
     const AI_EDIT: &str = "Divider\n\nAfterAgent";
     const PROJECTED: &str = "LocalPrefix\n\nDivider\n\nAfterAgent";
@@ -3729,7 +3270,6 @@ fn ai_review_regression_ai_write_matching_local_text_reopens_on_new_baseline() {
     begin_review(&mut v, &shell);
     std::fs::write(&main, AI_EDIT).expect("write initial AI edit");
     rescan_review(&mut v, &shell);
-    click_chat(&mut v, "preview-overlay-exit");
     let editor = v.update(|_, cx| shell.read(cx).editor().expect("main editor"));
     insert_review_text(&mut v, &editor, "LocalPrefix\n\n");
     wait_for_chat_peer(&mut v, &shell, "local prefix projected", |s| {
@@ -3743,7 +3283,6 @@ fn ai_review_regression_ai_write_matching_local_text_reopens_on_new_baseline() {
             Some("LocalPrefix\n\nDivider\n\nBeforeAgent")
         );
         assert_eq!(row.hunks.len(), 1);
-        assert!(!s.session.diff.active());
     });
 
     std::fs::write(&main, PROJECTED).expect("AI writes the same bytes as the unsaved editor");
@@ -3754,19 +3293,13 @@ fn ai_review_regression_ai_write_matching_local_text_reopens_on_new_baseline() {
         assert_eq!(row.baseline.as_deref(), Some(BEFORE));
         assert_eq!(row.hunks.len(), 2);
     });
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(
-        &marked,
-        &["Divider"],
-        &["BeforeAgent"],
-        &["LocalPrefix", "AfterAgent"],
-    );
     app.quit();
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_failed_redline_keeps_live_preview_and_recovers() {
+fn ai_review_regression_invalid_ai_source_keeps_last_good_live_preview() {
     use std::fs;
+    use typeditor_core::contracts::CompileOutcome;
 
     let _lane = WORKFLOW.lock();
     let (dir, app, mut v, shell) = project_window("WorkingBefore");
@@ -3786,28 +3319,55 @@ fn ai_review_regression_failed_redline_keeps_live_preview_and_recovers() {
 
     fs::write(&main, "#assert(false)").expect("write invalid AI content");
     rescan_review(&mut v, &shell);
-    wait_for_chat_peer(&mut v, &shell, "initial redline compile failed", |s| {
-        s.overlay.notice == Some(K::DiffFailed)
-    });
-    v.update(|_, cx| {
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| s.refresh_project(w, cx));
         let s = shell.read(cx);
         assert!(s.session.ai_changes.files.contains_key(&main));
-        assert!(!s.session.diff.active());
-        let preview = canvas.read(cx);
-        assert!(!preview.is_overlay_active());
-        assert_eq!(preview.displayed_build(), Some(live));
+        let p = s.session.project.as_ref().unwrap();
+        let publication = super::super::tests::wait(p, p.vfs.build_id());
+        assert_ne!(publication.id, live);
+        assert_eq!(publication.outcome, CompileOutcome::Failure);
+        assert_eq!(publication.last_success.as_ref().unwrap().id, live);
+        shell.update(cx, |s, cx| s.refresh_project(w, cx));
     });
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(canvas.read(cx).displayed_build(), Some(live)));
 
     fs::write(&main, "WorkingAfter").expect("write valid AI content");
     rescan_review(&mut v, &shell);
-    let marked = review_input(&mut v, &shell);
-    assert_review_text(&marked, &[], &["WorkingBefore"], &["WorkingAfter"]);
+    let recovered = v.update(|w, cx| {
+        shell.update(cx, |s, cx| s.refresh_project(w, cx));
+        let p = shell.read(cx).session.project.as_ref().unwrap();
+        let publication = super::super::tests::wait(p, p.vfs.build_id());
+        assert_eq!(publication.outcome, CompileOutcome::Success);
+        let snapshot = publication
+            .last_success
+            .as_ref()
+            .expect("recovered live build");
+        assert_eq!(snapshot.id, publication.id);
+        assert!(compiled_page_text(snapshot).contains("WorkingAfter"));
+        shell.update(cx, |s, cx| s.refresh_project(w, cx));
+        publication.id
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        v.run_until_parked();
+        let displayed = v.update(|_, cx| canvas.read(cx).displayed_build());
+        if displayed == Some(recovered) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovered build {recovered:?} did not reach the canvas; displaying {displayed:?}"
+        );
+        std::thread::yield_now();
+    }
 
     app.quit();
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_discarded_chapter_edit_does_not_reach_redline_or_export() {
+fn ai_review_regression_discarded_chapter_edit_does_not_reach_clean_export() {
     use std::fs;
 
     let _lane = WORKFLOW.lock();
@@ -3844,10 +3404,6 @@ fn ai_review_regression_discarded_chapter_edit_does_not_reach_redline_or_export(
         assert_eq!(row.baseline.as_deref(), Some("DiscardMe\n\n= Nested"));
         assert_eq!(row.current.as_ref(), "DiscardMe\n\n= Changed");
     });
-    click_chat(&mut v, "ai-preview-redline");
-    let dirty = review_input(&mut v, &shell);
-    assert_eq!(dirty.after.source_map[&id].path, chapter);
-    assert_review_text(&dirty, &["DiscardMe"], &["Nested"], &["Changed"]);
 
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
@@ -3865,9 +3421,6 @@ fn ai_review_regression_discarded_chapter_edit_does_not_reach_redline_or_export(
         |s| s.session.tabs.iter().all(|tab| tab.id != id) && !s.ai_review_pending(),
     );
     let check_corrected = |v: &mut VisualTestContext| {
-        let input = review_input(v, &shell);
-        assert!(!Arc::ptr_eq(&dirty.after, &input.after));
-        assert_eq!(input.after.source_map[&id].path, chapter);
         v.update(|_, cx| {
             let s = shell.read(cx);
             let row = &s.session.ai_changes.files[&chapter];
@@ -3876,45 +3429,36 @@ fn ai_review_regression_discarded_chapter_edit_does_not_reach_redline_or_export(
             assert_eq!(row.current.as_ref(), "= Changed");
             let vfs = &s.session.project.as_ref().unwrap().vfs;
             assert!(!vfs.is_dirty(id));
-            let (rev, source) = vfs.source(id).expect("clean chapter VFS source");
-            assert_eq!(input.after.source_map[&id].rev, rev);
+            let (_, source) = vfs.source(id).expect("clean chapter VFS source");
             assert_eq!(source.text(), "= Changed");
         });
-        assert_review_text(&input, &[], &["Nested"], &["Changed"]);
-        assert!(!preview_text(&input.before).contains("DiscardMe"));
-        assert!(!preview_text(&input.after).contains("DiscardMe"));
-        input.after
     };
     check_corrected(&mut v);
     rescan_review(&mut v, &shell);
-    let corrected = check_corrected(&mut v);
-
-    let leases = Arc::weak_count(&corrected);
-    click_chat(&mut v, "preview-overlay-export");
-    assert_eq!(Arc::weak_count(&corrected), leases + 1);
-    wait_for_chat_peer(&mut v, &shell, "marked PDF snapshot ready", |s| {
-        s.session.export.marked.is_some()
-    });
+    check_corrected(&mut v);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            assert!(matches!(s.overlay.modal, Some(Modal::Export)));
-            let marked = s
-                .session
-                .export
-                .marked
+            s.refresh_project(w, cx);
+            let p = s.session.project.as_ref().unwrap();
+            let publication = super::super::tests::wait(p, p.vfs.build_id());
+            let snapshot = publication
+                .last_success
                 .as_ref()
-                .expect("marked PDF snapshot");
-            assert!(!Arc::ptr_eq(&corrected, marked));
-            let text = preview_text(marked);
+                .expect("clean export build");
+            assert_eq!(snapshot.id, publication.id);
+            let text = compiled_page_text(snapshot);
+            assert!(text.contains("Changed"), "{text:?}");
             assert!(
-                text.contains("Nested") && text.contains("Changed"),
+                !text.contains("Nested") && !text.contains("DiscardMe"),
                 "{text:?}"
             );
-            assert!(!text.contains("DiscardMe"), "{text:?}");
+            s.refresh_project(w, cx);
+            s.command(K::ExportPdf, w, cx);
+            assert!(matches!(s.overlay.modal, Some(Modal::Export)));
             s.submit_export(w, cx);
         });
     });
-    let output = dir.0.join("main-diff.pdf");
+    let output = dir.0.join("main.pdf");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         v.run_until_parked();
@@ -3927,12 +3471,12 @@ fn ai_review_regression_discarded_chapter_edit_does_not_reach_redline_or_export(
         if complete {
             break;
         }
-        assert!(Instant::now() < deadline, "marked-up PDF export timed out");
+        assert!(Instant::now() < deadline, "clean PDF export timed out");
         std::thread::yield_now();
     }
     assert!(
         fs::read(output)
-            .expect("read marked-up PDF")
+            .expect("read clean PDF")
             .starts_with(b"%PDF-")
     );
     v.update(|w, cx| shell.update(cx, |s, cx| s.dismiss(w, cx)));
@@ -3975,9 +3519,6 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
         let row = &shell.read(cx).session.ai_changes.files[&main];
         assert_eq!(row.current.as_ref(), "Abandoned\n= First AI!");
     });
-    click_chat(&mut v, "ai-preview-redline");
-    let dirty = review_input(&mut v, &shell);
-    assert!(preview_text(&dirty.after).contains("Abandoned"));
 
     fs::write(&main, CHANGED).expect("write conflicting disk edit");
     rescan_review(&mut v, &shell);
@@ -3988,7 +3529,6 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
         assert!(s.session.project.as_ref().unwrap().vfs.has_conflict(id));
         assert_eq!(editor.read(cx).snapshot(), "Abandoned\n= First AI!");
     });
-    let conflicted = review_input(&mut v, &shell);
     click_chat(&mut v, "reload-disk");
     wait_for_chat_peer(&mut v, &shell, "explicit disk reload", |s| {
         !s.ai_review_pending() && s.active().is_some_and(|tab| !tab.conflict)
@@ -4000,11 +3540,13 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
         assert!(!tab.dirty(cx));
         assert_eq!(editor.read(cx).snapshot(), CHANGED);
     });
-    let reloaded = review_input(&mut v, &shell);
-    assert!(!Arc::ptr_eq(&conflicted.plan, &reloaded.plan));
-    assert_review_text(&reloaded, &[], &["Nested"], &["Changed"]);
-    assert!(!preview_text(&reloaded.before).contains("Abandoned"));
-    assert!(!preview_text(&reloaded.after).contains("Abandoned"));
+    v.update(|_, cx| {
+        let row = &shell.read(cx).session.ai_changes.files[&main];
+        assert_eq!(row.baseline.as_deref(), Some("= Nested"));
+        assert_eq!(row.current.as_ref(), CHANGED);
+        assert_eq!(row.hunks.len(), 1);
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
+    });
 
     insert_review_text(&mut v, &editor, INSERTION);
     wait_for_chat_peer(&mut v, &shell, "new insertion projected", |s| {
@@ -4019,14 +3561,6 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
         assert_eq!(row.hunks[0].current_utf8, 10..21);
         assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
     });
-    assert_same_review(&reloaded, &review_input(&mut v, &shell));
-    v.executor().advance_clock(Duration::from_millis(300));
-    v.run_until_parked();
-    let typed = review_input(&mut v, &shell);
-    assert!(!Arc::ptr_eq(&reloaded.plan, &typed.plan));
-    assert_review_text(&typed, &["LocalKeep"], &["Nested"], &["Changed"]);
-    assert!(!preview_text(&typed.before).contains("Abandoned"));
-    assert!(!preview_text(&typed.after).contains("Abandoned"));
     click_chat(&mut v, "ai-strip-revert-all");
     wait_for_chat_peer(&mut v, &shell, "file reverted with local edit", |s| {
         s.session.ai_changes.files.is_empty()
@@ -4081,17 +3615,6 @@ fn ai_review_regression_empty_created_files_have_actions_without_navigable_hunks
         !s.ai_review_pending() && rows.contains_key(&keep) && rows.contains_key(&revert)
     });
     assert!(v.debug_bounds("ai-file-1").is_some());
-    assert!(v.debug_bounds("preview-overlay-banner").is_some());
-    click_chat(&mut v, "preview-overlay-exit");
-    let assert_dismissed = |v: &mut VisualTestContext| {
-        v.update(|_, cx| {
-            let s = shell.read(cx);
-            let canvas = s.session.canvas.as_ref().expect("preview canvas");
-            assert!(!s.session.diff.active());
-            assert!(!canvas.read(cx).is_overlay_active());
-        });
-    };
-    assert_dismissed(&mut v);
 
     for (path, control) in [
         (&keep, "ai-strip-keep-all"),
@@ -4121,7 +3644,6 @@ fn ai_review_regression_empty_created_files_have_actions_without_navigable_hunks
         wait_for_chat_peer(&mut v, &shell, "file action completed", |s| {
             !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(path)
         });
-        assert_dismissed(&mut v);
         assert_eq!(fs::read(&keep).expect("read kept empty file"), b"");
     }
     assert!(!revert.exists());
@@ -4135,7 +3657,7 @@ fn ai_review_regression_empty_created_files_have_actions_without_navigable_hunks
 }
 
 #[::core::prelude::v1::test]
-fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounced() {
+fn ai_review_regression_inline_decisions_preserve_other_tabs_and_local_edits() {
     use std::fs;
     use typeditor_editor::view::ReviewHunkAction;
 
@@ -4143,7 +3665,7 @@ fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounce
     const CHANGED: &str = "NewKeep\n\nDivider\n\nNewRevert\n\n#include \"src/chapter.typ\"";
     let _lane = WORKFLOW.lock();
     let (dir, app, mut v, shell) = project_window(ORIGINAL);
-    let root = project::canonical_or_clean(&dir.0).expect("resolve Redline timing fixture root");
+    let root = project::canonical_or_clean(&dir.0).expect("resolve inline review fixture root");
     let main = root.join("main.typ");
     let chapter = root.join("src").join("chapter.typ");
     begin_review(&mut v, &shell);
@@ -4159,29 +3681,8 @@ fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounce
         });
         editor
     });
-    click_chat(&mut v, "ai-preview-redline");
-    let initial = review_input(&mut v, &shell);
-    assert_review_text(
-        &initial,
-        &[],
-        &["OldKeep", "OldRevert", "Nested"],
-        &["NewKeep", "NewRevert", "Changed"],
-    );
-    let (keep, revert, chapter_hunk) = v.update(|_, cx| {
-        let s = shell.read(cx);
-        let files = &s.session.ai_changes.files;
-        (
-            files[&main].hunks[0].id,
-            files[&main].hunks[1].id,
-            files[&chapter].hunks[0].id,
-        )
-    });
-    let canvas = v.update(|_, cx| shell.read(cx).session.canvas.clone().unwrap());
-    v.update(|_, cx| {
-        canvas.update(cx, |canvas, cx| {
-            canvas.set_diff_layout_mode(DiffLayoutMode::SideBySide, cx)
-        });
-    });
+    let chapter_hunk =
+        v.update(|_, cx| shell.read(cx).session.ai_changes.files[&chapter].hunks[0].id);
 
     let decide = |v: &mut VisualTestContext, action: fn(u64) -> ReviewHunkAction| {
         v.update(|w, cx| {
@@ -4193,27 +3694,14 @@ fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounce
         v.run_until_parked();
     };
     decide(&mut v, ReviewHunkAction::Keep);
-    let kept = review_input(&mut v, &shell);
-    assert!(!Arc::ptr_eq(&initial.plan, &kept.plan));
-    assert_review_text(
-        &kept,
-        &["NewKeep"],
-        &["OldRevert", "Nested"],
-        &["NewRevert", "Changed"],
-    );
-    assert!(!plan_links(&kept).any(|link| link.path == main && link.hunk_id == keep));
-    assert!(plan_links(&kept).any(|link| link.path == main && link.hunk_id == revert));
+    wait_for_chat_peer(&mut v, &shell, "first inline hunk kept", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files[&main].hunks.len() == 1
+    });
 
     decide(&mut v, ReviewHunkAction::Revert);
-    let reverted = review_input(&mut v, &shell);
-    assert!(!Arc::ptr_eq(&kept.plan, &reverted.plan));
-    assert_review_text(&reverted, &["OldRevert"], &["Nested"], &["Changed"]);
-    assert!(!plan_links(&reverted).any(|link| link.path == main));
-    assert!(plan_links(&reverted).any(|link| link.path == chapter && link.hunk_id == chapter_hunk));
-    assert_eq!(
-        v.update(|_, cx| canvas.read(cx).diff_layout_mode()),
-        DiffLayoutMode::SideBySide,
-    );
+    wait_for_chat_peer(&mut v, &shell, "second inline hunk reverted", |s| {
+        !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(&main)
+    });
     v.update(|_, cx| {
         let files = &shell.read(cx).session.ai_changes.files;
         assert_eq!(files.len(), 1);
@@ -4221,23 +3709,14 @@ fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounce
     });
 
     insert_review_text(&mut v, &editor, "FirstTyping\n\n");
-    v.executor().advance_clock(Duration::from_millis(200));
-    v.run_until_parked();
-    assert_same_review(&reverted, &review_input(&mut v, &shell));
     insert_review_text(&mut v, &editor, "SecondTyping\n\n");
-    v.executor().advance_clock(Duration::from_millis(299));
-    v.run_until_parked();
-    assert_same_review(&reverted, &review_input(&mut v, &shell));
-    v.executor().advance_clock(Duration::from_millis(1));
-    v.run_until_parked();
-    let typed = review_input(&mut v, &shell);
-    assert!(!Arc::ptr_eq(&reverted.plan, &typed.plan));
-    assert_review_text(
-        &typed,
-        &["SecondTyping", "FirstTyping"],
-        &["Nested"],
-        &["Changed"],
-    );
+    let expected = CHANGED.replace("NewRevert", "OldRevert");
+    let expected = format!("SecondTyping\n\nFirstTyping\n\n{expected}");
+    v.update(|_, cx| {
+        let e = editor.read(cx);
+        assert_eq!(e.snapshot(), expected.as_str());
+        assert!(e.applied_diff_hunks().is_empty());
+    });
 
     v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(chapter, None, w, cx)));
     wait_for_chat_peer(
@@ -4249,15 +3728,6 @@ fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounce
                 .is_some_and(|tab| tab.path.ends_with("chapter.typ"))
         },
     );
-    let last = review_input(&mut v, &shell);
-    assert!(
-        plan_links(&last)
-            .any(|link| link.path.ends_with("chapter.typ") && link.hunk_id == chapter_hunk)
-    );
-    assert_eq!(
-        v.update(|_, cx| canvas.read(cx).diff_layout_mode()),
-        DiffLayoutMode::SideBySide,
-    );
     v.update(|w, cx| {
         let chapter_editor = shell.read(cx).editor().unwrap();
         chapter_editor.update(cx, |e, cx| {
@@ -4268,8 +3738,9 @@ fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounce
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(s.session.ai_changes.files.is_empty());
-        assert!(!s.session.diff.active());
-        assert!(!canvas.read(cx).is_overlay_active());
+        let e = editor.read(cx);
+        assert_eq!(e.snapshot(), expected.as_str());
+        assert!(e.applied_diff_hunks().is_empty());
     });
     app.quit();
 }
@@ -4337,7 +3808,7 @@ fn main() -> io::Result<()> {{
             && s.live.snapshot.id.is_empty()
             && s.active().is_some_and(|t| t.path == chapter)
     });
-    let canvas = v.update(|w, cx| {
+    v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.settings.auto_save = false;
             let id = s.session.tabs.iter().find(|t| t.path == main).unwrap().id;
@@ -4350,7 +3821,6 @@ fn main() -> io::Result<()> {{
                 .draft
                 .update(cx, |d, cx| d.set_value("Update these sources", w, cx));
             s.notify_assistant(cx);
-            s.session.canvas.clone().unwrap()
         })
     });
     v.run_until_parked();
@@ -4403,7 +3873,6 @@ fn main() -> io::Result<()> {{
     for selector in [
         "ai-changes-panel",
         "ai-review-strip",
-        "ai-preview-redline",
         "ai-keep-all",
         "ai-revert-all",
         "ai-file-0",
@@ -4468,23 +3937,11 @@ fn main() -> io::Result<()> {{
         assert!(input.contains(expected), "{expected}: {input}");
     }
 
-    click_chat(&mut v, "ai-preview-redline");
-    v.update(|_, cx| assert_eq!(shell.read(cx).session.canvas.as_ref(), Some(&canvas)));
-    let initial_overlay = review_input(&mut v, &shell);
-    assert_review_text(
-        &initial_overlay,
-        &["kept"],
-        &["OldAlpha", "OldOmega", "Nested"],
-        &["NewAlpha", "NewOmega", "Updated"],
-    );
-    assert!(!preview_text(&initial_overlay.before).contains("disk"));
-    assert!(!preview_text(&initial_overlay.after).contains("disk"));
-    assert!(v.debug_bounds("preview-overlay-banner").is_some());
-
     let kept = review_first_hunk(&mut v, ReviewHunkAction::Keep);
     assert!(v.debug_bounds("ai-review-strip").is_some());
-    v.executor().advance_clock(Duration::from_millis(300));
-    v.run_until_parked();
+    wait_for_chat_peer(&mut v, &shell, "first main hunk kept", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files[&main].hunks.len() == 1
+    });
     v.update(|_, cx| {
         let change = &shell.read(cx).session.ai_changes.files[&main];
         assert_eq!(change.hunks.len(), 1);
@@ -4493,10 +3950,6 @@ fn main() -> io::Result<()> {{
             change.hunks.as_slice()
         );
         assert_eq!(editor.read(cx).snapshot(), APPLIED);
-        let updated = shell.read(cx).session.diff.visual_input().unwrap();
-        assert!(!Arc::ptr_eq(&initial_overlay.plan, &updated.plan));
-        assert_review_text(updated, &["NewAlpha"], &["OldOmega"], &["NewOmega"]);
-        assert!(!plan_links(updated).any(|link| link.path == main && link.hunk_id == kept));
     });
     v.update(|w, cx| {
         editor.update(cx, |e, cx| {
@@ -4504,19 +3957,16 @@ fn main() -> io::Result<()> {{
         })
     });
     review_first_hunk(&mut v, ReviewHunkAction::Revert);
-    v.executor().advance_clock(Duration::from_millis(300));
-    v.run_until_parked();
+    wait_for_chat_peer(&mut v, &shell, "second main hunk reverted", |s| {
+        !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(&main)
+    });
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(!s.session.ai_changes.files.contains_key(&main));
         assert!(editor.read(cx).applied_diff_hunks().is_empty());
         assert_eq!(editor.read(cx).snapshot(), PARTIAL);
-        let updated = s.session.diff.visual_input().unwrap();
-        assert_review_text(updated, &["OldOmega"], &["Nested"], &["Updated"]);
-        assert!(!plan_links(updated).any(|link| link.path == main));
         assert!(s.session.ai_changes.files.contains_key(&chapter));
     });
-    assert!(v.debug_bounds("preview-overlay-banner").is_some());
     assert!(v.debug_bounds("ai-review-strip").is_none());
     assert!(v.debug_bounds("ai-changes-panel").is_some());
     click_chat(&mut v, "ai-file-0");
@@ -4547,7 +3997,6 @@ fn main() -> io::Result<()> {{
     assert!(!added.exists());
     assert_eq!(std::fs::read_to_string(main).unwrap(), PARTIAL);
     assert!(v.debug_bounds("ai-changes-panel").is_none());
-    assert!(v.debug_bounds("preview-overlay-banner").is_none());
     app.quit();
 }
 

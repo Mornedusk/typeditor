@@ -1,5 +1,3 @@
-mod redline;
-
 mod workbench {
     use super::super::{
         BuildTrigger, ExportFormat, ExportOutcome, K, LatexExportOptions, Modal, PageRangeSpec,
@@ -113,6 +111,53 @@ See @used.
                 });
             });
         }
+        app.quit();
+    }
+
+    #[test]
+    fn cancelled_pdf_preflight_leaves_a_fresh_export_untouched() {
+        let _lane = WORKFLOW.lock();
+        let (temp, app, mut v, shell) = project_window("Working");
+        let regular_output = temp.0.join("main.pdf");
+        let cancelled_output = temp.0.join("cancelled.pdf");
+
+        // Replace the modal before the cancelled preflight can hand off to the writer.
+        let regular_serial = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.refresh_project(w, cx);
+                let format = s.settings.pdf();
+                s.start_export(format, PageRangeSpec::All, w, cx);
+                s.session.export.path = cancelled_output.clone();
+                s.submit_export(w, cx);
+                let e = &mut s.session.export;
+                assert!(e.checking);
+                let cancelled_serial = e.serial;
+                e.cancel();
+                assert_eq!(
+                    e.outcome,
+                    Some(ExportOutcome::Cancelled { completed_files: 0 })
+                );
+                s.dismiss(w, cx);
+                s.start_export(format, PageRangeSpec::All, w, cx);
+                assert!(s.session.export.serial > cancelled_serial);
+                s.session.export.serial
+            })
+        });
+        v.run_until_parked();
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(matches!(s.overlay.modal, Some(Modal::Export)));
+                assert_eq!(s.overlay.notice, None);
+                let e = &s.session.export;
+                assert_eq!(e.serial, regular_serial);
+                assert_eq!(e.path, regular_output);
+                assert!(!e.busy());
+                assert!(e.outcome.is_none());
+                assert!(!cancelled_output.exists());
+                assert!(!regular_output.exists());
+                s.dismiss(w, cx);
+            });
+        });
         app.quit();
     }
 

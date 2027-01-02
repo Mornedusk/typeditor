@@ -11,7 +11,6 @@ mod reverse;
 mod ui;
 
 use checkpoint::{EditRecords, FrozenFiles, OpenText, Sources, Target, Targets};
-use diff::AiRedlineUpdate;
 pub(super) use model::ChangedFile;
 use model::Model;
 
@@ -28,18 +27,14 @@ pub(super) struct AiChangeSet {
     busy: bool,
     tracking: bool,
     rescan: bool,
-    immediate: bool,
     resets: BTreeSet<PathBuf>,
     local: BTreeMap<PathBuf, Rope>,
     saving: BTreeMap<u64, (FileId, PathBuf, Rope)>,
     saved: BTreeMap<PathBuf, (u64, Rope)>,
     latest_save: Option<u64>,
     keeps: Vec<Keep>,
-    #[cfg(feature = "desktop")]
-    band_keep: Option<BandRows>,
     disk_reverts: usize,
     disk_lease: Arc<()>,
-    reviewed_disk: BTreeMap<PathBuf, Option<project::DiskStamp>>,
     pending: VecDeque<Checkpoint>,
     targets: Targets,
     diffs: Vec<String>,
@@ -73,18 +68,7 @@ struct Keep {
     hunk: Option<u64>,
 }
 
-#[cfg(feature = "desktop")]
-type BandRows = BTreeMap<PathBuf, (Arc<ChangedFile>, BTreeSet<u64>)>;
-
 impl AiChangeSet {
-    fn has_keeps(&self) -> bool {
-        #[cfg(feature = "desktop")]
-        if self.band_keep.is_some() {
-            return true;
-        }
-        !self.keeps.is_empty()
-    }
-
     fn enqueue_checkpoint(&mut self, checkpoint: Checkpoint) -> Option<Checkpoint> {
         let replaced = self
             .pending
@@ -109,74 +93,20 @@ struct ScanState {
     sources: Option<Sources>,
     prior: Option<(Option<Request>, Model, Option<Sources>)>,
     published: model::Rows,
-    // Disk changes awaiting publication when another wake superseded the scan.
-    unpublished_typ: BTreeSet<PathBuf>,
 }
 
 struct ScanResult {
     state: ScanState,
     delta: BTreeMap<PathBuf, Option<ChangedFile>>,
     rows: model::Rows,
-    observed_typ: BTreeSet<PathBuf>,
-    redline: AiRedlineUpdate,
     saved: BTreeMap<PathBuf, (u64, Rope)>,
     disk: std::io::Result<()>,
-    reviewed: BTreeMap<PathBuf, Option<project::DiskStamp>>,
     before_disk: Option<(Model, Sources)>,
     resets: BTreeSet<PathBuf>,
-    kept: bool,
-    rejected_band_keep: bool,
-    edited: bool,
     edits: EditRecords,
 }
 
 impl ScanState {
-    fn redline_update(
-        &self,
-        delta: &BTreeMap<PathBuf, Option<ChangedFile>>,
-        before_disk: Option<&Model>,
-        saved: &BTreeMap<PathBuf, (u64, Rope)>,
-        reviewed: &BTreeMap<PathBuf, Option<project::DiskStamp>>,
-    ) -> (BTreeSet<PathBuf>, AiRedlineUpdate) {
-        let mut observed = BTreeSet::new();
-        let mut update = AiRedlineUpdate::Refresh;
-        for (path, row) in delta {
-            let Some(row) = row.as_ref().filter(|_| project::is_typ(path)) else {
-                continue;
-            };
-            if reviewed.get(path) == Some(&(!row.deleted).then_some(row.stamp)) {
-                continue;
-            }
-            // The pre-scan model already includes local edits, Keep and tab resets.
-            // An inline Revert can also save. Check the acknowledged bytes because
-            // the agent may have written again before this scan reached the file.
-            let written = before_disk.is_some_and(|before| {
-                let disk = self.model.disk().get(path);
-                if before.is_saving(path) {
-                    return saved.get(path).is_some_and(|(_, rope)| {
-                        !matches!(disk, Some(checkpoint::DiskText::Text(text))
-                            if checkpoint::rope_matches(rope, text))
-                    });
-                }
-                !before.has_row(path) || before.disk().get(path) != disk
-            });
-            if !written && !self.unpublished_typ.contains(path) {
-                continue;
-            }
-            observed.insert(path.clone());
-            // A disk write can match a projected editor buffer but change which
-            // portions are pending review. Only a new revision clears dismissal.
-            if self.published.get(path).is_none_or(|old| {
-                old.deleted != row.deleted || old.stamp != row.stamp || old.baseline != row.baseline
-            }) {
-                update = AiRedlineUpdate::Edited;
-            } else if update == AiRedlineUpdate::Refresh {
-                update = AiRedlineUpdate::Observed;
-            }
-        }
-        (observed, update)
-    }
-
     fn discard(&mut self, request: Request) {
         if self.request == Some(request)
             && let Some((request, model, sources)) = self.prior.take()
@@ -353,7 +283,7 @@ impl Workbench {
         let changes = &self.session.ai_changes;
         changes.busy
             || changes.disk_reverts != 0
-            || changes.has_keeps()
+            || !changes.keeps.is_empty()
             || changes.rescan
             || !changes.pending.is_empty()
             || changes.discard.is_some()
@@ -363,7 +293,6 @@ impl Workbench {
     }
 
     pub(super) fn ai_tab_reset(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
-        self.ai_diff_reset(cx);
         let changes = &mut self.session.ai_changes;
         if (changes.tracking || changes.request.is_some() || changes.busy)
             && let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id)
@@ -372,7 +301,6 @@ impl Workbench {
                 retire(text, cx);
             }
             changes.resets.insert(tab.path.clone());
-            changes.immediate = true;
             self.run_ai_scan(w, cx);
         }
         self.project_ai_tab(id, w, cx);
@@ -472,7 +400,7 @@ impl Workbench {
                 || !changes.edits.is_empty()
                 || !changes.resets.is_empty()
                 || !changes.local.is_empty()
-                || changes.has_keeps())
+                || !changes.keeps.is_empty())
         {
             return;
         }
@@ -500,9 +428,6 @@ impl Workbench {
         let saved = std::mem::take(&mut changes.saved);
         let latest_save = changes.latest_save;
         let keeps = std::mem::take(&mut changes.keeps);
-        #[cfg(feature = "desktop")]
-        let band_keep = changes.band_keep.take();
-        let reviewed = std::mem::take(&mut changes.reviewed_disk);
         let discard = changes.discard.take();
         let vfs = project.vfs.clone();
         let mut targets = std::mem::take(&mut changes.targets);
@@ -541,29 +466,8 @@ impl Workbench {
                         }
                     }
                 }
-                let mut kept = false;
-                #[cfg(feature = "desktop")]
-                let rejected_band_keep = band_keep.is_some_and(|rows| {
-                    if state.model.keep_band(&rows) {
-                        kept = true;
-                        if let Some(sources) = &mut state.sources {
-                            for path in rows.keys() {
-                                sources.confirm(path);
-                            }
-                        }
-                        if let Some((_, prior, _)) = &mut state.prior {
-                            prior.keep_prior_band(&rows);
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-                #[cfg(not(feature = "desktop"))]
-                let rejected_band_keep = false;
                 for keep in keeps {
                     if state.model.keep(&keep.path, &keep.expected, keep.hunk) {
-                        kept = true;
                         if let Some(sources) = &mut state.sources {
                             sources.confirm(&keep.path);
                         }
@@ -612,7 +516,6 @@ impl Workbench {
                     state.sources = Some(sources);
                 }
                 let mut before_disk = None;
-                let mut edited = false;
                 let disk = (|| {
                     if (rescan || !resets.is_empty() || !edits.is_empty())
                         && let Some(sources) = &mut state.sources
@@ -636,7 +539,7 @@ impl Workbench {
                         }
                         sources.add_targets(&root, targets);
                         before_disk = Some((state.model.clone(), sources.clone()));
-                        edited = sources.observe_edits(
+                        sources.observe_edits(
                             &root,
                             &scan_lease,
                             &mut state.model,
@@ -661,30 +564,17 @@ impl Workbench {
                 {
                     state.model = model;
                     state.sources = Some(sources);
-                    edited = false;
                 }
                 let delta = state.model.rows_since(&state.published);
                 let rows = state.model.row_refs();
-                let (observed_typ, redline) = state.redline_update(
-                    &delta,
-                    before_disk.as_ref().map(|(model, _)| model),
-                    &saved,
-                    &reviewed,
-                );
                 ScanResult {
                     state,
                     delta,
                     rows,
-                    observed_typ,
-                    redline,
                     saved,
                     disk,
-                    reviewed,
                     before_disk,
                     resets,
-                    kept,
-                    rejected_band_keep,
-                    edited,
                     edits,
                 }
             },
@@ -703,16 +593,10 @@ impl Workbench {
                     mut state,
                     delta,
                     rows,
-                    observed_typ,
-                    redline,
                     mut saved,
                     disk,
-                    reviewed,
                     before_disk,
                     resets,
-                    kept,
-                    rejected_band_keep,
-                    edited,
                     edits,
                 } = scan;
                 let save_raced = s.session.ai_changes.latest_save != latest_save;
@@ -724,13 +608,7 @@ impl Workbench {
                     prior => retire(prior, cx),
                 }
                 let reset_failed = !resets.is_empty() && disk.is_err();
-                let edits_applied = edited && !save_raced;
                 let changes = &mut s.session.ai_changes;
-                if save_raced || disk.is_err() {
-                    for (path, stamp) in reviewed {
-                        changes.reviewed_disk.entry(path).or_insert(stamp);
-                    }
-                }
                 if !saved.is_empty() && (save_raced || disk.is_err()) {
                     // The rollback retains the model's pending saves. Retry with
                     // their acknowledged text, giving any newer save precedence.
@@ -746,7 +624,6 @@ impl Workbench {
                 } else {
                     retire((edits, saved), cx);
                 }
-                changes.immediate |= kept || edits_applied;
                 // A failed reset waits for another wake. A newer wake queued while
                 // the worker ran can retry immediately without spinning on failure.
                 let continue_scan = !reset_failed
@@ -764,7 +641,7 @@ impl Workbench {
                     changes.turn = request.turn;
                 }
                 let publish = changes.local.is_empty()
-                    && !changes.has_keeps()
+                    && changes.keeps.is_empty()
                     && changes.resets.is_empty()
                     && changes.discard.is_none()
                     && changes.pending.is_empty()
@@ -772,7 +649,6 @@ impl Workbench {
                     && !changes.rescan
                     && !save_raced;
                 let updated = publish && !delta.is_empty();
-                let immediate = publish && std::mem::take(&mut changes.immediate);
                 let projected = if updated {
                     s.session
                         .tabs
@@ -784,14 +660,7 @@ impl Workbench {
                     Vec::new()
                 };
                 if publish {
-                    retire(
-                        (
-                            std::mem::replace(&mut state.published, rows),
-                            std::mem::take(&mut state.unpublished_typ),
-                            observed_typ,
-                        ),
-                        cx,
-                    );
+                    retire(std::mem::replace(&mut state.published, rows), cx);
                     for (path, file) in delta {
                         let old = if let Some(file) = file {
                             changes.files.insert(path, file)
@@ -803,17 +672,9 @@ impl Workbench {
                         }
                     }
                 } else {
-                    let stale = if save_raced {
-                        observed_typ
-                    } else {
-                        std::mem::replace(&mut state.unpublished_typ, observed_typ)
-                    };
-                    retire((delta, rows, stale), cx);
+                    retire((delta, rows), cx);
                 }
                 changes.state = Some(state);
-                if rejected_band_keep {
-                    s.notify_error(K::FileChanged, "", cx);
-                }
                 if updated {
                     for id in projected {
                         s.project_ai_tab(id, w, cx);
@@ -821,14 +682,8 @@ impl Workbench {
                     s.notify_assistant(cx);
                     cx.notify();
                 }
-                if immediate || updated {
-                    s.ai_diff_changed(immediate, redline, w, cx);
-                }
                 if continue_scan {
                     s.run_ai_scan(w, cx);
-                }
-                if !s.ai_review_pending() {
-                    s.resume_ai_diff(w, cx);
                 }
             },
         );

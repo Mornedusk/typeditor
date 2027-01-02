@@ -74,7 +74,6 @@ use parking_lot::Mutex;
 use process::Runtime;
 use rayon::ThreadPool;
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -82,14 +81,6 @@ use typst::diag::SourceDiagnostic;
 
 pub struct Compiler {
     entry: Arc<Entry>,
-}
-
-/// The diagnostics and optional successful snapshot from an isolated compile.
-#[derive(Debug)]
-pub struct OverlayCompileOutput {
-    pub snapshot: Option<Arc<PreviewSnapshot>>,
-    pub diagnostics: Arc<[DiagnosticItem]>,
-    pub compile_ms: f64,
 }
 
 struct Entry {
@@ -348,71 +339,6 @@ impl Compiler {
         });
         runtime.register(&entry);
         Ok(Self { entry })
-    }
-
-    /// Compile a caller-supplied overlay with independent diagnostics and
-    /// indexing. Call from a worker: this blocks until Typst and indexing
-    /// finish. Native VFS worlds are detached before any reads. An overlay
-    /// admitted before shutdown can return its result.
-    pub fn compile_overlay(
-        &self,
-        world: Arc<dyn FrozenWorld>,
-        sequence: u64,
-    ) -> Result<OverlayCompileOutput, ServiceError> {
-        let runtime = &self.entry.runtime;
-        let mut build = Unpublished {
-            runtime,
-            world: Some(world),
-            document: None,
-        };
-        // Hold the project open through retirement handoff if shutdown races
-        // with the compile. No provider call or indexing uses this lease.
-        let _project = self
-            .entry
-            .state
-            .lock()
-            .project
-            .clone()
-            .ok_or(ServiceError::Stopped)?;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(feature = "vfs")]
-            {
-                let world = build.world.as_mut().expect("frozen world");
-                // The helper can replace its input Arc. Keep the original
-                // pinned here until it can be handed to maintenance.
-                let detached = crate::vfs::OverlayWorld::detached_base(world.clone());
-                if !Arc::ptr_eq(world, &detached) {
-                    runtime.send(Event::World(std::mem::replace(world, detached)));
-                }
-            }
-            let pool = &runtime.pool;
-            let id = build.world.as_deref().expect("frozen world").build_id();
-            let (messages, ms) = build.compile(id, pool);
-            let mut indexed = build.index(pool, messages, ms);
-            let snapshot = if let Some(doc) = indexed.pages.as_ref().and(build.document.as_ref()) {
-                let world = build.world.as_deref().expect("frozen world");
-                let sources = world.source_map();
-                let outline = index::SyntaxCache::default()
-                    .build(world, &sources, Some(doc))
-                    .outline;
-                indexed.snapshot(&mut build, id, sequence, sources, outline, false)
-            } else {
-                None
-            };
-            runtime.send(Event::Overlay {
-                snapshot: snapshot.clone(),
-                diagnostics: indexed.diagnostics.clone(),
-            });
-            OverlayCompileOutput {
-                snapshot,
-                diagnostics: indexed.diagnostics,
-                compile_ms: ms,
-            }
-        }));
-        drop(build);
-        // Match export's per-job trim after workers and indexing finish.
-        request_comemo_evict(1);
-        result.map_err(|_| ServiceError::Other("Typst worker panicked".into()))
     }
 
     /// Return the ticket of the work admitted or joined under the entry lock.

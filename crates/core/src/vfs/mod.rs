@@ -66,7 +66,6 @@ pub use universe::{
 use version::FileVersion;
 use watch::Events;
 pub use watch::{IGNORED_TREE_DIRS, WatchGuard};
-pub use world::OverlayWorld;
 
 /// Disk size and a bounded prefix check for interactive editor admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -616,7 +615,7 @@ impl Inner {
             if let Some(version) = snapshot.files.get(&id) {
                 return version.clone();
             }
-            self.lookup(&snapshot, id, None);
+            self.lookup(&snapshot, id);
             // An overlapping edit may have installed a different alias
             // overlay while we were reading. Always return the live version.
             if let Some(version) = self.state.lock().snapshot.files.get(&id) {
@@ -640,19 +639,9 @@ impl Inner {
         })
     }
 
-    fn lookup(
-        &self,
-        snapshot: &Snapshot,
-        id: FileId,
-        detached_assets: Option<&Mutex<assets::Assets>>,
-    ) -> (Arc<FileVersion>, Option<Bytes>) {
+    fn lookup(&self, snapshot: &Snapshot, id: FileId) -> (Arc<FileVersion>, Option<Bytes>) {
         if let Some(version) = snapshot.files.get(&id) {
-            let version = if detached_assets.is_some() {
-                Arc::new(version.detached())
-            } else {
-                version.clone()
-            };
-            return (version, None);
+            return (version.clone(), None);
         }
         let slot = snapshot
             .discoveries
@@ -663,28 +652,26 @@ impl Inner {
             .clone();
         let mut fresh = None;
         let version = slot.get_or_init(|| {
-            let _serial = detached_assets.is_none().then(|| self.io.lock());
+            let _serial = self.io.lock();
             let root = self.snapshot_root(snapshot, id);
-            let assets = detached_assets.unwrap_or(&self.assets);
-            let (read, payload) = DiskRead::for_version(self, id, &root, assets);
+            let (read, payload) = DiskRead::for_version(self, id, &root, &self.assets);
             fresh = payload;
             let path = read.probe.path.clone();
             let missing = read.probe.missing_package();
             let overlay = snapshot.overlay_at(id, &read.probe.real);
-            let rev = if detached_assets.is_some() {
-                snapshot.next_rev.get(&id).copied()
-            } else {
-                self.state.lock().snapshot.next_rev.get(&id).copied()
-            }
-            .unwrap_or_default();
+            let rev = self
+                .state
+                .lock()
+                .snapshot
+                .next_rev
+                .get(&id)
+                .copied()
+                .unwrap_or_default();
             let version = Arc::new(
                 overlay
                     .and_then(|v| v.alias(id, v.rev.max(rev), path.clone()).ok())
                     .unwrap_or_else(|| FileVersion::disk(id, rev, &read)),
             );
-            if detached_assets.is_some() {
-                return version;
-            }
             let mut state = self.state.lock();
             // Unrelated edits can rotate the discovery table during I/O.
             // Promote the read if its inputs still match the current root.

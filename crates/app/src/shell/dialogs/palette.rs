@@ -174,7 +174,7 @@ impl Workbench {
         let generation = self.overlay.palette.generation.clone();
         let serial = generation.fetch_add(1, Ordering::Relaxed) + 1;
         let main = self.overlay.palette.main;
-        let unavailable = self.unavailable_contextual_commands(cx);
+        let unavailable = self.unavailable_contextual_commands();
         self.overlay.palette.rows.clear();
         self.overlay.palette.selected = 0;
         self.overlay.palette.next = None;
@@ -264,7 +264,7 @@ impl Workbench {
             move |s, (mut rows, next), _, cx| {
                 if s.overlay.palette.generation.load(Ordering::Relaxed) == serial {
                     rows.retain(|(_, _, hit)| {
-                        !matches!(hit, Hit::Command(k) if !s.contextual_command_available(*k, cx))
+                        !matches!(hit, Hit::Command(k) if !s.contextual_command_available(*k))
                     });
                     s.overlay.palette.next = next;
                     s.overlay.palette.rows = rows;
@@ -277,7 +277,7 @@ impl Workbench {
         let Some((_, _, hit)) = self.overlay.palette.rows.get(i).cloned() else {
             return;
         };
-        if matches!(hit, Hit::Command(key) if !self.contextual_command_available(key, cx)) {
+        if matches!(hit, Hit::Command(key) if !self.contextual_command_available(key)) {
             self.search(w, cx);
             return;
         }
@@ -400,23 +400,21 @@ fn contextual_commands_search_both_languages_and_skip_unavailable_results() {
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 #[::core::prelude::v1::test]
-fn confirming_an_unavailable_compare_command_keeps_the_palette_open() {
-    use crate::shell::tests::{WORKFLOW, project_window};
+fn confirming_an_unavailable_export_latex_command_keeps_the_palette_open() {
+    use crate::shell::tests::{WORKFLOW, welcome_window};
     let _lane = WORKFLOW.lock();
-    let (_tmp, app, mut v, shell) = project_window("Original");
+    let (app, mut v, shell) = welcome_window(Settings::default(), size(px(1024.), px(680.)));
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            assert!(s.contextual_command_available(K::CompareFile, cx));
-            assert!(!s.contextual_command_available(K::CompareSaved, cx));
+            assert!(!s.contextual_command_available(K::ExportLatex));
             s.command(K::CommandPalette, w, cx);
             s.overlay.palette.rows = vec![(
-                s.t(K::CompareSaved),
+                s.t(K::ExportLatex),
                 s.t(K::Commands),
-                Hit::Command(K::CompareSaved),
+                Hit::Command(K::ExportLatex),
             )];
             s.confirm_palette(w, cx);
             assert!(matches!(s.overlay.modal, Some(Modal::Palette)));
-            assert!(!s.contextual_command_available(K::ExitDiff, cx));
         })
     });
     app.quit();

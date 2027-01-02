@@ -998,13 +998,9 @@ mod tests {
             let menu = &s.overlay.menu.as_ref().expect("main menu").menu;
             assert_eq!(menu.items.len(), 6);
             for (row, (name, count, disabled)) in menu.items.iter().zip([
-                (
-                    "文件",
-                    11,
-                    &[K::ExportLatex, K::CompareFile, K::CompareSaved][..],
-                ),
+                ("文件", 9, &[K::ExportLatex][..]),
                 ("编辑", 4, &[]),
-                ("查看", 11, &[K::ExitDiff]),
+                ("查看", 10, &[]),
                 ("转到", 7, &[]),
                 ("编译", 6, &[]),
                 ("帮助", 3, &[]),

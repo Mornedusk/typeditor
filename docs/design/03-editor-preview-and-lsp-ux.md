@@ -109,20 +109,6 @@ thumbnails ≤ min(max(64 MiB, 15% × budget), budget / 3, 256 MiB)
 | `total == 0` 且失败 | 显示失败卡片、错误数及可用的诊断信息 |
 | 暂停或尚未启动 | 内存暂停使用独立提示，已有页面继续交互。延迟编译且无页面、无失败时显示启动提示 |
 
-### 修订对照预览
-
-`crates/app/src/shell/diff.rs` 为手动比较和 AI 修订预览编译原样的修订前后源文，并将 `frame_diff` 排版计划交给画布。对照编译一次运行一项，发布时复核代次和冻结构建，手动比较还复核标签修订。持续输入按 300 ms 防抖，审阅决定在状态发布后立即刷新。手动比较由显式命令切换，AI 数据更新仅刷新 AI 对照。覆盖层与导出契约见 [02 · 差异预览与独立编译](02-core-vfs-compiler-and-export.md#差异预览与独立编译)。
-
-重新加载磁盘版本或放弃未保存文本后，先移除旧的 AI 对照，再更新审阅并重编译。「导出带修订标记的 PDF」绑定发起时的对照覆盖层，按需另行编译带标记版本，失败时以纯摘录版本重试一次。
-
-工作台使用 `PreviewCanvas::enter_visual_diff(VisualDiffInput { before, after, plan, banner }, cx)` 提交两个快照、`Arc<FrameDiffPlan>` 和横幅。默认 `DiffLayoutMode::InPlace` 从 `after` 绘制 `PageBand::Untouched`。`PageBand::Change` 将裁切后的旧切片置于新切片上方，纯删除或纯插入只绘制对应一侧。删除字形带删除线，各差异标记独立填色，图形与图像绘制轮廓。
-
-差异横幅横跨预览面板，固定在纸张视口上方。原位与并排模式都为横幅预留布局高度，两种模式的纸张视口均从横幅下方开始。视口尺寸变化触发重新适配时，若纸张已滚动到顶部且未在拖动滚动条，则保持在顶部。
-
-切换 `SideBySide` 时复用快照与预建的虚拟行、带区几何索引，即时显示页对。两侧由同一视口滚动和适配缩放。主光栅引擎与图像缓存处理 `after`，独立且受预算约束的 `before_engine` 与 `before_images` 处理 `before`，各侧合并可见区域的光栅请求。替换或退出时在后台释放旧数据，GPU 图像在 GPUI 线程退役。更新对照保留用户的缩放、滚动位置和布局模式。
-
-只有关联源码修订块的带区提供保留、还原、评论操作，分别通过 `CanvasEvent::ReviewBandAction` 发送 `Keep`、`Revert`、`Comment`。点击带区正文时通过 `CanvasEvent::JumpToBandHunk` 跳到首个关联修订块。视觉对照期间 `is_overlay_active()` 返回 `true`，`overlay_snapshot()` 返回 `after`，退出时恢复最新的普通预览快照。
-
 ## 双向同步
 
 | 意图 | 接纳条件与反馈 |

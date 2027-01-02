@@ -87,12 +87,19 @@ impl EarlyFrames {
             if !can_evict {
                 return Ok(());
             }
-            // Preserve the first candidate when it fits alongside the incoming frame.
-            let protected = self
+            let first = self
                 .frames
                 .iter()
-                .position(|frame| frame.compaction_candidate)
-                .filter(|&index| self.frames[index].bytes <= MAX_FRAME_BYTES - bytes);
+                .position(|frame| frame.compaction_candidate);
+            let protected = match first {
+                Some(index) if self.frames[index].bytes > MAX_FRAME_BYTES - bytes => {
+                    if compaction_candidate {
+                        return Ok(());
+                    }
+                    None
+                }
+                _ => first,
+            };
             let index = self
                 .frames
                 .iter()
@@ -2741,6 +2748,10 @@ mod tests {
         assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
 
         fill["turnId"] = json!("skip");
+        fill["summary"] = Value::String("x".repeat(MAX_FRAME_BYTES - oldest_bytes - overhead + 1));
+        early.push_compaction(method, &fill)?;
+        assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
+
         fill["summary"] = Value::String("x".repeat(MAX_FRAME_BYTES - overhead + 1));
         early.push_compaction(method, &fill)?;
         assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
@@ -2751,18 +2762,16 @@ mod tests {
             .len();
         newest["summary"] = Value::String("x".repeat(pending_bytes + 1 - overhead));
         early.push_compaction(method, &newest)?;
-        assert_buffer(
-            &early,
-            oldest_bytes + pending_bytes + 1,
-            &[("oldest", true), ("newest", true)],
-        )?;
+        let retained = [("oldest", true), ("newest", true)];
+        let retained_bytes = oldest_bytes + pending_bytes + 1;
+        assert_buffer(&early, retained_bytes, &retained)?;
 
         let Value::String(summary) = &mut fill["summary"] else {
             panic!("expected summary string");
         };
         summary.truncate(summary.len() - 1);
         early.push_compaction(method, &fill)?;
-        assert_buffer(&early, MAX_FRAME_BYTES, &[("skip", true)])
+        assert_buffer(&early, retained_bytes, &retained)
     }
 
     #[test]

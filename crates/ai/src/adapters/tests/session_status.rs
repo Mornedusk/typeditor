@@ -705,25 +705,52 @@ const STALE_COMPACT_FAILURE: &str = r#"{"method":"error","params":{"threadId":"t
 
 #[test]
 fn codex_compaction_retains_first_scoped_completion_at_replay_capacity() -> io::Result<()> {
+    assert_first_scoped_completion_survives_replay(None)
+}
+
+#[test]
+fn codex_compaction_retains_first_scoped_completion_at_replay_byte_limit() -> io::Result<()> {
+    for pair_bytes in [16_777_216, 16_777_217] {
+        assert_first_scoped_completion_survives_replay(Some(pair_bytes))?;
+    }
+    Ok(())
+}
+
+fn assert_first_scoped_completion_survives_replay(pair_bytes: Option<usize>) -> io::Result<()> {
     use std::fmt::Write as _;
 
     let dir = TempDir::new()?;
-    let mut steps = format!(
-        r#"{CODEX_AUDIT_THREAD}>
-{{"method":"thread/compacted","params":{{"threadId":"thread","turnId":"correct","summary":"Real summary"}}}}
-"#
-    );
+    let method = "thread/compacted";
+    let mut first = json!({"threadId":"thread","turnId":"correct","summary":"Real summary"});
+    let pad = |params: &mut Value, bytes: usize| -> io::Result<()> {
+        params["padding"] = json!("");
+        let overhead = serde_json::to_vec(&(method, &*params))?.len();
+        params["padding"] = Value::String("x".repeat(bytes - overhead));
+        Ok(())
+    };
+    let mut first_bytes = 0;
+    if let Some(pair_bytes) = pair_bytes {
+        pad(&mut first, pair_bytes / 2)?;
+        first_bytes = serde_json::to_vec(&(method, &first))?.len();
+    }
+    let mut steps = format!("{CODEX_AUDIT_THREAD}>\n");
+    writeln!(steps, "{}", json!({"method": method, "params": first})).map_err(io::Error::other)?;
     // MAX_PENDING_REQUESTS (128) more scoped completions force replay eviction.
     for index in 0..128 {
-        let stale = json!({
-            "method": "thread/compacted",
-            "params": {
-                "threadId": "thread",
-                "turnId": format!("stale-{index}"),
-                "summary": format!("Stale {index}"),
-            },
+        let mut stale = json!({
+            "threadId": "thread",
+            "turnId": format!("stale-{index}"),
+            "summary": format!("Stale {index}"),
         });
-        writeln!(steps, "{stale}").map_err(io::Error::other)?;
+        if let Some(pair_bytes) = pair_bytes.filter(|_| index == 0) {
+            pad(&mut stale, pair_bytes - first_bytes)?;
+            assert_eq!(
+                first_bytes + serde_json::to_vec(&(method, &stale))?.len(),
+                pair_bytes
+            );
+        }
+        writeln!(steps, "{}", json!({"method": method, "params": stale}))
+            .map_err(io::Error::other)?;
     }
     write!(
         steps,

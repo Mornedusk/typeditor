@@ -23,7 +23,6 @@ struct EarlyFrame {
     bytes: usize,
     terminal: bool,
     approval_turn: Option<Box<str>>,
-    compaction_candidate: bool,
 }
 
 #[derive(Default)]
@@ -60,74 +59,6 @@ impl EarlyFrames {
             bytes,
             terminal: id.is_none() && is_terminal(method, params),
             approval_turn: approval_turn.map(Into::into),
-            compaction_candidate: false,
-        });
-        Ok(())
-    }
-
-    fn push_compaction(&mut self, method: &str, params: &Value) -> Result<()> {
-        if method == "turn/started" {
-            return Ok(());
-        }
-        let terminal = method == "thread/compacted" || is_terminal(method, params);
-        let compaction_candidate = definitive_compaction(method, params)
-            && notification_turn_id(params).is_some_and(|id| !id.is_empty());
-        let first_candidate =
-            compaction_candidate && !self.frames.iter().any(|frame| frame.compaction_candidate);
-        let can_evict = terminal || first_candidate;
-        if !can_evict && self.frames.len() == MAX_PENDING_REQUESTS {
-            return Ok(());
-        }
-        let payload = serde_json::to_vec(&(method, params)).map_err(|_| INVALID)?;
-        let bytes = payload.len();
-        if bytes > MAX_FRAME_BYTES {
-            return Ok(());
-        }
-        while self.frames.len() == MAX_PENDING_REQUESTS || bytes > MAX_FRAME_BYTES - self.bytes {
-            if !can_evict {
-                return Ok(());
-            }
-            let first = self
-                .frames
-                .iter()
-                .position(|frame| frame.compaction_candidate);
-            let protected = match first {
-                Some(index) if self.frames[index].bytes > MAX_FRAME_BYTES - bytes => {
-                    if compaction_candidate {
-                        return Ok(());
-                    }
-                    None
-                }
-                _ => first,
-            };
-            let index = self
-                .frames
-                .iter()
-                .enumerate()
-                .rposition(|(index, frame)| Some(index) != protected && !frame.terminal)
-                .or_else(|| {
-                    self.frames.iter().enumerate().position(|(index, frame)| {
-                        Some(index) != protected
-                            && (!compaction_candidate || !frame.compaction_candidate)
-                    })
-                })
-                .or_else(|| {
-                    self.frames
-                        .iter()
-                        .enumerate()
-                        .position(|(index, _)| Some(index) != protected)
-                })
-                .unwrap_or(0);
-            self.bytes -= self.frames.remove(index).bytes;
-        }
-        self.bytes += bytes;
-        self.frames.push(EarlyFrame {
-            payload: payload.into_boxed_slice(),
-            id: None,
-            bytes,
-            terminal,
-            approval_turn: None,
-            compaction_candidate,
         });
         Ok(())
     }
@@ -253,7 +184,7 @@ enum CodexTurn {
 }
 
 enum CompactionState {
-    AwaitingAck(EarlyFrames),
+    AwaitingAck(EarlyCompaction),
     UnboundAfterEmptyAck,
     Bound(CompactionTarget),
 }
@@ -271,6 +202,218 @@ fn definitive_compaction(method: &str, params: &Value) -> bool {
 
 fn notification_turn_id(params: &Value) -> Option<&str> {
     params["turnId"].as_str().or(params["turn"]["id"].as_str())
+}
+
+#[derive(Default)]
+struct EarlyCompaction {
+    frames: Vec<CompactionFrame>,
+    bytes: usize,
+}
+
+struct CompactionFrame {
+    id: Option<Box<str>>,
+    update: CompactionUpdate,
+    terminal: bool,
+}
+
+impl CompactionFrame {
+    fn candidate(&self) -> Option<&str> {
+        self.id
+            .as_deref()
+            .filter(|id| !id.is_empty() && self.update.definitive())
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.id.as_deref().map_or(0, str::len) + self.update.heap_bytes()
+    }
+}
+
+impl EarlyCompaction {
+    fn push(&mut self, method: &str, params: &Value) {
+        if method == "turn/started" {
+            return;
+        }
+        let id = notification_turn_id(params);
+        let terminal = method == "thread/compacted" || is_terminal(method, params);
+        let candidate =
+            definitive_compaction(method, params) && id.is_some_and(|id| !id.is_empty());
+        let first = self
+            .frames
+            .iter()
+            .position(|frame| frame.candidate().is_some());
+        let can_evict = terminal || (candidate && first.is_none());
+        if id.is_some_and(|id| id.len() > MAX_FRAME_BYTES - size_of::<CompactionFrame>())
+            || (!can_evict && self.frames.len() == MAX_PENDING_REQUESTS)
+        {
+            return;
+        }
+        let Some(update) = CompactionUpdate::from_notification(method, params) else {
+            return;
+        };
+        let bytes = size_of::<CompactionFrame>() + id.map_or(0, str::len) + update.heap_bytes();
+        if bytes > MAX_FRAME_BYTES {
+            return;
+        }
+        let room = MAX_FRAME_BYTES - bytes;
+        if !can_evict && self.bytes > room {
+            return;
+        }
+
+        while self.frames.len() == MAX_PENDING_REQUESTS || self.bytes > room {
+            let first = self
+                .frames
+                .iter()
+                .position(|frame| frame.candidate().is_some());
+            // Keep the first candidate whenever the two events can coexist.
+            let index = if let Some(index) = first
+                && self.frames[index].bytes() > room
+            {
+                index
+            } else {
+                let mut evictable = self
+                    .frames
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| Some(*index) != first);
+                let Some((index, _)) = evictable
+                    .clone()
+                    .rfind(|(_, frame)| !frame.terminal)
+                    .or_else(|| {
+                        evictable
+                            .clone()
+                            .find(|(_, frame)| !candidate || frame.candidate().is_none())
+                    })
+                    .or_else(|| evictable.next())
+                else {
+                    return;
+                };
+                index
+            };
+            self.bytes -= self.frames.remove(index).bytes();
+        }
+        self.bytes += bytes;
+        self.frames.push(CompactionFrame {
+            id: id.map(Into::into),
+            update,
+            terminal,
+        });
+    }
+}
+
+enum CompactionUpdate {
+    Started,
+    ItemStarted,
+    ItemCompleted(Option<super::CompactionSummary>),
+    Compacted(Option<super::CompactionSummary>),
+    Completed(Option<super::CompactionSummary>, TurnOutcome),
+    Error {
+        retry: bool,
+        status: Option<PeerDiagnostic>,
+    },
+}
+
+impl CompactionUpdate {
+    fn from_notification(method: &str, params: &Value) -> Option<Self> {
+        Some(match method {
+            "turn/started" => Self::Started,
+            "item/started" => Self::ItemStarted,
+            "item/completed" => Self::ItemCompleted(read_compaction_summary(&params["item"])),
+            "thread/compacted" => Self::Compacted(read_compaction_summary(params)),
+            "turn/completed" => {
+                let turn = &params["turn"];
+                Self::Completed(read_compaction_summary(turn), TurnOutcome::from_turn(turn))
+            }
+            "error" => {
+                let retry = !is_terminal(method, params);
+                Self::Error {
+                    retry,
+                    status: turn_peer_status(params, retry),
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let summary = match self {
+            Self::ItemCompleted(summary)
+            | Self::Compacted(summary)
+            | Self::Completed(summary, _) => summary.as_ref(),
+            _ => None,
+        };
+        let diagnostic = match self {
+            Self::Completed(_, TurnOutcome::Failed(status)) | Self::Error { status, .. } => {
+                status.as_ref()
+            }
+            _ => None,
+        };
+        summary.map_or(0, |summary| summary.text.capacity())
+            + diagnostic.map_or(0, |diagnostic| diagnostic.detail.capacity())
+    }
+
+    fn definitive(&self) -> bool {
+        matches!(
+            self,
+            Self::ItemStarted | Self::ItemCompleted(_) | Self::Compacted(_)
+        )
+    }
+}
+
+enum TurnOutcome {
+    Completed,
+    Cancelled,
+    Failed(Option<PeerDiagnostic>),
+}
+
+impl TurnOutcome {
+    fn from_turn(turn: &Value) -> Self {
+        match turn["status"].as_str() {
+            Some("completed") => Self::Completed,
+            Some("interrupted" | "cancelled") => Self::Cancelled,
+            _ => Self::Failed(turn_peer_status(turn, false)),
+        }
+    }
+}
+
+fn read_compaction_summary(value: &Value) -> Option<super::CompactionSummary> {
+    let text = value["summary"].as_str()?;
+    let mut summary = super::CompactionSummary::default();
+    summary.extend([text]);
+    Some(summary)
+}
+
+struct PeerDiagnostic {
+    detail: String,
+    rate_limited: bool,
+}
+
+impl PeerDiagnostic {
+    fn event(self, will_retry: bool) -> Event {
+        Event::PeerStatus {
+            detail: self.detail,
+            rate_limited: self.rate_limited,
+            will_retry,
+        }
+    }
+}
+
+fn turn_peer_status(value: &Value, retry: bool) -> Option<PeerDiagnostic> {
+    let Event::PeerStatus {
+        detail,
+        rate_limited,
+        ..
+    } = peer_status(
+        value.get("error").filter(|v| !v.is_null()).unwrap_or(value),
+        retry,
+        str::to_owned,
+    )?
+    else {
+        return None;
+    };
+    Some(PeerDiagnostic {
+        detail,
+        rate_limited,
+    })
 }
 
 impl CodexTurn {
@@ -741,7 +884,7 @@ impl Codex {
         )?;
         self.turn_generation += 1;
         self.turn = CodexTurn::Compacting {
-            state: CompactionState::AwaitingAck(EarlyFrames::default()),
+            state: CompactionState::AwaitingAck(EarlyCompaction::default()),
             cancelling: false,
             summary: super::CompactionSummary::default(),
         };
@@ -776,20 +919,12 @@ impl Codex {
         let mut confirmed = id.map(str::to_owned);
         if confirmed.is_none() {
             // Select the target before replay so an earlier error for another turn cannot close it.
-            for frame in early
+            confirmed = early
                 .frames
                 .iter()
-                .filter(|frame| frame.compaction_candidate)
-            {
-                let (_, params): (&str, Value) =
-                    serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-                if let Some(id) =
-                    notification_turn_id(&params).filter(|id| !self.finished_turns.contains(id))
-                {
-                    confirmed = Some(id.into());
-                    break;
-                }
-            }
+                .filter_map(CompactionFrame::candidate)
+                .find(|id| !self.finished_turns.contains(id))
+                .map(str::to_owned);
         }
         *state = confirmed.map_or(CompactionState::UnboundAfterEmptyAck, |id| {
             CompactionState::Bound(CompactionTarget {
@@ -801,13 +936,11 @@ impl Codex {
             if !self.turn_active() {
                 break;
             }
-            let (method, params): (String, Value) =
-                serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-            self.compaction_update(r, &method, &params, notification_turn_id(&params))?;
+            self.compaction_update(r, frame.id.as_deref(), frame.update)?;
         }
         if self.turn_active() && terminal_turn(turn) {
-            self.compaction_summary(turn);
-            return self.turn_completed(r, turn);
+            self.set_compaction_summary(read_compaction_summary(turn));
+            return self.turn_completed(r, TurnOutcome::from_turn(turn));
         }
         if self.turn.target().is_some_and(|(_, cancelling)| cancelling) {
             self.interrupt(r)?;
@@ -819,9 +952,8 @@ impl Codex {
     fn compaction_update(
         &mut self,
         r: &mut Wire,
-        method: &str,
-        params: &Value,
         id: Option<&str>,
+        update: CompactionUpdate,
     ) -> Result<bool> {
         let CodexTurn::Compacting {
             state, cancelling, ..
@@ -829,14 +961,14 @@ impl Codex {
         else {
             return Ok(false);
         };
-        let terminal = is_terminal(method, params);
-        let retry = method == "error" && !terminal;
-        if retry && (*cancelling || !matches!(state, CompactionState::Bound(_))) {
+        if matches!(update, CompactionUpdate::Error { retry: true, .. })
+            && (*cancelling || !matches!(state, CompactionState::Bound(_)))
+        {
             return Ok(false);
         }
         let was_unbound = matches!(state, CompactionState::UnboundAfterEmptyAck);
         let cancelling = *cancelling;
-        let definitive = definitive_compaction(method, params);
+        let definitive = update.definitive();
         let mut bound = false;
         if let Some(id) = id {
             match state {
@@ -844,7 +976,7 @@ impl Codex {
                 CompactionState::UnboundAfterEmptyAck => {
                     *state = CompactionState::Bound(CompactionTarget {
                         id: id.into(),
-                        provisional: method == "turn/started",
+                        provisional: matches!(update, CompactionUpdate::Started),
                     });
                     bound = true;
                 }
@@ -863,14 +995,14 @@ impl Codex {
                 CompactionState::Bound(_) => return Ok(false),
             }
         }
-        match method {
-            "item/completed" => self.compaction_summary(&params["item"]),
-            "thread/compacted" => {
+        match update {
+            CompactionUpdate::ItemCompleted(summary) => self.set_compaction_summary(summary),
+            CompactionUpdate::Compacted(summary) => {
                 // A scoped terminal in ACK replay already has a target from the pre-scan.
                 if was_unbound && bound && cancelling {
                     self.interrupt(r)?;
                 }
-                self.compaction_summary(params);
+                self.set_compaction_summary(summary);
                 self.close_compaction(r, true)?;
                 self.finish_turn(r);
                 r.ui.emit(Event::TurnCompleted {
@@ -878,13 +1010,13 @@ impl Codex {
                 })?;
                 return Ok(false);
             }
-            "turn/completed" => {
-                self.compaction_summary(&params["turn"]);
-                self.turn_completed(r, &params["turn"])?;
+            CompactionUpdate::Completed(summary, outcome) => {
+                self.set_compaction_summary(summary);
+                self.turn_completed(r, outcome)?;
                 return Ok(false);
             }
-            "error" => {
-                self.turn_error(r, params)?;
+            CompactionUpdate::Error { retry, status } => {
+                self.turn_error(r, retry, status)?;
                 return Ok(false);
             }
             _ => {}
@@ -905,38 +1037,39 @@ impl Codex {
         Ok(())
     }
 
-    fn compaction_summary(&mut self, value: &Value) {
+    fn set_compaction_summary(&mut self, update: Option<super::CompactionSummary>) {
         if let CodexTurn::Compacting { summary, .. } = &mut self.turn
-            && let Some(text) = value["summary"].as_str()
+            && let Some(update) = update
         {
-            *summary = super::CompactionSummary::default();
-            summary.extend([text]);
+            *summary = update;
         }
     }
 
     fn peer_status(r: &mut Wire, error: &Value, retry: bool) -> Result<()> {
+        Self::emit_peer_status(r, retry, peer_status(error, retry, str::to_owned))
+    }
+
+    fn emit_peer_status(r: &mut Wire, retry: bool, status: Option<Event>) -> Result<()> {
         if !retry {
             r.ui.complete_thinking()?;
         }
-        if let Some(status) = peer_status(error, retry, str::to_owned) {
+        if let Some(status) = status {
             r.ui.emit(status)?;
         }
         Ok(())
     }
-    fn turn_error(&mut self, r: &mut Wire, params: &Value) -> Result<()> {
-        let retry = !is_terminal("error", params);
+
+    fn turn_error(
+        &mut self,
+        r: &mut Wire,
+        retry: bool,
+        status: Option<PeerDiagnostic>,
+    ) -> Result<()> {
         if !retry {
             self.close_compaction(r, false)?;
             self.finish_turn(r);
         }
-        Self::peer_status(
-            r,
-            params
-                .get("error")
-                .filter(|v| !v.is_null())
-                .unwrap_or(params),
-            retry,
-        )?;
+        Self::emit_peer_status(r, retry, status.map(|status| status.event(retry)))?;
         if retry {
             Ok(())
         } else {
@@ -944,20 +1077,16 @@ impl Codex {
         }
     }
 
-    fn turn_completed(&mut self, r: &mut Wire, turn: &Value) -> Result<()> {
-        self.close_compaction(r, turn["status"] == "completed")?;
+    fn turn_completed(&mut self, r: &mut Wire, outcome: TurnOutcome) -> Result<()> {
+        self.close_compaction(r, matches!(outcome, TurnOutcome::Completed))?;
         self.finish_turn(r);
-        match turn["status"].as_str() {
-            Some("completed") => r.ui.emit(Event::TurnCompleted {
+        match outcome {
+            TurnOutcome::Completed => r.ui.emit(Event::TurnCompleted {
                 session_id: Some(self.sid.clone()),
             }),
-            Some("interrupted" | "cancelled") => r.ui.emit(Event::TurnCancelled),
-            _ => {
-                Self::peer_status(
-                    r,
-                    turn.get("error").filter(|v| !v.is_null()).unwrap_or(turn),
-                    false,
-                )?;
+            TurnOutcome::Cancelled => r.ui.emit(Event::TurnCancelled),
+            TurnOutcome::Failed(status) => {
+                Self::emit_peer_status(r, false, status.map(|status| status.event(false)))?;
                 r.error(AiError::TurnFailed)
             }
         }
@@ -1034,7 +1163,7 @@ impl Codex {
         }
         self.replay_early(r, early)?;
         if self.turn_active() && terminal_turn(turn) {
-            self.turn_completed(r, turn)?;
+            self.turn_completed(r, TurnOutcome::from_turn(turn))?;
         }
         Ok(())
     }
@@ -1587,9 +1716,11 @@ impl Client for Codex {
                 return Ok(());
             }
             if let CompactionState::AwaitingAck(early) = state {
-                return early.push_compaction(method, p);
+                early.push(method, p);
+                return Ok(());
             }
-            if self.compaction_update(r, method, p, turn_id)?
+            if let Some(update) = CompactionUpdate::from_notification(method, p)
+                && self.compaction_update(r, turn_id, update)?
                 && self.turn.target().is_some_and(|(_, cancelling)| cancelling)
             {
                 self.interrupt(r)?;
@@ -1697,7 +1828,7 @@ impl Client for Codex {
             }
             "skills/changed" => self.skills(r, true),
             "turn/completed" if thread_matches && self.turn_active() && is_terminal(method, p) => {
-                self.turn_completed(r, &p["turn"])
+                self.turn_completed(r, TurnOutcome::from_turn(&p["turn"]))
             }
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
@@ -1775,7 +1906,8 @@ impl Client for Codex {
                 if thread_matches
                     && matches!(&self.turn, CodexTurn::Active { id, .. } if turn_id == Some(id.as_str())) =>
             {
-                self.turn_error(r, p)
+                let retry = !is_terminal(method, p);
+                self.turn_error(r, retry, turn_peer_status(p, retry))
             }
             _ => Ok(()),
         }
@@ -2434,7 +2566,7 @@ mod tests {
     fn compaction_interrupt_is_current_only_after_binding_and_until_rejected_or_finished() {
         let mut codex = Codex {
             turn: CodexTurn::Compacting {
-                state: CompactionState::AwaitingAck(EarlyFrames::default()),
+                state: CompactionState::AwaitingAck(EarlyCompaction::default()),
                 cancelling: false,
                 summary: Default::default(),
             },
@@ -2594,184 +2726,266 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn compaction_buffer_skips_bare_starts_and_retains_terminal_frames_at_capacity() -> Result<()> {
-        let mut early = EarlyFrames::default();
-        let stale = json!({"threadId":"thread","turn":{"id":"stale"}});
-        for _ in 0..=MAX_PENDING_REQUESTS {
-            early.push_compaction("turn/started", &stale)?;
-        }
-        assert!(early.frames.is_empty());
-        assert_eq!(early.bytes, 0);
-
-        for index in 0..MAX_PENDING_REQUESTS {
-            early.push_compaction(
-                "error",
-                &json!({"turnId":index.to_string(),"willRetry":true}),
-            )?;
-        }
-        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
-        let bytes_before_overflow = early.bytes;
-        early.push_compaction("error", &json!({"turnId":"extra","willRetry":true}))?;
-        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
-        assert_eq!(early.bytes, bytes_before_overflow);
-
-        let completed = json!({"turn":{"id":"correct","status":"completed"}});
-        let compacted = json!({"turnId":"correct","summary":"Retained"});
-        early.push_compaction("turn/completed", &completed)?;
-        early.push_compaction("thread/compacted", &compacted)?;
-        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
-        assert_eq!(
-            early.bytes,
-            early.frames.iter().map(|frame| frame.bytes).sum::<usize>()
-        );
+    fn assert_compaction_budget(early: &EarlyCompaction) {
+        assert!(early.frames.len() <= MAX_PENDING_REQUESTS);
         assert!(early.bytes <= MAX_FRAME_BYTES);
-        let (running, terminal) = early.frames.split_at(MAX_PENDING_REQUESTS - 2);
-        for (index, frame) in running.iter().enumerate() {
-            let (method, params): (String, Value) =
-                serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-            assert_eq!(method, "error");
-            assert_eq!(params["turnId"], index.to_string());
-            assert!(!frame.compaction_candidate);
-            assert!(!frame.terminal);
-        }
-        for (frame, (expected_method, expected_params, candidate)) in terminal.iter().zip([
-            ("turn/completed", &completed, false),
-            ("thread/compacted", &compacted, true),
-        ]) {
-            let (method, params): (String, Value) =
-                serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-            assert_eq!(
-                (method.as_str(), &params),
-                (expected_method, expected_params)
-            );
-            assert_eq!(frame.compaction_candidate, candidate);
-            assert!(frame.terminal);
-        }
-
-        for index in 1..MAX_PENDING_REQUESTS {
-            early.push_compaction("thread/compacted", &json!({"turnId":index.to_string()}))?;
-        }
-        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
         assert_eq!(
             early.bytes,
             early
                 .frames
                 .iter()
-                .map(|frame| frame.payload.len())
+                .map(CompactionFrame::bytes)
                 .sum::<usize>()
         );
+    }
+
+    #[test]
+    fn compaction_buffer_skips_bare_starts_and_retains_terminal_frames_at_capacity() {
+        let mut early = EarlyCompaction::default();
+        let stale = json!({"threadId":"thread","turn":{"id":"stale"}});
+        for _ in 0..=MAX_PENDING_REQUESTS {
+            early.push("turn/started", &stale);
+        }
+        assert!(early.frames.is_empty());
+        assert_eq!(early.bytes, 0);
+
+        for index in 0..MAX_PENDING_REQUESTS {
+            early.push(
+                "error",
+                &json!({"turnId":index.to_string(),"willRetry":true}),
+            );
+        }
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        let bytes_before_overflow = early.bytes;
+        early.push("error", &json!({"turnId":"extra","willRetry":true}));
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(early.bytes, bytes_before_overflow);
+
+        let completed = json!({"turn":{"id":"correct","status":"completed"}});
+        let compacted = json!({"turnId":"correct","summary":"Retained"});
+        early.push("turn/completed", &completed);
+        early.push("thread/compacted", &compacted);
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        assert_compaction_budget(&early);
+
+        let (running, terminal) = early.frames.split_at(MAX_PENDING_REQUESTS - 2);
+        for (index, frame) in running.iter().enumerate() {
+            assert_eq!(frame.id.as_deref(), Some(index.to_string().as_str()));
+            assert!(matches!(
+                frame.update,
+                CompactionUpdate::Error { retry: true, .. }
+            ));
+            assert!(frame.candidate().is_none());
+            assert!(!frame.terminal);
+        }
+        assert_eq!(terminal[0].id.as_deref(), Some("correct"));
+        assert!(terminal[0].candidate().is_none());
+        assert!(matches!(
+            terminal[0].update,
+            CompactionUpdate::Completed(None, TurnOutcome::Completed)
+        ));
+        assert_eq!(terminal[1].candidate(), Some("correct"));
+        assert!(
+            matches!(&terminal[1].update, CompactionUpdate::Compacted(Some(summary)) if summary.text == "Retained")
+        );
+        assert!(terminal.iter().all(|frame| frame.terminal));
+
+        for index in 1..MAX_PENDING_REQUESTS {
+            early.push("thread/compacted", &json!({"turnId":index.to_string()}));
+        }
+        assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
+        assert_compaction_budget(&early);
         for (index, frame) in early.frames.iter().enumerate() {
-            let (method, params): (String, Value) =
-                serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-            assert_eq!(method, "thread/compacted");
             if index == 0 {
-                assert_eq!(params, compacted);
+                assert_eq!(frame.candidate(), Some("correct"));
+                assert!(
+                    matches!(&frame.update, CompactionUpdate::Compacted(Some(summary)) if summary.text == "Retained")
+                );
             } else {
-                assert_eq!(params, json!({"turnId":index.to_string()}));
+                assert_eq!(frame.candidate(), Some(index.to_string().as_str()));
+                assert!(matches!(frame.update, CompactionUpdate::Compacted(None)));
             }
             assert!(frame.terminal);
         }
-        Ok(())
     }
 
     #[test]
-    fn first_compaction_candidate_survives_terminal_error_saturation() -> Result<()> {
+    fn first_compaction_candidate_survives_terminal_error_saturation() {
         for stale_count in [MAX_PENDING_REQUESTS - 1, MAX_PENDING_REQUESTS] {
-            let mut early = EarlyFrames::default();
+            let mut early = EarlyCompaction::default();
             for index in 0..stale_count {
-                early.push_compaction("error", &json!({"turnId":index.to_string()}))?;
+                early.push("error", &json!({"turnId":index.to_string()}));
             }
             let update = json!({"turnId":"correct","item":{"type":"contextCompaction"}});
-            let latest = json!({"turnId":"latest"});
-            early.push_compaction("item/started", &update)?;
+            early.push("item/started", &update);
             assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
 
-            early.push_compaction("error", &latest)?;
+            early.push("error", &json!({"turnId":"latest"}));
             assert_eq!(early.frames.len(), MAX_PENDING_REQUESTS);
-            assert_eq!(
-                early.bytes,
-                early.frames.iter().map(|frame| frame.bytes).sum::<usize>()
-            );
-            assert!(early.bytes <= MAX_FRAME_BYTES);
+            assert_compaction_budget(&early);
             let retained = &early.frames[MAX_PENDING_REQUESTS - 2..];
-            assert!(retained[0].compaction_candidate);
+            assert_eq!(retained[0].candidate(), Some("correct"));
+            assert!(matches!(retained[0].update, CompactionUpdate::ItemStarted));
+            assert!(!retained[0].terminal);
+            assert_eq!(retained[1].id.as_deref(), Some("latest"));
+            assert!(matches!(
+                retained[1].update,
+                CompactionUpdate::Error {
+                    retry: false,
+                    status: None
+                }
+            ));
             assert!(retained[1].terminal);
-            for (frame, expected) in retained
-                .iter()
-                .zip([("item/started", &update), ("error", &latest)])
-            {
-                let (method, params): (String, Value) =
-                    serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-                assert_eq!((method.as_str(), &params), expected);
-            }
         }
-        Ok(())
     }
 
     #[test]
-    fn compaction_buffer_protects_first_candidate_at_byte_limit() -> Result<()> {
-        let mut early = EarlyFrames::default();
+    fn compaction_buffer_caps_exact_ids_and_admits_newest_terminal() {
+        let mut early = EarlyCompaction::default();
         let method = "thread/compacted";
-        early.push_compaction(method, &json!({"turnId":"oldest"}))?;
-        let oldest_bytes = early.bytes;
-        early.push_compaction(
-            "error",
-            &json!({"threadId":"thread","turnId":"pending","willRetry":true}),
-        )?;
-        let pending_bytes = early.bytes - oldest_bytes;
-        let assert_buffer =
-            |early: &EarlyFrames, expected_bytes, expected: &[(&str, bool)]| -> Result<()> {
-                assert_eq!(early.bytes, expected_bytes);
-                assert_eq!(early.frames.len(), expected.len());
-                assert_eq!(
-                    early.bytes,
-                    early.frames.iter().map(|frame| frame.bytes).sum::<usize>()
-                );
-                for (frame, (expected_id, terminal)) in early.frames.iter().zip(expected) {
-                    let (_, params): (String, Value) =
-                        serde_json::from_slice(&frame.payload).map_err(|_| INVALID)?;
-                    assert_eq!(notification_turn_id(&params), Some(*expected_id));
-                    assert_eq!(frame.terminal, *terminal);
-                    assert_eq!(frame.bytes, frame.payload.len());
-                }
-                Ok(())
-            };
+        let overhead = size_of::<CompactionFrame>();
+        let half = MAX_FRAME_BYTES / 2 - overhead;
+        let oldest = json!({"turnId":"a".repeat(half)});
+        early.push(method, &oldest);
+        early.push("error", &json!({"turnId":"pending","willRetry":true}));
 
-        let mut fill = json!({"turnId":"fill","summary":""});
-        let overhead = serde_json::to_vec(&(method, &fill))
-            .map_err(|_| INVALID)?
-            .len();
-        fill["summary"] = Value::String("x".repeat(MAX_FRAME_BYTES - early.bytes - overhead));
-        early.push_compaction(method, &fill)?;
-        let full = [("oldest", true), ("pending", false), ("fill", true)];
-        assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
+        let fitting = json!({"turnId":"b".repeat(half)});
+        early.push(method, &fitting);
+        assert_eq!(early.frames.len(), 2);
+        assert_eq!(early.bytes, MAX_FRAME_BYTES);
+        assert_compaction_budget(&early);
+        assert_eq!(early.frames[0].candidate(), oldest["turnId"].as_str());
+        assert_eq!(early.frames[1].candidate(), fitting["turnId"].as_str());
 
-        fill["turnId"] = json!("skip");
-        fill["summary"] = Value::String("x".repeat(MAX_FRAME_BYTES - oldest_bytes - overhead + 1));
-        early.push_compaction(method, &fill)?;
-        assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
+        let conflict = json!({"turnId":format!("{}x", "a".repeat(half))});
+        early.push(method, &conflict);
+        assert_eq!(early.frames.len(), 1);
+        assert_compaction_budget(&early);
+        assert_eq!(early.frames[0].candidate(), conflict["turnId"].as_str());
+        assert_ne!(early.frames[0].candidate(), oldest["turnId"].as_str());
+        assert!(early.frames[0].terminal);
 
-        fill["summary"] = Value::String("x".repeat(MAX_FRAME_BYTES - overhead + 1));
-        early.push_compaction(method, &fill)?;
-        assert_buffer(&early, MAX_FRAME_BYTES, &full)?;
-
-        let mut newest = json!({"turnId":"newest","summary":""});
-        let overhead = serde_json::to_vec(&(method, &newest))
-            .map_err(|_| INVALID)?
-            .len();
-        newest["summary"] = Value::String("x".repeat(pending_bytes + 1 - overhead));
-        early.push_compaction(method, &newest)?;
-        let retained = [("oldest", true), ("newest", true)];
-        let retained_bytes = oldest_bytes + pending_bytes + 1;
-        assert_buffer(&early, retained_bytes, &retained)?;
-
-        let Value::String(summary) = &mut fill["summary"] else {
-            panic!("expected summary string");
+        let mut limit =
+            json!({"turn":{"id":"c".repeat(MAX_FRAME_BYTES - overhead + 1),"status":"completed"}});
+        early.push("turn/completed", &limit);
+        assert_eq!(early.frames.len(), 1);
+        assert_eq!(early.frames[0].candidate(), conflict["turnId"].as_str());
+        let Value::String(id) = &mut limit["turn"]["id"] else {
+            panic!("expected turn ID");
         };
-        summary.truncate(summary.len() - 1);
-        early.push_compaction(method, &fill)?;
-        assert_buffer(&early, retained_bytes, &retained)
+        id.truncate(id.len() - 1);
+        early.push("turn/completed", &limit);
+        assert_eq!(early.frames.len(), 1);
+        assert_eq!(early.bytes, MAX_FRAME_BYTES);
+        assert_compaction_budget(&early);
+        assert_eq!(early.frames[0].id.as_deref(), limit["turn"]["id"].as_str());
+        assert!(matches!(
+            early.frames[0].update,
+            CompactionUpdate::Completed(None, TurnOutcome::Completed)
+        ));
+    }
+
+    #[test]
+    fn compaction_projection_drops_padding_and_preserves_summary_budget() {
+        let method = "item/completed";
+        let plain = json!({
+            "turnId":"run",
+            "item": {"type":"contextCompaction", "summary":"界".repeat(tools::LIMIT)}
+        });
+        let mut early = EarlyCompaction::default();
+        early.push(method, &plain);
+        let projected_bytes = early.bytes;
+        let mut padded = plain;
+        padded["item"]["padding"] = Value::String("x".repeat(MAX_FRAME_BYTES));
+        early.push(method, &padded);
+
+        assert_eq!(early.frames.len(), 2);
+        assert_eq!(early.bytes, projected_bytes * 2);
+        assert_compaction_budget(&early);
+        let displayed = "界".repeat(tools::LIMIT / "界".len());
+        for frame in early.frames {
+            assert_eq!(frame.candidate(), Some("run"));
+            let CompactionUpdate::ItemCompleted(Some(summary)) = frame.update else {
+                panic!("expected compaction summary");
+            };
+            assert_eq!(summary.text, displayed);
+            assert!(summary.truncated);
+            assert_eq!(
+                summary.event(false),
+                compaction(false, [displayed.as_str()])
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_projection_preserves_error_and_completion_semantics() {
+        let mut early = EarlyCompaction::default();
+        early.push(
+            "error",
+            &json!({
+                "turnId":"run",
+                "willRetry": true,
+                "error": {
+                    "message": "Bearer secret",
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode":429}}
+                },
+                "message":"Ignored"
+            }),
+        );
+        early.push(
+            "error",
+            &json!({"message":"fallback","error":null,"willRetry":"true"}),
+        );
+        early.push(
+            "turn/completed",
+            &json!({"turn":{
+                "id":"run", "status":"failed", "error":{"message":"界".repeat(tools::LIMIT)}
+            }}),
+        );
+        for status in ["interrupted", "cancelled"] {
+            early.push(
+                "turn/completed",
+                &json!({"turn":{"id":"run","status":status}}),
+            );
+        }
+
+        assert_compaction_budget(&early);
+        let [retry, fallback, failed, interrupted, cancelled] = early.frames.as_slice() else {
+            panic!("expected five projected notifications");
+        };
+        assert!(!retry.terminal);
+        assert_eq!(retry.id.as_deref(), Some("run"));
+        assert!(matches!(
+            &retry.update,
+            CompactionUpdate::Error {
+                retry: true,
+                status: Some(PeerDiagnostic { detail, rate_limited: true }),
+            } if detail.is_empty()
+        ));
+        assert!(fallback.terminal);
+        assert!(fallback.id.is_none());
+        assert!(matches!(
+            &fallback.update,
+            CompactionUpdate::Error {
+                retry: false,
+                status: Some(PeerDiagnostic { detail, rate_limited: false }),
+            } if detail == "fallback"
+        ));
+        assert!(failed.terminal);
+        assert_eq!(failed.id.as_deref(), Some("run"));
+        assert!(matches!(
+            &failed.update,
+            CompactionUpdate::Completed(None, TurnOutcome::Failed(Some(PeerDiagnostic {
+                detail, rate_limited: false,
+            }))) if detail == &"界".repeat(tools::LIMIT / "界".len())
+        ));
+        for frame in [interrupted, cancelled] {
+            assert!(frame.terminal);
+            assert!(matches!(
+                frame.update,
+                CompactionUpdate::Completed(None, TurnOutcome::Cancelled)
+            ));
+        }
     }
 
     #[test]

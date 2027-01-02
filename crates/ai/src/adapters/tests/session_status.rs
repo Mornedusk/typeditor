@@ -703,6 +703,17 @@ const STALE_COMPACT_START: &str =
     r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"stale"}}}"#;
 const STALE_COMPACT_FAILURE: &str = r#"{"method":"error","params":{"threadId":"thread","turnId":"stale","error":{"message":"Stale failure"}}}"#;
 
+const REAL_COMPACTED: &str = r#"{"method":"thread/compacted","params":{"threadId":"thread","turnId":"correct","summary":"Real summary"}}"#;
+const STALE_COMPACTED: &str = r#"{"method":"thread/compacted","params":{"threadId":"thread","turnId":"stale-0","summary":"Stale 0"}}"#;
+const REAL_COMPACT_DONE: &str = r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"correct","status":"completed","summary":"Real summary"}}}"#;
+const OVER_REPLAY_BYTE_LIMIT: usize = 16_777_217;
+
+#[derive(Clone, Copy, Debug)]
+enum CompactionPairSize {
+    Wire,
+    ReplayPayload,
+}
+
 #[test]
 fn codex_compaction_retains_first_scoped_completion_at_replay_capacity() -> io::Result<()> {
     assert_first_scoped_completion_survives_replay(None)
@@ -710,69 +721,171 @@ fn codex_compaction_retains_first_scoped_completion_at_replay_capacity() -> io::
 
 #[test]
 fn codex_compaction_retains_first_scoped_completion_at_replay_byte_limit() -> io::Result<()> {
-    for pair_bytes in [16_777_216, 16_777_217] {
-        assert_first_scoped_completion_survives_replay(Some(pair_bytes))?;
+    for bytes in [16_777_216, OVER_REPLAY_BYTE_LIMIT] {
+        assert_first_scoped_completion_survives_replay(Some((
+            CompactionPairSize::ReplayPayload,
+            bytes,
+        )))?;
     }
     Ok(())
 }
 
-fn assert_first_scoped_completion_survives_replay(pair_bytes: Option<usize>) -> io::Result<()> {
+#[test]
+fn codex_compaction_retains_first_scoped_completion_over_wire_pair_limit() -> io::Result<()> {
+    assert_first_scoped_completion_survives_replay(Some((
+        CompactionPairSize::Wire,
+        OVER_REPLAY_BYTE_LIMIT,
+    )))
+}
+
+#[test]
+fn codex_compaction_replays_oversized_item_and_completion_after_empty_ack() -> io::Result<()> {
+    for completion in [REAL_COMPACTED, REAL_COMPACT_DONE] {
+        assert_oversized_compaction_pair([COMPACT_ITEM_START, completion], COMPACT_EMPTY_ACK)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_compaction_replays_oversized_item_and_completion_after_bound_ack() -> io::Result<()> {
+    for completion in [REAL_COMPACTED, REAL_COMPACT_DONE] {
+        assert_oversized_compaction_pair([COMPACT_ITEM_START, completion], COMPACT_BOUND_ACK)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_compaction_replays_correct_oversized_completion_after_stale_one() -> io::Result<()> {
+    assert_oversized_compaction_pair([STALE_COMPACTED, REAL_COMPACTED], COMPACT_BOUND_ACK)
+}
+
+fn assert_oversized_compaction_pair(pair: [&str; 2], ack: &str) -> io::Result<()> {
+    for size in [CompactionPairSize::Wire, CompactionPairSize::ReplayPayload] {
+        assert_compaction_peer(pair, Some((size, OVER_REPLAY_BYTE_LIMIT)), "", ack)?;
+    }
+    Ok(())
+}
+
+fn append_padded_compaction_pair(
+    steps: &mut String,
+    pair: [&str; 2],
+    size: CompactionPairSize,
+    target: usize,
+    remaining_bytes: usize,
+) -> io::Result<()> {
+    const PADDING_PREFIX: &str = r#","padding":""#;
+    const PADDING_SUFFIX: &str = r#""}}"#;
+
+    // Measure both encodings with empty padding. ASCII padding grows both equally.
+    let empty_padding = pair.map(|frame| {
+        let prefix = frame
+            .strip_suffix("}}")
+            .expect("notification params object");
+        format!("{prefix}{PADDING_PREFIX}{PADDING_SUFFIX}")
+    });
+    let wire_overhead = empty_padding.iter().map(String::len).sum::<usize>();
+    let mut replay_overhead = 0;
+    for frame in &empty_padding {
+        let frame: Value = serde_json::from_str(frame)?;
+        replay_overhead += serde_json::to_vec(&(&frame["method"], &frame["params"]))?.len();
+    }
+    let envelope_bytes = wire_overhead - replay_overhead;
+    let wire_target = match size {
+        CompactionPairSize::Wire => target,
+        CompactionPairSize::ReplayPayload => target + envelope_bytes,
+    };
+    let padding = wire_target - wire_overhead;
+    steps.reserve(wire_target + 2 + remaining_bytes);
+
+    let mut wire_bytes = 0;
+    for (frame, pad_bytes) in empty_padding
+        .into_iter()
+        .zip([padding / 2, padding - padding / 2])
+    {
+        let start = steps.len();
+        steps.push_str(frame.strip_suffix(PADDING_SUFFIX).expect("empty padding"));
+        steps.extend(std::iter::repeat_n('x', pad_bytes));
+        steps.push_str(PADDING_SUFFIX);
+        wire_bytes += steps.len() - start;
+        steps.push('\n');
+    }
+    let measured = match size {
+        CompactionPairSize::Wire => wire_bytes,
+        CompactionPairSize::ReplayPayload => wire_bytes - envelope_bytes,
+    };
+    assert_eq!(measured, target, "{size:?}");
+    Ok(())
+}
+
+fn assert_first_scoped_completion_survives_replay(
+    pair_size: Option<(CompactionPairSize, usize)>,
+) -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    let mut stale_tail = String::new();
+    // MAX_PENDING_REQUESTS (128) stale completions put pressure on the first completion.
+    for index in 1..128 {
+        writeln!(
+            stale_tail,
+            "{}",
+            json!({
+                "method": "thread/compacted",
+                "params": {
+                    "threadId": "thread",
+                    "turnId": format!("stale-{index}"),
+                    "summary": format!("Stale {index}"),
+                },
+            })
+        )
+        .map_err(io::Error::other)?;
+    }
+    assert_compaction_peer(
+        [REAL_COMPACTED, STALE_COMPACTED],
+        pair_size,
+        &stale_tail,
+        COMPACT_EMPTY_ACK,
+    )
+}
+
+fn assert_compaction_peer(
+    pair: [&str; 2],
+    pair_size: Option<(CompactionPairSize, usize)>,
+    stale_tail: &str,
+    ack: &str,
+) -> io::Result<()> {
     use std::fmt::Write as _;
 
     let dir = TempDir::new()?;
-    let method = "thread/compacted";
-    let mut first = json!({"threadId":"thread","turnId":"correct","summary":"Real summary"});
-    let pad = |params: &mut Value, bytes: usize| -> io::Result<()> {
-        params["padding"] = json!("");
-        let overhead = serde_json::to_vec(&(method, &*params))?.len();
-        params["padding"] = Value::String("x".repeat(bytes - overhead));
-        Ok(())
-    };
-    let mut first_bytes = 0;
-    if let Some(pair_bytes) = pair_bytes {
-        pad(&mut first, pair_bytes / 2)?;
-        first_bytes = serde_json::to_vec(&(method, &first))?.len();
-    }
-    let mut steps = format!("{CODEX_AUDIT_THREAD}>\n");
-    writeln!(steps, "{}", json!({"method": method, "params": first})).map_err(io::Error::other)?;
-    // MAX_PENDING_REQUESTS (128) more scoped completions force replay eviction.
-    for index in 0..128 {
-        let mut stale = json!({
-            "threadId": "thread",
-            "turnId": format!("stale-{index}"),
-            "summary": format!("Stale {index}"),
-        });
-        if let Some(pair_bytes) = pair_bytes.filter(|_| index == 0) {
-            pad(&mut stale, pair_bytes - first_bytes)?;
-            assert_eq!(
-                first_bytes + serde_json::to_vec(&(method, &stale))?.len(),
-                pair_bytes
-            );
-        }
-        writeln!(steps, "{}", json!({"method": method, "params": stale}))
-            .map_err(io::Error::other)?;
-    }
-    write!(
-        steps,
-        "{}{COMPACT_EMPTY_ACK}\n{}{}",
+    let tail = format!(
+        "{stale_tail}{}{ack}\n{}{}",
         audit_list_steps(7),
         audit_finish_steps(8, "next"),
         audit_list_steps(9),
-    )
-    .map_err(io::Error::other)?;
+    );
+    let mut steps = format!("{CODEX_AUDIT_THREAD}>\n");
+    if let Some((size, bytes)) = pair_size {
+        append_padded_compaction_pair(&mut steps, pair, size, bytes, tail.len())?;
+    } else {
+        writeln!(steps, "{}\n{}", pair[0], pair[1]).map_err(io::Error::other)?;
+    }
+    steps.push_str(&tail);
 
     let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    drop(steps);
     audit_connected(&s, "thread")?;
     let pid = s.pid().expect("live Codex peer");
     send(&s, C::CompactSession)?;
     compact_started(&s)?;
     audit_list(&s)?;
+    let case = format!("{pair_size:?}, {pair:?}, {ack}");
+    let event = next(&s).map_err(|error| io::Error::other(format!("{case}: {error}")))?;
     assert_eq!(
-        next(&s)?,
+        event,
         E::Compaction {
             in_progress: false,
             summary: Some("Real summary".into())
-        }
+        },
+        "{case}"
     );
     audit_completed(&s)?;
     audit_finish_turn(&s, "next")?;

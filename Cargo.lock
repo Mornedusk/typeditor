@@ -8086,6 +8086,7 @@ dependencies = [
  "typst-syntax 0.15.1",
  "unicode-segmentation",
  "url",
+ "windows 0.62.2",
 ]
 
 [[package]]

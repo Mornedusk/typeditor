@@ -865,6 +865,11 @@ catalog! {
     DetailedHud => ("240 Hz 性能浮层详情", "240 Hz HUD Details"),
     CommandColumn => ("操作", "Action"),
     InvalidSetting => ("请检查输入值", "Check the entered value"),
+    // Perf HUD GPU/CPU
+    HudCpuUsage => ("CPU 利用率", "CPU Utilization"),
+    HudGpuUsage => ("GPU 利用率", "GPU Utilization"),
+    HudDedicatedMemory => ("显存", "Dedicated GPU Memory"),
+    HudOther => ("其他", "Other"),
 }
 
 pub trait Translator: Send + Sync {

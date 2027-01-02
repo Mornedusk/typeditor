@@ -778,20 +778,212 @@ fn reflowed_deletions_use_retained_glyphs_from_the_original_page() {
 #[test]
 fn summation_marks_only_the_upper_limit() {
     let project = Project::new(&[]);
-    let old = format!("{PAGE}$ sum_(i=1)^N i $");
+    let old = format!("{PAGE}$ sum_(i=1)^N E_i $");
     let new = old.replace("^N", "^M");
     let before = project.compile(&old);
     let after = project.compile(&new);
     let plan = compare(&before, &after, &[]);
-    for (document, old_side, source, limit) in
-        [(&before, true, &old, "^N"), (&after, false, &new, "^M")]
-    {
+    let [old_slice, new_slice] = replacement_slices(&plan);
+    for (document, slice, source, limit, changed) in [
+        (&before, old_slice, &old, "^N", "𝑁"),
+        (&after, new_slice, &new, "^M", "𝑀"),
+    ] {
         let limit = byte_range(source, limit);
         let bytes = limit.start + 1..limit.end;
         let probes = glyphs(&document.doc.pages()[0].frame);
+        assert_math_enclosed(slice, &probes, None);
+        let mut rendered = probes.iter().map(|glyph| glyph.text).collect::<Vec<_>>();
+        rendered.sort_unstable();
+        let mut expected = ["∑", "𝑖", "=", "1", "𝐸", "𝑖", changed];
+        expected.sort_unstable();
+        assert_eq!(rendered, expected);
         let selected = |glyph: &GlyphProbe<'_>| source_selects(glyph, document, &bytes);
-        assert_eq!(probes.iter().filter(|g| selected(g)).count(), 1);
-        assert_glyph_boxes(&marks(&plan, old_side), &probes, selected, 1);
+        assert_eq!(
+            probes
+                .iter()
+                .filter(|g| selected(g))
+                .map(|g| g.text)
+                .collect::<Vec<_>>(),
+            [changed]
+        );
+        assert_glyph_boxes(
+            &slice.marks.iter().collect::<Vec<_>>(),
+            &probes,
+            selected,
+            1,
+        );
+    }
+}
+
+fn replacement_slices(plan: &FrameDiffPlan) -> [&BandSlice; 2] {
+    let [page] = plan.pages.as_slice() else {
+        panic!("expected one page");
+    };
+    let [
+        PageBand::Untouched { .. },
+        PageBand::Change {
+            before: Some(before),
+            after: Some(after),
+            ..
+        },
+        PageBand::Untouched { .. },
+    ] = page.bands.as_slice()
+    else {
+        panic!(
+            "expected one replacement between untouched bands, got {:?}",
+            page.bands
+        );
+    };
+    assert_eq!((before.page_1based, after.page_1based), (1, 1));
+    [before, after]
+}
+
+fn assert_math_enclosed(slice: &BandSlice, probes: &[GlyphProbe<'_>], bar: Option<Rect>) {
+    for (label, bounds) in probes
+        .iter()
+        .map(|glyph| {
+            (
+                glyph.text,
+                Rect::new(
+                    glyph.ink.min.min(glyph.logical.min),
+                    glyph.ink.max.max(glyph.logical.max),
+                ),
+            )
+        })
+        .chain(bar.map(|bounds| ("fraction bar", bounds)))
+    {
+        let (top, bottom) = (bounds.min.y.to_pt(), bounds.max.y.to_pt());
+        assert!(
+            slice.y0_pt <= top + 0.01 && bottom <= slice.y1_pt + 0.01,
+            "{label:?} spans {top}..{bottom}, outside band {}..{}",
+            slice.y0_pt,
+            slice.y1_pt
+        );
+    }
+}
+
+#[test]
+fn fraction_band_encloses_the_numerator_bar_and_denominator() {
+    use typst::visualize::Geometry;
+
+    let project = Project::new(&[]);
+    let before = project.compile(&format!("{PAGE}$ (a + 1) / b $"));
+    let after = project.compile(&format!("{PAGE}$ (a + 2) / b $"));
+    let plan = compare(&before, &after, &[]);
+    let [old, new] = replacement_slices(&plan);
+    for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
+        let frame = &document.doc.pages()[0].frame;
+        let probes = glyphs(frame);
+        let mut bars = Vec::new();
+        positioned(frame, Point::zero(), &mut |origin, item| {
+            if let FrameItem::Shape(shape, _) = item {
+                let Geometry::Line(end) = &shape.geometry else {
+                    panic!("expected the fraction bar to be a line");
+                };
+                let stroke = shape.stroke.as_ref().expect("visible fraction bar");
+                assert!(end.x.to_pt() > 0.0 && end.y.to_pt() == 0.0);
+                assert!(stroke.thickness.to_pt() > 0.0);
+                let bounds = shape.geometry.bbox(Some(stroke));
+                bars.push(Rect::new(origin + bounds.min, origin + bounds.max));
+            }
+        });
+        let [bar] = bars.as_slice() else {
+            panic!("expected exactly one fraction bar");
+        };
+        let [a, plus, digit, b] = probes.as_slice() else {
+            panic!("expected three numerator glyphs and one denominator glyph");
+        };
+        assert_eq!(
+            [a.text, plus.text, digit.text, b.text],
+            ["𝑎", "+", changed, "𝑏"]
+        );
+        assert!(probes[..3].iter().all(|glyph| glyph.ink.max.y < bar.min.y));
+        assert!(bar.max.y < b.ink.min.y);
+        assert_math_enclosed(slice, &probes, Some(*bar));
+        assert_glyph_boxes(
+            &slice.marks.iter().collect::<Vec<_>>(),
+            &probes,
+            |g| g.text == changed,
+            1,
+        );
+    }
+}
+
+#[test]
+fn second_line_edit_keeps_the_gap_before_the_next_paragraph() {
+    let project = Project::new(&[]);
+    let old = format!("{PAGE}A#linebreak()1\n\nZ");
+    let before = project.compile(&old);
+    let after = project.compile(&old.replace("linebreak()1", "linebreak()2"));
+    let plan = compare(&before, &after, &[]);
+    let [old, new] = replacement_slices(&plan);
+    for (document, slice, changed) in [(&before, old, "1"), (&after, new, "2")] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let [first, digit, following] = probes.as_slice() else {
+            panic!("expected a two-line paragraph followed by one more paragraph");
+        };
+        assert_eq!(
+            [first.text, digit.text, following.text],
+            ["A", changed, "Z"]
+        );
+        assert!(first.line_y < digit.line_y && digit.line_y < following.line_y);
+        let edited_bottom = digit.logical.max.y.to_pt();
+        let next_top = following.logical.min.y.to_pt();
+        assert!(
+            edited_bottom < next_top,
+            "fixture must have a genuine paragraph gap"
+        );
+        assert!(edited_bottom <= slice.y1_pt + 0.01);
+        assert!(
+            slice.y1_pt < next_top,
+            "the next paragraph must remain untouched"
+        );
+        assert_glyph_boxes(
+            &slice.marks.iter().collect::<Vec<_>>(),
+            &probes,
+            |g| g.text == changed,
+            1,
+        );
+    }
+}
+
+#[test]
+fn retained_operator_connects_edits_to_both_summation_limits() {
+    let project = Project::new(&[]);
+    let setup = format!("{PAGE}#set text(size: 40pt)\n");
+    let before = project.compile(&format!("{setup}$ sum_1^2 E_i $"));
+    let after = project.compile(&format!("{setup}$ sum_3^4 E_i $"));
+    let plan = compare(&before, &after, &[]);
+    let [old, new] = replacement_slices(&plan);
+    for (document, slice, changed) in [(&before, old, ["2", "1"]), (&after, new, ["4", "3"])] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let [operator, upper, lower, body, subscript] = probes.as_slice() else {
+            panic!("expected the operator, both limits and the subscripted body");
+        };
+        assert_eq!(
+            [
+                operator.text,
+                upper.text,
+                lower.text,
+                body.text,
+                subscript.text
+            ],
+            ["∑", changed[0], changed[1], "𝐸", "𝑖"]
+        );
+        // The edited limits alone exceed the old join distance of two 4 pt
+        // pads plus 10 pt. The retained operator's ink bridges both gaps.
+        assert!(lower.logical.min.y.to_pt() - upper.logical.max.y.to_pt() > 18.0);
+        let upper_gap = operator.ink.min.y.to_pt() - upper.logical.max.y.to_pt();
+        let lower_gap = lower.logical.min.y.to_pt() - operator.ink.max.y.to_pt();
+        assert!((0.0..=3.5).contains(&upper_gap));
+        assert!((0.0..=3.5).contains(&lower_gap));
+        assert_math_enclosed(slice, &probes, None);
+        assert_glyph_boxes(
+            &slice.marks.iter().collect::<Vec<_>>(),
+            &probes,
+            |g| changed.contains(&g.text),
+            2,
+        );
     }
 }
 

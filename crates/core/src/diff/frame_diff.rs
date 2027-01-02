@@ -142,9 +142,15 @@ struct Edit {
     seam: f64,
 }
 
-struct RetainedGlyphs {
-    before: Vec<Vec<RectPt>>,
-    after: Vec<Vec<RectPt>>,
+#[derive(Clone, Default)]
+struct PageGeometry {
+    retained_glyphs: Vec<RectPt>,
+    vertical_components: Vec<Range<f64>>,
+}
+
+struct DiffGeometry {
+    before: Vec<PageGeometry>,
+    after: Vec<PageGeometry>,
 }
 
 /// Compare page frames and attach source review links to the resulting bands.
@@ -171,9 +177,9 @@ pub fn frame_diff(
     let ops = alignment::align_fingerprints(&old_hashes, &new_hashes, deadline);
     drop((old_hashes, new_hashes));
     let mut rows = Vec::with_capacity(before_pages.len().max(after_pages.len()));
-    let mut retained = RetainedGlyphs {
-        before: vec![Vec::new(); before_pages.len()],
-        after: vec![Vec::new(); after_pages.len()],
+    let mut page_geometry = DiffGeometry {
+        before: vec![PageGeometry::default(); before_pages.len()],
+        after: vec![PageGeometry::default(); after_pages.len()],
     };
     for op in ops {
         let (old, new) = (op.old_range(), op.new_range());
@@ -193,7 +199,7 @@ pub fn frame_diff(
                 (old, new),
                 deadline,
                 &mut rows[start..],
-                &mut retained,
+                &mut page_geometry,
             );
         }
     }
@@ -204,7 +210,7 @@ pub fn frame_diff(
         source_hunks,
         before_span,
         after_span,
-        retained,
+        page_geometry,
     )
 }
 
@@ -215,19 +221,31 @@ fn align_window(
     (old, new): (Range<usize>, Range<usize>),
     deadline: Instant,
     rows: &mut [Row],
-    retained: &mut RetainedGlyphs,
+    page_geometry: &mut DiffGeometry,
 ) {
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut before_page_ends = Vec::with_capacity(old.len());
     let mut after_page_ends = Vec::with_capacity(new.len());
     for (index, page) in before_pages[old.clone()].iter().enumerate() {
-        geometry.extract(&page.frame, old.start + index, &mut before);
+        let physical_page = old.start + index;
+        geometry.extract(
+            &page.frame,
+            physical_page,
+            &mut before,
+            &mut page_geometry.before[physical_page].vertical_components,
+        );
         before_page_ends.push(before.len());
     }
     for (index, page) in after_pages[new.clone()].iter().enumerate() {
         let start = after.len();
-        geometry.extract(&page.frame, new.start + index, &mut after);
+        let physical_page = new.start + index;
+        geometry.extract(
+            &page.frame,
+            physical_page,
+            &mut after,
+            &mut page_geometry.after[physical_page].vertical_components,
+        );
         after_page_ends.push(after.len());
         rows[index].added_blank = rows[index].before.is_none() && after.len() == start;
     }
@@ -239,11 +257,23 @@ fn align_window(
         &after_page_ends,
         deadline,
     );
-    // Reflow can match whole pages inside this window. Only pages with
-    // multiple changed glyphs need geometry for separating marks.
+    // Reflow can match whole pages inside this window. Build components only
+    // where there were changes, and retain glyphs only for mark separation.
     let edits = || ops.iter().filter(|op| op.tag() != DiffTag::Equal);
-    let before_counts = changed_glyph_counts(&before, &old, edits().map(|op| op.old_range()));
-    let after_counts = changed_glyph_counts(&after, &new, edits().map(|op| op.new_range()));
+    let before_counts = index_changed_pages(
+        &before,
+        &before_page_ends,
+        old.start,
+        edits().map(|op| op.old_range()),
+        &mut page_geometry.before[old.clone()],
+    );
+    let after_counts = index_changed_pages(
+        &after,
+        &after_page_ends,
+        new.start,
+        edits().map(|op| op.new_range()),
+        &mut page_geometry.after[new.clone()],
+    );
     let mut before = before.into_iter();
     let mut after = after.into_iter();
     let mut preceding = None;
@@ -252,17 +282,21 @@ fn align_window(
         let mut new_left = op.new_range().len();
         if op.tag() == DiffTag::Equal {
             for token in before.by_ref().take(old_left) {
-                if before_counts[token.page - old.start] >= 2
+                if before_counts[token.page - old.start].is_some_and(|count| count >= 2)
                     && token.mark.kind == VisualMarkKind::Glyph
                 {
-                    retained.before[token.page].push(token.mark.rect_pt);
+                    page_geometry.before[token.page]
+                        .retained_glyphs
+                        .push(token.mark.rect_pt);
                 }
             }
             for token in after.by_ref().take(new_left) {
-                if after_counts[token.page - new.start] >= 2
+                if after_counts[token.page - new.start].is_some_and(|count| count >= 2)
                     && token.mark.kind == VisualMarkKind::Glyph
                 {
-                    retained.after[token.page].push(token.mark.rect_pt);
+                    page_geometry.after[token.page]
+                        .retained_glyphs
+                        .push(token.mark.rect_pt);
                 }
                 preceding = Some((token.page, token.mark.rect_pt));
             }
@@ -310,18 +344,28 @@ fn align_window(
     }
 }
 
-fn changed_glyph_counts(
+fn index_changed_pages(
     tokens: &[Token],
-    pages: &Range<usize>,
+    page_ends: &[usize],
+    first_page: usize,
     edits: impl Iterator<Item = Range<usize>>,
-) -> Vec<usize> {
-    let mut counts = vec![0; pages.len()];
+    pages: &mut [PageGeometry],
+) -> Vec<Option<usize>> {
+    let mut counts = vec![None; pages.len()];
     for range in edits {
         for token in &tokens[range] {
-            if token.mark.kind == VisualMarkKind::Glyph {
-                counts[token.page - pages.start] += 1;
-            }
+            *counts[token.page - first_page].get_or_insert(0) +=
+                usize::from(token.mark.kind == VisualMarkKind::Glyph);
         }
+    }
+    let mut start = 0;
+    for ((&end, count), page) in page_ends.iter().zip(&counts).zip(pages) {
+        if count.is_some() {
+            plan::build_vertical_components(&mut page.vertical_components, &tokens[start..end]);
+        } else if !page.vertical_components.is_empty() {
+            page.vertical_components = Vec::new();
+        }
+        start = end;
     }
     counts
 }
@@ -576,9 +620,9 @@ mod alignment_tests {
                 ..Row::default()
             })
             .collect();
-        let mut retained = RetainedGlyphs {
-            before: vec![Vec::new(); PAGES],
-            after: vec![Vec::new(); PAGES],
+        let mut retained = DiffGeometry {
+            before: vec![PageGeometry::default(); PAGES],
+            after: vec![PageGeometry::default(); PAGES],
         };
         align_window(
             &mut GeometryCache::default(),

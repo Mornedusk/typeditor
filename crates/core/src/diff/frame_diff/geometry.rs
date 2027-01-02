@@ -5,11 +5,12 @@ use clip::ClipStack;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
+    ops::Range,
     slice,
 };
 use typst::{
     layout::{Abs, Frame, FrameItem, Point, Rect, Size, Transform},
-    text::TextItem,
+    text::{BottomEdge, BottomEdgeMetric, TextEdgeBounds, TextItem, TopEdge, TopEdgeMetric},
     utils::{Numeric, hash128},
     visualize::{Curve, CurveItem, FixedStroke, Geometry, Image, ImageKind, LineCap, Paint, Shape},
 };
@@ -136,7 +137,13 @@ impl GeometryCache {
         hash128(&(digest.as_bytes(), image.kind(), image.scaling()))
     }
 
-    pub(super) fn extract(&mut self, frame: &Frame, page: usize, out: &mut Vec<Token>) {
+    pub(super) fn extract(
+        &mut self,
+        frame: &Frame,
+        page: usize,
+        out: &mut Vec<Token>,
+        ink_overflow: &mut Vec<Range<f64>>,
+    ) {
         let Some(page_bounds) = Bounds::from_size(frame.size()).filter(|b| b.positive()) else {
             return;
         };
@@ -196,7 +203,9 @@ impl GeometryCache {
                     }
                     stack.push((group.frame.items(), state));
                 }
-                FrameItem::Text(text) => self.text(text, state, &mut masks, page, out),
+                FrameItem::Text(text) => {
+                    self.text(text, state, &mut masks, page, out, ink_overflow)
+                }
                 FrameItem::Image(image, size, span) => {
                     if let Some((bounds, clipping)) = Bounds::from_size(*size)
                         .filter(|bounds| bounds.positive())
@@ -272,6 +281,7 @@ impl GeometryCache {
         masks: &mut ClipStack,
         page: usize,
         out: &mut Vec<Token>,
+        ink_overflow: &mut Vec<Range<f64>>,
     ) {
         let size = text.size;
         if !size.is_finite() || size <= Abs::zero() {
@@ -281,6 +291,7 @@ impl GeometryCache {
         let ascender = metrics.ascender.at(size).to_pt();
         let descender = metrics.descender.at(size).to_pt();
         let cluster_width = metrics.x_height.at(size).to_pt().abs();
+        let has_math = text.font.ttf().tables().math.is_some();
         let style = self.style(Some(&text.fill), text.stroke.as_ref());
         let run = hash128(&(
             VisualMarkKind::Glyph as u8,
@@ -316,10 +327,10 @@ impl GeometryCache {
             ) else {
                 continue;
             };
-            if let Some((bounds, clipping)) = local
+            let logical = local
                 .transformed(state.transform)
-                .and_then(|bounds| state.visible(bounds, masks, false))
-            {
+                .and_then(|bounds| state.visible(bounds, masks, false));
+            if let Some((bounds, clipping)) = logical {
                 let start = usize::from(glyph.span.1);
                 out.push(Token {
                     key: hash128(&(run, glyph.id, slice, clipping)),
@@ -328,6 +339,28 @@ impl GeometryCache {
                     span: glyph.span.0,
                     cluster: Some(start..start + slice.len()),
                 });
+            }
+            if has_math {
+                // OpenType math variants can paint above or below the font's
+                // logical metrics. Use their visible height for cropping only.
+                let (ascent, descent) = text.font.edges(
+                    TopEdge::Metric(TopEdgeMetric::Bounds),
+                    BottomEdge::Metric(BottomEdgeMetric::Bounds),
+                    size,
+                    TextEdgeBounds::Glyph(glyph.id),
+                );
+                let top = baseline_y - ascent.to_pt();
+                let bottom = baseline_y + descent.to_pt();
+                if (top < local.top || bottom > local.bottom)
+                    && let Some((ink, _)) = Bounds::new(local.left, top, local.right, bottom)
+                        .and_then(|bounds| bounds.transformed(state.transform))
+                        .and_then(|bounds| state.visible(bounds, masks, false))
+                    && logical.is_none_or(|(bounds, _)| {
+                        ink.top < bounds.top || ink.bottom > bounds.bottom
+                    })
+                {
+                    ink_overflow.push(ink.top..ink.bottom);
+                }
             }
         }
     }
@@ -623,7 +656,7 @@ mod tests {
 
     fn tokens(cache: &mut GeometryCache, frame: &Frame) -> Vec<Token> {
         let mut out = vec![];
-        cache.extract(frame, 1, &mut out);
+        cache.extract(frame, 1, &mut out, &mut Vec::new());
         out
     }
 

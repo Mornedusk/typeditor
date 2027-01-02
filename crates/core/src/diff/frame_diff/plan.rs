@@ -10,8 +10,8 @@ use links::HunkIndex;
 use typst_layout::PagedDocument;
 
 use super::{
-    BandHunkLink, BandSlice, DiffPagePlan, FrameDiffPlan, PageBand, RectPt, RetainedGlyphs, Row,
-    SideBySidePair, SourceHunkRef, SpanResolver, Token, VisualMark, VisualMarkKind,
+    BandHunkLink, BandSlice, DiffGeometry, DiffPagePlan, FrameDiffPlan, PageBand, PageGeometry,
+    RectPt, Row, SideBySidePair, SourceHunkRef, SpanResolver, Token, VisualMark, VisualMarkKind,
 };
 
 const GLYPH_MIN_GAP_PT: f64 = 18.0;
@@ -19,6 +19,24 @@ const GLYPH_HEIGHT_GAP: f64 = 1.8;
 const SHAPE_GAP_PT: f64 = 4.0;
 const BAND_PAD_PT: f64 = 4.0;
 const BAND_GAP_PT: f64 = 10.0;
+const UNPADDED_BAND_GAP_PT: f64 = BAND_GAP_PT + 2.0 * BAND_PAD_PT;
+const ATTACHMENT_GAP_PT: f64 = 3.5;
+
+pub(super) fn build_vertical_components(ranges: &mut Vec<Range<f64>>, tokens: &[Token]) {
+    ranges.extend(tokens.iter().map(|token| {
+        let rect = token.mark.rect_pt;
+        rect.y..bottom(rect)
+    }));
+    ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
+    ranges.dedup_by(|next, current| {
+        if next.start > current.end + ATTACHMENT_GAP_PT {
+            return false;
+        }
+        current.end = current.end.max(next.end);
+        true
+    });
+    ranges.shrink_to_fit();
+}
 
 pub(super) fn assemble(
     rows: Vec<Row>,
@@ -27,10 +45,11 @@ pub(super) fn assemble(
     source_hunks: &[SourceHunkRef],
     before_span: SpanResolver<'_>,
     after_span: SpanResolver<'_>,
-    mut retained: RetainedGlyphs,
+    mut geometry: DiffGeometry,
 ) -> FrameDiffPlan {
-    for glyphs in retained.before.iter_mut().chain(&mut retained.after) {
-        glyphs.sort_unstable_by(|a, b| center_x(*a).total_cmp(&center_x(*b)));
+    for page in geometry.before.iter_mut().chain(&mut geometry.after) {
+        page.retained_glyphs
+            .sort_unstable_by(|a, b| center_x(*a).total_cmp(&center_x(*b)));
     }
     let hunks = HunkIndex::new(source_hunks);
     let mut side_by_side = Vec::with_capacity(rows.len());
@@ -62,8 +81,8 @@ pub(super) fn assemble(
         let mut visible = Vec::new();
         let mut removed = Vec::new();
         for edit in row.edits {
-            let mut old = groups(edit.before, before).into_iter();
-            let mut new = groups(edit.after, after).into_iter();
+            let mut old = groups(edit.before, before, &geometry.before).into_iter();
+            let mut new = groups(edit.after, after, &geometry.after).into_iter();
             let seam = if edit.seam.is_finite() {
                 edit.seam.clamp(0.0, dimensions.height)
             } else {
@@ -89,6 +108,7 @@ pub(super) fn assemble(
         let full_page = |page| Group {
             page,
             range: 0.0..dimensions.height,
+            edit_range: 0.0..dimensions.height,
             tokens: Vec::new(),
         };
         if let Some(page) = after_page.filter(|_| row.added_blank) {
@@ -123,8 +143,8 @@ pub(super) fn assemble(
             let links = page_links.for_change(&change);
             let old = change
                 .before
-                .map(|group| group.into_slice(&retained.before));
-            let new = change.after.map(|group| group.into_slice(&retained.after));
+                .map(|group| group.into_slice(&geometry.before));
+            let new = change.after.map(|group| group.into_slice(&geometry.after));
             if let Some(slice) = &old {
                 deleted_marks += slice.marks.len();
                 let index = before_rows[slice.page_1based as usize - 1];
@@ -210,27 +230,45 @@ fn push_untouched(bands: &mut Vec<PageBand>, page: u32, start: f64, end: f64) {
 struct Group {
     page: u32,
     range: Range<f64>,
+    edit_range: Range<f64>,
     tokens: Vec<Token>,
 }
 
 impl Group {
+    fn shares_band(&self, other: &Self) -> bool {
+        let edit_gap = self.edit_range.start.max(other.edit_range.start)
+            - self.edit_range.end.min(other.edit_range.end);
+        self.page == other.page
+            && (edit_gap <= UNPADDED_BAND_GAP_PT
+                || (self.range.start <= other.range.end && other.range.start <= self.range.end))
+    }
+
     fn extend(&mut self, other: Self) {
         self.range.start = self.range.start.min(other.range.start);
         self.range.end = self.range.end.max(other.range.end);
+        self.edit_range.start = self.edit_range.start.min(other.edit_range.start);
+        self.edit_range.end = self.edit_range.end.max(other.edit_range.end);
         self.tokens.extend(other.tokens);
     }
 
-    fn into_slice(self, retained: &[Vec<RectPt>]) -> BandSlice {
+    fn into_slice(self, geometry: &[PageGeometry]) -> BandSlice {
         BandSlice {
             page_1based: self.page,
             y0_pt: self.range.start,
             y1_pt: self.range.end,
-            marks: merge_marks(&self.tokens, &retained[self.page as usize - 1]),
+            marks: merge_marks(
+                &self.tokens,
+                &geometry[self.page as usize - 1].retained_glyphs,
+            ),
         }
     }
 }
 
-fn groups(mut tokens: Vec<Token>, document: &PagedDocument) -> Vec<Group> {
+fn groups(
+    mut tokens: Vec<Token>,
+    document: &PagedDocument,
+    geometry: &[PageGeometry],
+) -> Vec<Group> {
     let Some(first) = tokens.first() else {
         return Vec::new();
     };
@@ -239,27 +277,44 @@ fn groups(mut tokens: Vec<Token>, document: &PagedDocument) -> Vec<Group> {
         return Vec::new();
     }
     let page_number = number(first.page);
+    let components = &geometry[first.page].vertical_components;
     // An edit side is split by physical page before reaching the planner.
     // Geometry has already discarded empty marks and clipped to page bounds.
     tokens.sort_by(|a, b| a.mark.rect_pt.y.total_cmp(&b.mark.rect_pt.y));
     let mut result: Vec<Group> = Vec::new();
     for token in tokens {
         let rect = token.mark.rect_pt;
-        let start = (rect.y - BAND_PAD_PT).max(0.0);
-        let end = (bottom(rect) + BAND_PAD_PT).min(page.height);
         if let Some(last) = result
             .last_mut()
-            .filter(|last| last.page == page_number && start <= last.range.end + BAND_GAP_PT)
+            .filter(|last| rect.y <= last.edit_range.end + UNPADDED_BAND_GAP_PT)
         {
-            last.range.end = last.range.end.max(end);
+            last.edit_range.end = last.edit_range.end.max(bottom(rect));
             last.tokens.push(token);
         } else {
             result.push(Group {
                 page: page_number,
-                range: start..end,
+                range: rect.y..bottom(rect),
+                edit_range: rect.y..bottom(rect),
                 tokens: vec![token],
             });
         }
+    }
+    // Keep the original groups for ordinal pairing. The two components at a
+    // group's vertical edges bound its closure and enclose any between them.
+    for group in &mut result {
+        let first = components.partition_point(|range| range.end <= group.edit_range.start);
+        let past_last = components.partition_point(|range| range.start < group.edit_range.end);
+        let start = components[first].start;
+        let end = components[past_last - 1].end;
+        // Split the gap with unrelated geometry so padding cannot crop it or
+        // overlap padding from the next component.
+        let lower = first
+            .checked_sub(1)
+            .map_or(0.0, |index| components[index].end.midpoint(start));
+        let upper = components
+            .get(past_last)
+            .map_or(page.height, |next| end.midpoint(next.start));
+        group.range = (start - BAND_PAD_PT).max(lower)..(end + BAND_PAD_PT).min(upper);
     }
     result
 }
@@ -306,7 +361,7 @@ fn coalesce(mut visible: Vec<Change>, mut removed: Vec<Change>, has_after: bool)
             .last_mut()
             .filter(|last| last.compatible_before(&change))
             && let Some(group) = &mut last.after
-            && next.range.start <= group.range.end + BAND_GAP_PT
+            && group.shares_band(&next)
         {
             group.extend(next);
             last.merge_before(change.before);
@@ -359,11 +414,7 @@ fn coalesce(mut visible: Vec<Change>, mut removed: Vec<Change>, has_after: bool)
                     .before
                     .as_ref()
                     .zip(deletion.before.as_ref())
-                    .is_some_and(|(a, b)| {
-                        a.page == b.page
-                            && b.range.start <= a.range.end + BAND_GAP_PT
-                            && a.range.start <= b.range.end + BAND_GAP_PT
-                    })
+                    .is_some_and(|(a, b)| a.shares_band(b))
         }) {
             last.merge_before(deletion.before);
         } else {
@@ -657,6 +708,12 @@ mod tests {
         }
     }
 
+    fn vertical_components(tokens: &[Token]) -> Vec<Range<f64>> {
+        let mut ranges = Vec::new();
+        build_vertical_components(&mut ranges, tokens);
+        ranges
+    }
+
     fn document(count: usize) -> PagedDocument {
         let pages = (0..count)
             .map(|number| Page {
@@ -669,6 +726,78 @@ mod tests {
             })
             .collect();
         PagedDocument::new(pages, Default::default())
+    }
+
+    #[test]
+    fn vertical_components_close_transitively_in_reverse_paint_order() {
+        let changed = token(0, VisualMarkKind::Glyph, rect(0.0, 10.0, 4.0, 2.0));
+        let tokens = [
+            token(0, VisualMarkKind::Shape, rect(0.0, 26.001, 4.0, 2.0)),
+            token(0, VisualMarkKind::Image, rect(80.0, 21.0, 4.0, 1.5)),
+            token(0, VisualMarkKind::Shape, rect(60.0, 15.5, 4.0, 2.0)),
+            changed.clone(),
+        ];
+        let components = vertical_components(&tokens);
+        assert_eq!(components, [10.0..22.5, 26.001..28.001]);
+        let geometry = [PageGeometry {
+            vertical_components: components,
+            ..PageGeometry::default()
+        }];
+        let groups = groups(vec![changed.clone()], &document(1), &geometry);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].range, 6.0..22.5_f64.midpoint(26.001));
+        assert_eq!(groups[0].tokens.len(), 1);
+        assert_eq!(groups[0].tokens[0].mark, changed.mark);
+    }
+
+    #[test]
+    fn padding_stops_between_unrelated_components() {
+        let tokens = [
+            token(0, VisualMarkKind::Glyph, rect(0.0, 1.0, 4.0, 9.0)),
+            token(0, VisualMarkKind::Shape, rect(0.0, 14.0, 4.0, 82.0)),
+        ];
+        let geometry = [PageGeometry {
+            vertical_components: vertical_components(&tokens),
+            ..PageGeometry::default()
+        }];
+        let document = document(1);
+        let first = groups(vec![tokens[0].clone()], &document, &geometry);
+        let second = groups(vec![tokens[1].clone()], &document, &geometry);
+        assert_eq!(first[0].range, 0.0..12.0);
+        assert_eq!(second[0].range, 12.0..100.0);
+    }
+
+    #[test]
+    fn expanded_groups_keep_ordinal_pairing_until_coalescing() {
+        let changed = [
+            token(0, VisualMarkKind::Glyph, rect(0.0, 10.0, 4.0, 2.0)),
+            token(0, VisualMarkKind::Glyph, rect(0.0, 36.0, 4.0, 2.0)),
+        ];
+        let tokens = [
+            changed[0].clone(),
+            token(0, VisualMarkKind::Image, rect(80.0, 14.0, 4.0, 20.0)),
+            changed[1].clone(),
+        ];
+        let geometry = [PageGeometry {
+            vertical_components: vertical_components(&tokens),
+            ..PageGeometry::default()
+        }];
+        let groups = groups(changed.to_vec(), &document(1), &geometry);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group.range == (6.0..42.0)));
+        let visible = groups
+            .into_iter()
+            .map(|after| Change {
+                before: None,
+                after: Some(after),
+                seam: 0.0,
+            })
+            .collect();
+        let changes = coalesce(visible, Vec::new(), true);
+        assert_eq!(changes.len(), 1);
+        let group = changes[0].after.as_ref().expect("visible crop");
+        assert_eq!(group.range, 6.0..42.0);
+        assert_eq!(group.tokens.len(), 2);
     }
 
     #[test]
@@ -757,11 +886,13 @@ mod tests {
                 ..Row::default()
             },
         ];
-        let retained = RetainedGlyphs {
-            before: vec![Vec::new(); before.pages().len()],
-            after: vec![Vec::new(); after.pages().len()],
+        let mut geometry = DiffGeometry {
+            before: vec![PageGeometry::default(); before.pages().len()],
+            after: vec![PageGeometry::default(); after.pages().len()],
         };
-        let plan = assemble(rows, &before, &after, &[], &|_| None, &|_| None, retained);
+        geometry.before[0].vertical_components = vertical_components(&rows[1].edits[1].before);
+        geometry.after[1].vertical_components = vertical_components(&rows[1].edits[0].after);
+        let plan = assemble(rows, &before, &after, &[], &|_| None, &|_| None, geometry);
         assert_eq!(
             (plan.change_count, plan.deleted_marks, plan.added_marks),
             (5, 1, 4)

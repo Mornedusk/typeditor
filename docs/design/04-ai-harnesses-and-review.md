@@ -63,7 +63,7 @@ Codex 在 `configRequirements/read` 确认托管条件允许 `never` 和 `danger
 | `CommandsUpdated(Vec<SlashCommand>)` | ACP 从 `available_commands_update` 保留触发字符，无符号的字母数字名称默认用 `/`。Codex 将可用命令映射到 `/`，启用的技能映射到 `$`，`skills/changed` 触发刷新。 |
 | `UsageUpdated(ContextUsage)` | `crates/app/src/shell/settings/composer.rs` 的 `usage_pill` 优先使用有效百分比，否则在上限为正时计算 `100 × used_tokens / max_tokens`。百分比向下取整，未知时显示已用量。未收到用量时隐藏。 |
 | `TurnStarted`、`ThinkingDelta`、`TextDelta`、`ToolActivity` | 分别维护轮次、思考摘要、回复与工具步骤。工作台按 `call_id` 更新工具卡。 |
-| `Compaction { in_progress, summary }`、`CompactionInterrupted` | 保留首次压缩事件的时间线位置，合并重复通知，后续完成通知可补齐摘要。独立压缩成功时保留完成标记，失败或取消时清除进行中提示。轮次结束时清理尚未收束的提示。 |
+| `Compaction { in_progress, summary }`、`CompactionInterrupted` | 保留首次压缩事件的时间线位置，合并重复通知，后续完成通知可补齐摘要。Codex 按线程维护有界已完成轮次记录，忽略延迟的旧 `turn/started`，以 `thread/compact/start` 响应及 `contextCompaction`/`thread/compacted` 携带的权威 `turnId` 升级绑定；无回执或已结束轮次的取消拒绝自动解除占用。独立压缩成功时保留完成标记，失败或取消时清除进行中提示。轮次结束时清理尚未收束的提示。 |
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
 | `ApprovalResolved { request_id }` | Codex `serverRequest/resolved` 结束相应的未决审批并使卡片失去交互，无需用户操作。 |
 | `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项及自定义回答。根据对端 `multiSelect` 或 `isMultiSelect` 标志显示多选控件，收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
@@ -133,7 +133,7 @@ AI crate 仅处理请求指定的路径及协议携带的变更，不扫描目�
 | `chat.rs`、`chat/cards.rs`、`chat/tools.rs` | 工具以扁平卡片显示本地化状态和规范化的路径，展开后查看脱敏的命令、输出及差异。同一工作段以「工作了 X 秒 · N 步」折叠，思考标题为「已思考」。压缩进行中显示内联提示，经 140 ms 渐入后停止请求帧，减少动效时立即显示。完成后以两侧细线标记「上下文已压缩」，可悬停查看摘要。审批与问答卡按连接代次和请求句柄关联。 |
 | `HistoryLoaded` · `chat/live.rs`、`chat/timeline.rs` | 会话空闲时，快照可填充空时间线，或在本地已结束且获接受的轮次少于快照时替换时间线。历史提示冻结为已发送内容，助手的工作段与正文按快照顺序显示为已结束的记录。输入草稿保留，接纳快照后视图定位到末尾并保持贴底。 |
 | `chat/review.rs` | 编辑器差异块的 💬 将批注框锚定在编辑器视口内，无需打开 AI 抽屉。保存或取消后焦点回到编辑器。保存将批注加入待发送队列，差异摘录与批注随发送以 `QuoteRole::Diff` 提交。文件行的批注框留在 AI 抽屉内。 |
-| `chat/highlight.rs`、`chat/math.rs` | Syntect 5.3.0 的 `SyntaxSet::load_defaults_newlines` 提供 75 种内置语法，Typst 围栏另用 `typst_syntax`。流式 Markdown 仅在展示层稳定末尾未闭合的行内构造，保留原始文本供收束、复制和交接。新增文字使用 140 ms 渐入，减少动效时立即显示。按可见轮次解析 Markdown，排除代码区域，仅编译可见公式，`$…$`、`\(…\)` 用于行内公式，`$$…$$`、`\[…\]` 用于块级公式。美元符号内可用 `typst:` 显式指定 Typst。 |
+| `chat/highlight.rs`、`chat/math.rs` | Syntect 5.3.0 的 `SyntaxSet::load_defaults_newlines` 提供 75 种内置语法，Typst 围栏另用 `typst_syntax`。流式 Markdown 按已闭合块边界增量缓存前缀，追加内容仅稳定并重解析尾部活跃块，保留原始文本供收束、复制和交接。新增文字使用 140 ms 渐入，减少动效时立即显示。按可见轮次解析 Markdown，排除代码区域，仅编译可见公式，`$…$`、`\(…\)` 用于行内公式，`$$…$$`、`\[…\]` 用于块级公式；货币 `$`（如 `$20`）遵循标准定界规则不误开行内公式，美元符号内可用 `typst:` 显式指定 Typst。 |
 
 ## 磁盘变更与行内审阅
 
